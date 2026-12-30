@@ -1,0 +1,144 @@
+# One node of the cluster. The same file runs on all three hosts; only NODE_NAME and NODE_IP differ (.env).
+# Host network: docs/decisions/001.
+
+x-service: &service
+  network_mode: host
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: {max-size: 50m, max-file: "5"}
+
+x-node: &node
+  <<: *service
+  image: psql-cluster:18.7-1
+  build: ./image
+
+x-pgbackrest: &pgbackrest
+  PGBACKREST_STANZA: main
+  PGBACKREST_PG1_PATH: /var/lib/postgresql/18/docker
+  PGBACKREST_PG1_SOCKET_PATH: /var/run/postgresql
+  PGBACKREST_REPO1_PATH: /backup
+  PGBACKREST_REPO1_BUNDLE: "y"
+  PGBACKREST_REPO1_CIPHER_TYPE: aes-256-cbc
+  PGBACKREST_REPO1_CIPHER_PASS: ${BACKUP_CIPHER_PASS:?}
+  # Four weekly full backups: point-in-time recovery reaches about four weeks back.
+  PGBACKREST_REPO1_RETENTION_FULL: "4"
+  PGBACKREST_COMPRESS_TYPE: zst
+  PGBACKREST_START_FAST: "y"
+  PGBACKREST_LOG_LEVEL_CONSOLE: info
+  PGBACKREST_LOG_LEVEL_FILE: "off"
+
+x-certs: &ca ./certs/ca.crt:/certs/ca.crt:ro
+x-node-certs: &node-certs ./certs/${NODE_NAME:?}:/certs/node:ro
+
+services:
+  etcd:
+    <<: *node
+    command:
+      - etcd
+      - --name=${NODE_NAME}
+      - --data-dir=/var/lib/etcd/data
+      - --listen-client-urls=https://${NODE_IP:?}:2379
+      - --advertise-client-urls=https://${NODE_IP}:2379
+      - --listen-peer-urls=https://${NODE_IP}:2380
+      - --initial-advertise-peer-urls=https://${NODE_IP}:2380
+      - --initial-cluster=node1=https://${NODE1_IP:?}:2380,node2=https://${NODE2_IP:?}:2380,node3=https://${NODE3_IP:?}:2380
+      - --initial-cluster-token=psql-cluster
+      - --initial-cluster-state=${ETCD_CLUSTER_STATE:-new}
+      - --auto-compaction-retention=1h
+      - --client-cert-auth
+      - --trusted-ca-file=/certs/ca.crt
+      - --cert-file=/certs/node/node.crt
+      - --key-file=/certs/node/node.key
+      - --peer-client-cert-auth
+      - --peer-trusted-ca-file=/certs/ca.crt
+      - --peer-cert-file=/certs/node/node.crt
+      - --peer-key-file=/certs/node/node.key
+    environment:
+      ETCDCTL_ENDPOINTS: https://${NODE_IP}:2379
+      ETCDCTL_CACERT: /certs/ca.crt
+      ETCDCTL_CERT: /certs/node/node.crt
+      ETCDCTL_KEY: /certs/node/node.key
+    volumes: [*ca, *node-certs, "etcd:/var/lib/etcd"]
+    # The postgres base image declares a volume here; without this every recreate leaves an anonymous one behind.
+    tmpfs: ["/var/lib/postgresql"]
+    healthcheck:
+      test: [CMD, etcdctl, endpoint, health]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  db:
+    <<: *node
+    # No service_healthy: etcd is healthy only once two nodes are up, and the first node must be able to start alone.
+    depends_on: [etcd]
+    stop_grace_period: 2m
+    shm_size: 1g
+    environment:
+      <<: *pgbackrest
+      NODE_NAME: ${NODE_NAME}
+      NODE_IP: ${NODE_IP}
+      NODE1_IP: ${NODE1_IP}
+      NODE2_IP: ${NODE2_IP}
+      NODE3_IP: ${NODE3_IP}
+      CLUSTER_CIDR: ${CLUSTER_CIDR:?}
+      CLIENT_CIDR: ${CLIENT_CIDR:?}
+      PATRONICTL_CONFIG_FILE: /run/patroni/patroni.yml
+      PATRONI_SUPERUSER_PASSWORD: ${POSTGRES_PASSWORD:?}
+      PATRONI_REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?}
+      PATRONI_REWIND_PASSWORD: ${REWIND_PASSWORD:?}
+      PATRONI_RESTAPI_USERNAME: patroni
+      PATRONI_RESTAPI_PASSWORD: ${PATRONI_API_PASSWORD:?}
+    volumes: &db-volumes
+      - *ca
+      - *node-certs
+      - pgdata:/var/lib/postgresql
+      - pgsocket:/var/run/postgresql
+      # Must exist: a missing mount point is an error, not a new empty directory on the local disk.
+      - {type: bind, source: "${BACKUP_DIR:?}", target: /backup, bind: {create_host_path: false}}
+    tmpfs: ["/tmp", "/run/patroni:uid=999,gid=999,mode=0700"]
+    healthcheck:
+      test: [CMD, cluster.py, alive]
+      interval: 10s
+      timeout: 6s
+      retries: 3
+      start_period: 2m
+
+  backup:
+    <<: *node
+    command: [cluster.py, backup-loop]
+    init: true
+    depends_on: [db]
+    environment: *pgbackrest
+    volumes: *db-volumes
+    tmpfs: ["/tmp"]
+    healthcheck:
+      test: [CMD, cluster.py, backup-check]
+      interval: 10m
+      timeout: 1m
+      retries: 2
+      start_period: 1h
+
+  haproxy:
+    <<: *service
+    image: haproxy:3.4.11-alpine
+    environment:
+      NODE_IP: ${NODE_IP}
+      NODE1_IP: ${NODE1_IP}
+      NODE2_IP: ${NODE2_IP}
+      NODE3_IP: ${NODE3_IP}
+    volumes: [*ca, "./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+    healthcheck:
+      test: [CMD, nc, -z, "${NODE_IP}", "5000"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  etcd:
+  pgdata:
+  pgsocket:

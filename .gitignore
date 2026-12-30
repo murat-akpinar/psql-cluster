@@ -1,0 +1,16 @@
+tmp/
+.env
+.env.local
+*.log
+
+# personal, not shared
+CLAUDE.local.md
+.claude/settings.local.json
+
+# review marker of the current box (check-commit.sh)
+.reviewed
+
+# private keys and the lab's backup repository
+certs/
+lab/backup/
+__pycache__/

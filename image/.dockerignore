@@ -1,0 +1,5 @@
+*
+!Dockerfile
+!patroni.yml.tmpl
+!entrypoint.sh
+!cluster.py

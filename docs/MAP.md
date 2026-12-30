@@ -1,0 +1,22 @@
+# Project Map
+
+Bookmarks, read in every session: one line per directory, no file or function lists. Updated in the same commit when a directory, a feature marker or a shared helper is added, moved or removed.
+
+## Directories
+- `image/` → PostgreSQL, Patroni, etcd ve pgBackRest imajı; küme kontrolü ve yedek döngüsü
+- `haproxy/` → istemci yönlendirme ayarı
+- `scripts/` → host'ta çalışan betikler: ilk kurulum, düğüm güncelleme
+- `lab/` → tek makinede üç düğüm için ortam dosyaları
+- `docs/` → araştırma, operasyon, kararlar, görevler
+
+## Feature index
+`git grep --untracked -n "FEATURE: <name>" -- . ':!.claude' ':!docs' ':!CLAUDE.md' ':!CHANGELOG.md'`
+
+| Feature | Where |
+|---|---|
+
+## Shared helpers
+| What it does | Where |
+|---|---|
+| Küme bir düğümü kaybetmeye hazır mı | `image/cluster.py healthy` |
+| Son yedek yeterince yeni mi | `image/cluster.py backup-check` |

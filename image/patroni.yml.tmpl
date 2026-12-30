@@ -1,0 +1,93 @@
+# Passwords are not here: Patroni reads them from PATRONI_* variables (compose.yaml).
+scope: main
+name: ${NODE_NAME}
+
+etcd3:
+  hosts: ["${NODE1_IP}:2379", "${NODE2_IP}:2379", "${NODE3_IP}:2379"]
+  protocol: https
+  cacert: /certs/ca.crt
+  cert: /certs/node/node.crt
+  key: /certs/node/node.key
+
+restapi:
+  listen: ${NODE_IP}:8008
+  connect_address: ${NODE_IP}:8008
+  cafile: /certs/ca.crt
+  certfile: /certs/node/node.crt
+  keyfile: /certs/node/node.key
+  # GET stays open for HAProxy checks; anything that changes state needs a client certificate and the password.
+  verify_client: optional
+  server_tokens: ProductOnly
+
+ctl:
+  cacert: /certs/ca.crt
+  certfile: /certs/node/node.crt
+  keyfile: /certs/node/node.key
+
+# Written to etcd once, at the first bootstrap. Later changes: patronictl edit-config.
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576
+    # No data loss: a commit waits for a second node, and writes stop when there is none (docs/decisions/002).
+    synchronous_mode: true
+    synchronous_mode_strict: true
+    synchronous_node_count: 1
+    failsafe_mode: true
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        wal_level: replica
+        wal_log_hints: "on"
+        archive_mode: "on"
+        archive_timeout: 60s
+        max_wal_senders: 10
+        max_replication_slots: 10
+        max_connections: 200
+        shared_buffers: 256MB
+        log_checkpoints: "on"
+        log_lock_waits: "on"
+  initdb:
+    - encoding: UTF8
+    - locale: C.UTF-8
+    - data-checksums
+
+postgresql:
+  listen: ${NODE_IP}:5432
+  connect_address: ${NODE_IP}:5432
+  data_dir: ${PGDATA}
+  bin_dir: /usr/lib/postgresql/18/bin
+  pgpass: /run/patroni/pgpass
+  use_unix_socket: true
+  authentication:
+    replication: {username: replicator, sslmode: verify-full, sslrootcert: /certs/ca.crt}
+    rewind: {username: rewind, sslmode: verify-full, sslrootcert: /certs/ca.crt}
+    superuser: {username: postgres}
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+    password_encryption: scram-sha-256
+    ssl: "on"
+    ssl_ca_file: /certs/ca.crt
+    ssl_cert_file: /certs/node/node.crt
+    ssl_key_file: /certs/node/node.key
+    archive_command: pgbackrest archive-push "%p"
+  recovery_conf:
+    restore_command: pgbackrest archive-get %f "%p"
+  # First match wins. No plain "host" line: connections without TLS are refused.
+  # Clients arrive from HAProxy, so the server sees a node address, not theirs.
+  pg_hba:
+    - local all postgres peer
+    - hostssl all postgres all reject
+    - hostssl replication replicator ${CLUSTER_CIDR} scram-sha-256
+    - hostssl all all ${CLUSTER_CIDR} scram-sha-256
+    - hostssl all all ${CLIENT_CIDR} scram-sha-256
+  create_replica_methods: [pgbackrest, basebackup]
+  pgbackrest:
+    command: /usr/bin/pgbackrest --delta restore
+    keep_data: true
+    no_params: true
+  basebackup:
+    checkpoint: fast
