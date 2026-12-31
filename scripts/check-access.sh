@@ -5,6 +5,8 @@ set -euo pipefail
 
 ROLE=access_check
 CA=/certs/ca.crt
+# For the statement that carries a password: no log setting of the cluster may write it to the log.
+NO_STATEMENT_LOG='-c log_statement=none -c log_min_duration_statement=-1 -c log_min_duration_sample=-1 -c log_transaction_sample_rate=0 -c log_min_error_statement=panic'
 # A firewall between the nodes may drop or reject instead of refusing.
 closed='Connection refused|timeout expired|No route to host'
 failed=0
@@ -121,7 +123,7 @@ main() {
   cluster.py healthy
   password=$(openssl rand -hex 32)
   # On standard input: an argument would show in the process list.
-  query -U postgres -q -v ON_ERROR_STOP=1 <<< "CREATE ROLE $ROLE LOGIN PASSWORD '$password'"
+  PGOPTIONS=$NO_STATEMENT_LOG query -U postgres -q -v ON_ERROR_STOP=1 <<< "CREATE ROLE $ROLE LOGIN PASSWORD '$password'"
   # In two steps: a database of this name that somebody else created must survive.
   trap drop_role EXIT
   admin "CREATE DATABASE $ROLE OWNER $ROLE"

@@ -2,6 +2,7 @@
 import copy
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -73,6 +74,11 @@ no_password = subprocess.run([sys.executable, pathlib.Path(__file__).with_name("
 assert no_password.returncode == 1 and "PGBOUNCER_PASSWORD is empty" in no_password.stderr
 
 
+def executable(path, text):
+    path.write_text(text)
+    path.chmod(0o755)
+
+
 def check_init_secrets():
     source = pathlib.Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory() as temp:
@@ -84,9 +90,9 @@ def check_init_secrets():
         shutil.copyfile(source / ".env.example", env_file)
         env_file.chmod(0o644)
         # Only the chown to uid 999 goes through docker.
-        fake_docker = root / "bin/docker"
-        fake_docker.write_text("#!/bin/sh\n")
-        fake_docker.chmod(0o755)
+        arguments = root / "sed-arguments"
+        executable(root / "bin/docker", "#!/bin/sh\n")
+        executable(root / "bin/sed", f'#!/bin/sh\necho "$@" >> {arguments}\nexec {shutil.which("sed")} "$@"\n')
 
         def init():
             path = f"{root / 'bin'}:{os.environ['PATH']}"
@@ -96,6 +102,12 @@ def check_init_secrets():
         certs = root / "certs"
         assert init() == 0
         assert env_file.stat().st_mode & 0o777 == 0o600, ".env is readable by others"
+        secret = re.search("^POSTGRES_PASSWORD=(.{64})$", env_file.read_text(), re.M).group(1)
+        assert secret not in arguments.read_text(), "a secret was in the process list"
+        for name in ("node1", "node2", "node3"):
+            shown = subprocess.run(["openssl", "x509", "-in", certs / "node1/node.crt", "-noout", "-checkhost", name],
+                                   capture_output=True, text=True).stdout
+            assert "does match" in shown, f"node1's certificate is not valid for {name}: {shown}"
 
         # An .env from before PgBouncer has no line for its password.
         older = "".join(line for line in env_file.read_text().splitlines(keepends=True)
@@ -151,6 +163,63 @@ def check_profiles():
     assert off == always, f"without any profile: {sorted(off)}"
 
 
+# Answers like a healthy cluster. The switchover makes this node a replica. LATER is what changes while the
+# question waits: the role, or "sick" for a cluster that is no longer healthy.
+FAKE_DOCKER = """#!/bin/sh
+echo "$*" >> "$STATE/calls"
+case "$*" in
+  *"config --services") printf 'etcd\\ndb\\nbackup\\nhaproxy\\npgbouncer\\n' ;;
+  *"cluster.py healthy") [ "$LATER" != sick ] || [ "$(grep -c 'cluster.py healthy' "$STATE/calls")" = 1 ] ;;
+  *"cluster.py role")
+    if [ -e "$STATE/switched" ]; then echo replica
+    elif [ "$(grep -c 'cluster.py role' "$STATE/calls")" = 1 ]; then echo "$ROLE"
+    else echo "${LATER:-$ROLE}"; fi ;;
+  *"cluster.py sync-standby") echo node2 ;;
+  *"printenv NODE_NAME") echo node1 ;;
+  *"patronictl switchover"*) touch "$STATE/switched" ;;
+  *"ps -aq "*|*"ps -q "*) for last; do :; done; echo "id-$last" ;;
+  "inspect "*"$SICK") echo unhealthy ;;
+  "inspect "*) echo healthy ;;
+esac
+"""
+
+
+def update_node(*arguments, role="replica", answer="", sick="none", later=""):
+    """Exit code, output and docker calls of update-node.sh against a fake docker."""
+    source = pathlib.Path(__file__).resolve().parent.parent
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        executable(root / "docker", FAKE_DOCKER)
+        executable(root / "sleep", "#!/bin/sh\n")
+        (root / "calls").touch()
+        env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "STATE": temp, "ROLE": role, "SICK": sick,
+               "LATER": later}
+        run = subprocess.run([source / "scripts/update-node.sh", *arguments], env=env, input=answer,
+                             capture_output=True, text=True, timeout=30)
+        return run.returncode, run.stdout + run.stderr, (root / "calls").read_text()
+
+
+def check_update_node():
+    for role in ("replica", "leader"):
+        for answer in ("", "n\n"):
+            code, shown, calls = update_node(role=role, answer=answer)
+            assert code == 1 and "up -d" not in calls and "switchover" not in calls, f"{role} was touched without a yes"
+            assert "node1" in shown, shown
+    code, shown, calls = update_node(role="leader", answer="y\n")
+    assert code == 0 and "--leader node1 --candidate node2" in calls, shown
+    for later in ("leader", "sick"):
+        code, shown, calls = update_node(answer="y\n", later=later)
+        assert code == 1 and "up -d" not in calls, f"restarted although the cluster changed to {later} at the question"
+    code, shown, calls = update_node("--yes")
+    assert code == 0 and "switchover" not in calls, shown
+    assert "up -d --force-recreate --no-deps haproxy" in calls, "an edited haproxy.cfg is not applied"
+    for service in ("haproxy", "pgbouncer"):
+        code, shown, _ = update_node("--yes", sick=f"id-{service}")
+        assert code == 1 and f"logs {service}" in shown, f"a broken {service} was not noticed: {shown}"
+    assert update_node("--force")[0] == 2
+
+
 check_init_secrets()
 check_profiles()
+check_update_node()
 print("ok")

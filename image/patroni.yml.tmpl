@@ -58,6 +58,8 @@ bootstrap:
         log_min_duration_statement: 1s
         # Bind values are user data; the statement alone is enough to find a slow query.
         log_parameter_max_length: 0
+        # The DETAIL of an error carries row values: Key (email)=(...) already exists.
+        log_error_verbosity: terse
         log_autovacuum_min_duration: 1min
         # An open transaction holds its locks and keeps vacuum from cleaning up.
         idle_in_transaction_session_timeout: 5min

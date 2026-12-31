@@ -10,7 +10,8 @@ chmod 600 .env
 for name in POSTGRES_PASSWORD REPLICATION_PASSWORD REWIND_PASSWORD PATRONI_API_PASSWORD BACKUP_CIPHER_PASS PGBOUNCER_PASSWORD; do
   # An .env from before a secret was introduced has no line for it.
   grep -q "^$name=" .env || printf '\n%s=\n' "$name" >> .env
-  sed -i "s/^$name=\$/$name=$(openssl rand -hex 32)/" .env
+  # On standard input: an argument would show in the process list.
+  sed -i -f - .env <<< "s/^$name=\$/$name=$(openssl rand -hex 32)/"
 done
 set -a
 # shellcheck disable=SC1091
@@ -30,8 +31,8 @@ if [ ! -f certs/ca.crt ]; then
   chmod 644 certs/ca.crt
 fi
 
-# Every certificate carries all node addresses: through HAProxy a client that dials node2 may reach node1.
-san="IP:$NODE1_IP,IP:$NODE2_IP,IP:$NODE3_IP${CERT_EXTRA_SAN:+,$CERT_EXTRA_SAN}"
+# Every certificate carries all node names and addresses: through HAProxy a client that dials node2 may reach node1.
+san="DNS:node1,DNS:node2,DNS:node3,IP:$NODE1_IP,IP:$NODE2_IP,IP:$NODE3_IP${CERT_EXTRA_SAN:+,$CERT_EXTRA_SAN}"
 for node in node1 node2 node3; do
   [ ! -d "certs/$node" ] || continue
   [ -f certs/ca.key ] || { echo "certs/ca.key is needed to issue a certificate for $node. Bring it back first." >&2; exit 1; }

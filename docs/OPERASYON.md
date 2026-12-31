@@ -46,7 +46,9 @@ CREATE ROLE uygulama LOGIN;
 CREATE DATABASE uygulama OWNER uygulama;
 ```
 
-İstemci: `host=node1,node2,node3 port=5000 dbname=uygulama user=uygulama sslmode=verify-full sslrootcert=ca.crt`. Birden çok host desteklemeyen sürücüler için üç HAProxy'nin önüne DNS ya da sanal IP gerekir (henüz yok).
+İstemci: `host=node1,node2,node3 port=5000 dbname=uygulama user=uygulama sslmode=verify-full sslrootcert=ca.crt`. Birden çok host desteklemeyen sürücüler için üç HAProxy'nin önüne DNS ya da sanal IP gerekir (henüz yok). `node1` adları 2026-12-31'den önce üretilmiş sertifikalarda yoktur: orada devralmadan sonra adla bağlanan istemci reddedilir, IP adresiyle bağlan.
+
+30 dakika hiç veri akmayan bağlantıyı HAProxy keser. Uzun `CREATE INDEX` ya da tablo yeniden yazımını 5000'den değil, doğrudan primary'nin `5432`'sinden çalıştır.
 
 **Başka superuser açma.** `pg_hba.conf` superuser'ı yalnızca adından tanır: ağdan reddedilen tek rol `postgres`'tir, `CREATE ROLE … SUPERUSER` ile açılan bir rol ağdan girebilir.
 
@@ -114,7 +116,7 @@ grep -q '^COMPOSE_PROFILES=' .env || printf '\nCOMPOSE_PROFILES=haproxy\n' >> .e
 - **Yalnızca portun açık olduğuna bakan kontrol yetmez:** replikaların da 5432'si açıktır, yazmalar oraya gider.
 - Load balancer'ın düğümlere bağlandığı adres `CLIENT_CIDR` içinde olmalı; aralığı gerekenden geniş tutma. Güvenlik duvarında `5432` ve `8008` düğümlere açık kalır, ek olarak yalnızca o adrese açılır; düğümlere kapanırsa replikasyon ve yazmalar durur.
 - **İstemcileri load balancer süzmeli:** düğümler istemcinin değil load balancer'ın adresini görür; `CLIENT_CIDR` ve düğümün güvenlik duvarı arkasındaki istemciyi ayırt edemez. Veritabanı portuna kimlerin bağlanabileceğini load balancer'da sınırla.
-- İstemcinin yazdığı her ad sertifikada olmalı: ilk kurulumdan önce `CERT_EXTRA_SAN=DNS:db.example.com,DNS:node1,DNS:node2,DNS:node3`. Tek bir `DNS:` adı eklenince `node1` gibi adlar da listede yoksa reddedilir; IP adresleri hep vardır. `scripts/init-secrets.sh` var olan sertifikaya ad eklemez.
+- İstemcinin yazdığı her ad sertifikada olmalı: ilk kurulumdan önce `CERT_EXTRA_SAN=DNS:db.example.com`. `node1`, `node2`, `node3` ve IP adresleri hep vardır. `scripts/init-secrets.sh` var olan sertifikaya ad eklemez.
 - Tablo `haproxy/haproxy.cfg`'deki değerlerdir; başka bir load balancer'la denenmedi.
 
 ### Load balancer da yoksa
@@ -211,7 +213,7 @@ patronictl edit-config main --pg shared_buffers=4GB --pg effective_cache_size=12
 ```bash
 patronictl edit-config main \
   --pg shared_preload_libraries=pg_stat_statements --pg pg_stat_statements.track_utility=off \
-  --pg log_line_prefix="'%m [%p] %q%u@%d %a '" --pg log_min_duration_statement=1s --pg log_parameter_max_length=0 \
+  --pg log_line_prefix="'%m [%p] %q%u@%d %a '" --pg log_min_duration_statement=1s --pg log_parameter_max_length=0 --pg log_error_verbosity=terse \
   --pg log_autovacuum_min_duration=1min --pg idle_in_transaction_session_timeout=5min
 ```
 
@@ -221,7 +223,8 @@ patronictl edit-config main \
 
 `docker compose logs db`. İstemci satırları `kullanıcı@veritabanı uygulama` taşır; uygulama adı bağlantıdaki `application_name`'dir.
 
-- 1 saniyeyi geçen sorgu ve 1 dakikayı geçen autovacuum yazılır. Bağlanan değerler (`$1`) yazılmaz, sorgunun içine gömülen değerler **yazılır**. Parolayı bu yüzden de `\password` ile ver.
+- 1 saniyeyi geçen sorgu ve 1 dakikayı geçen autovacuum yazılır. Bağlanan değerler (`$1`) sorguyla birlikte yazılmaz; sorgunun içine gömülen değerler ve türüne uymayan değer (`invalid input syntax for type bigint: "…"`) **yazılır** (`docs/decisions/008-log-kisisel-veri.md`). Parolayı bu yüzden de `\password` ile ver.
+- Hata satırında `DETAIL`, `HINT` ve `CONTEXT` yoktur: `DETAIL` satırdaki değerleri taşır. İstemci hepsini alır. Deadlock incelerken geçici olarak aç: `patronictl edit-config main --pg log_error_verbosity=default`.
 - 5 dakika boş bekleyen açık işlem kapatılır, istemci bağlantı hatası alır. Daha uzunu gereken rol için: `ALTER ROLE rapor SET idle_in_transaction_session_timeout = '30min';`
 
 En çok zaman alan sorgular; primary'de, `postgres` veritabanında, bütün veritabanları için:
@@ -252,9 +255,9 @@ CREATE TABLE sehir (ad text COLLATE "tr-x-icu");       -- ya da sütunun kendisi
 2. `image/Dockerfile`'da sürümü, `compose.yaml`'da imaj etiketini değiştir (`18.8-1`), commit et, üç makineye al.
 3. Replikalarda sırayla, en son primary'de: `scripts/update-node.sh`. Lab'da başına `COMPOSE_ENV_FILES=…` gelir.
 
-Betik; küme sağlıklı değilse, etcd'nin bir üyesi eksikse ya da son yedek 30 saatten eskiyse hiçbir şeye dokunmadan durur. Primary'yi önce senkron replikaya devreder.
+Betik; küme sağlıklı değilse, etcd'nin bir üyesi eksikse ya da son yedek 30 saatten eskiyse hiçbir şeye dokunmadan durur. Sonra düğümün adını ve rolünü yazıp onay ister; `--yes` soruyu atlar. Primary'yi önce senkron replikaya devreder. HAProxy ve PgBouncer bir dakikada sağlıklı olmazsa durur.
 
-**Geri alma:** aynı major içinde eski etikete dönüp betiği yeniden çalıştırmak. etcd ve Patroni sürümü de değiştiyse önce onların notlarına bak.
+**Geri alma:** aynı major içinde `image/Dockerfile` ile `compose.yaml`'ı **birlikte** eski commit'e döndürüp betiği yeniden çalıştırmak. Yalnızca etiketi değiştirme: betik imajı o anki Dockerfile'dan yeniden derler. etcd ve Patroni sürümü de değiştiyse önce onların notlarına bak.
 
 **Major sürüm:** bu betikle yapılmaz.
 

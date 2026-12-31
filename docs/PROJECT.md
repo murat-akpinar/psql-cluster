@@ -42,3 +42,5 @@ Type: service, scripts
 - 005-pgbouncer.md — her düğümde PgBouncer, `.env`'den kapatılır
 - 006-haproxy-istege-bagli.md — HAProxy varsayılan açık, load balancer'ı olan `.env`'den kapatır
 - 007-major-yukseltme.md — PG14 → 16 → 18 yalnızca geçici konteynerlerde denenir, önce salt okunur ön kontrol
+- 008-log-kisisel-veri.md — hata log'u `terse`; sorguya gömülü değerler kabul edilen risk
+- 009-imaj-taramasi.md — düzeltmesi olmayan açıklar kapıyı durdurmaz, istisnalar burada

@@ -22,6 +22,7 @@
 ### Fixes
 
 - Sır betiği CA'yı korur, lab'da üç düğüm açılır
+- Close the gaps found in the phase 1 review
 
 ### Maintenance
 

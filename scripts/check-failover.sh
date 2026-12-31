@@ -7,6 +7,8 @@ cd "$(dirname "$0")/.."
 
 NAME=failover_check
 STOP=/tmp/$NAME.stop
+# For the statement that carries a password: no log setting of the cluster may write it to the log.
+NO_STATEMENT_LOG='-c log_statement=none -c log_min_duration_statement=-1 -c log_min_duration_sample=-1 -c log_transaction_sample_rate=0 -c log_min_error_statement=panic'
 role_created=""
 database_created=""
 writer=""
@@ -165,7 +167,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 # One at a time, each noted once it exists: something of this name that somebody else created must survive.
-in_db "$leader" timeout 60 psql -U postgres -X -q -v ON_ERROR_STOP=1 <<< "CREATE ROLE $NAME LOGIN PASSWORD '$password'" ||
+in_db "$leader" env PGOPTIONS="$NO_STATEMENT_LOG" timeout 60 psql -U postgres -X -q -v ON_ERROR_STOP=1 <<< "CREATE ROLE $NAME LOGIN PASSWORD '$password'" ||
   fail "CREATE ROLE $NAME: if it exists now, look at it before dropping it"
 role_created=yes
 sql "$leader" postgres "CREATE DATABASE $NAME" ||
