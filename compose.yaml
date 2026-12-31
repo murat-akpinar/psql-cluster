@@ -13,7 +13,7 @@ x-service: &service
 
 x-node: &node
   <<: *service
-  image: psql-cluster:18.7-13
+  image: psql-cluster:18.7-14
   build: ./image
 
 x-pgbackrest: &pgbackrest
@@ -135,6 +135,28 @@ services:
       retries: 2
       start_period: 1h
 
+  # Restores the last backup once a month, on one node, in a volume of its own (docs/decisions/013).
+  drill:
+    <<: *node
+    command: [drill.py, run]
+    init: true
+    stop_grace_period: 1m
+    environment:
+      <<: *pgbackrest
+      NODE_NAME: ${NODE_NAME}
+      NODE_IP: ${NODE_IP}
+    # Not pgdata: this service deletes what it has restored.
+    volumes:
+      - *ca
+      - drill:/var/lib/postgresql
+      - &backup-read-only {type: bind, source: "${BACKUP_DIR}", target: /backup, read_only: true, bind: {create_host_path: false, propagation: rslave}}
+    tmpfs: ["/tmp"]
+    healthcheck:
+      test: [CMD, drill.py, check]
+      interval: 10m
+      timeout: 10s
+      retries: 1
+
   # Looks only: everything it reads is mounted read-only (docs/decisions/011).
   monitor:
     <<: *node
@@ -155,7 +177,8 @@ services:
       - pgdata:/var/lib/postgresql:ro
       - pgsocket:/var/run/postgresql:ro
       - etcd:/var/lib/etcd:ro
-      - {type: bind, source: "${BACKUP_DIR}", target: /backup, read_only: true, bind: {create_host_path: false, propagation: rslave}}
+      - drill:/drill:ro
+      - *backup-read-only
     tmpfs: ["/tmp"]
     healthcheck:
       test: [CMD, monitor.py, alive]
@@ -208,6 +231,7 @@ services:
       start_interval: 5s
 
 volumes:
+  drill:
   etcd:
   pgdata:
   pgsocket:

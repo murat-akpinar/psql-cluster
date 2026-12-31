@@ -45,9 +45,11 @@ LONG_TRANSACTION = HOUR
 # Above both freeze limits of PostgreSQL (200 and 400 million): autovacuum does not keep up. Writes stop near 2 billion.
 OLD_AGE = 500_000_000
 CERTIFICATE_DAYS = 45
+DRILL_DAYS = 40
 
 DATA_DISKS = ["/var/lib/postgresql", "/var/lib/etcd"]
 BACKUP_DISK = "/backup"
+DRILL_FILE = "/drill/drill.json"
 CERTIFICATES = ["/certs/node/node.crt", "/certs/ca.crt"]
 # The name of the problem that a check itself failed.
 UNKNOWN = "unknown"
@@ -87,10 +89,22 @@ def reports_for_cluster(cluster):
     return not leaders or os.environ["NODE_NAME"] in leaders
 
 
-def by_one_node(check):
+def drill_node(cluster):
+    """Name of the node that restores a backup once a month, or None. The asynchronous replica: a busy disk there slows
+    neither writes nor commits."""
+    others = [m for m in cluster["members"] if m["role"] != "leader"]
+    chosen = min(others, key=lambda m: (m["role"] != "replica", m["name"]), default=None)
+    return chosen["name"] if chosen and len(cluster["members"]) == NODES else None
+
+
+def drills_here(cluster):
+    return drill_node(cluster) == os.environ["NODE_NAME"]
+
+
+def by_one_node(check, ours_in=None):
     def turn():
         try:
-            ours = reports_for_cluster(api("/cluster"))
+            ours = (ours_in or reports_for_cluster)(api("/cluster"))
         except OSError:
             return {NOT_ASKED: ""}
         return check() if ours else None
@@ -211,6 +225,22 @@ def backup_state():
     return found
 
 
+def drill_failure():
+    problem = json.loads(pathlib.Path(DRILL_FILE).read_text())["problem"]
+    return {"failed": f"the restore drill failed: {problem}"} if problem else {}
+
+
+def drill_age():
+    record = json.loads(pathlib.Path(DRILL_FILE).read_text())
+    turn = pathlib.Path(DRILL_FILE).with_name("turn")
+    now = time.time()
+    days = (now - (record["succeeded"] or record["since"])) / DAY
+    # When the turn has just come, a drill begins within a minute: the old record is no news while it runs.
+    just_come = turn.exists() and now - float(turn.read_text()) < DAY
+    return {"old": f"no restore drill has succeeded on this node for {int(days)} days"} \
+        if days >= DRILL_DAYS and not just_come else {}
+
+
 CHECKS = {
     "patroni": patroni_state,
     "cluster": by_one_node(cluster_state),
@@ -222,6 +252,9 @@ CHECKS = {
     "wraparound": by_one_node(ages),
     "certificates": certificate_state,
     "backup": by_one_node(backup_state),
+    # By the node that has it, whoever drills now: a failure must not go silent when the roles change.
+    "drill": drill_failure,
+    "drill age": by_one_node(drill_age, drills_here),
 }
 
 

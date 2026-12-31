@@ -9,6 +9,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import string
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
+import drill
 import monitor
 from cluster import DAY, backup_is_fresh, backup_loop, due, main, pool_target, problems
 
@@ -702,7 +704,7 @@ def enabled_services(**env):
 
 
 def check_profiles():
-    always = {"etcd", "db", "backup", "monitor"}
+    always = {"etcd", "db", "backup", "drill", "monitor"}
     assert enabled_services() == always | {"haproxy", "pgbouncer"}, "both must be on with .env.example"
     for name in ("haproxy", "pgbouncer"):
         only = enabled_services(COMPOSE_PROFILES=name)
@@ -1230,6 +1232,249 @@ def check_backup_alerts():
     assert len(monitored([old] * 65)[0]) == 1
 
 
+# Recorded from pgBackRest 2.60.2, which exits 0 in both cases.
+VERIFY_OK = """stanza: main
+status: ok
+  archiveId: 18-1, total WAL checked: 128, total valid WAL: 128
+    missing: 0, checksum invalid: 0, size invalid: 0, other: 0
+  backup: 20261231-144554F, status: valid, total files checked: 974, total valid files: 974
+    missing: 0, checksum invalid: 0, size invalid: 0, other: 0"""
+VERIFY_DAMAGED = """stanza: main
+status: error
+  backup: 20261231-144554F, status: invalid, total files checked: 974, total valid files: 973
+    checksum invalid: 1"""
+GIB = 2**30
+SERVER_RUNS = 'touch "$PGHOST/up" && exec sleep 60'
+# Waits for the server itself: the first pause of drill.py ends the test's turn.
+SERVER_ANSWERS = 'for _ in $(seq 40); do [ -e "$PGHOST/up" ] && echo f && exit; sleep 0.05; done; exit 2'
+
+
+class Drill:
+    """drill.py in a directory of its own, with programs that answer like the real ones."""
+
+    def __init__(self, temp, verify=VERIFY_OK, size=GIB, disk=(50 * GIB, 50 * GIB), label="20261231-144554F", **programs):
+        self.root = pathlib.Path(temp)
+        self.home = self.root / "home"
+        (self.root / "bin").mkdir()
+        self.home.mkdir()
+        self.usage = shutil._ntuple_diskusage(sum(disk), *disk)
+        (self.root / "verify").write_text(verify + "\n")
+        taken = [{**backup("full", 0), "label": label, "info": {"size": size}}] if size else []
+        (self.root / "info").write_text(json.dumps([{"backup": taken}]))
+        # What a promotion leaves behind: the server read timeline 29 up to the end of segment 6D.
+        (self.root / "history").write_text("28\t0/5F000000\tno recovery target\n29\t0/6E000000\tno recovery target\n")
+        for segment in ("0000001C000000000000005E", "0000001D000000000000006C", "0000001D000000000000006D"):
+            self.archive(segment)
+        programs = {"restore": f'mkdir -p "$PGBACKREST_PG1_PATH/pg_wal"; cp {self.root}/history "$PGBACKREST_PG1_PATH/pg_wal/0000001E.history"', "psql": SERVER_ANSWERS,
+                    # Its restore_command is pgbackrest archive-get, which refuses any other directory.
+                    "postgres": f'[ "$PGBACKREST_PG1_PATH" = "$2" ] && {SERVER_RUNS}',
+                    "pg_amcheck": "exit 0", **programs}
+        for name in ("postgres", "psql", "pg_amcheck"):
+            self.program(name, programs[name])
+        self.program("pgbackrest", f"""case "$*" in
+  *info) cat {self.root}/info ;; *verify) cat {self.root}/verify; [ ! -e {self.root}/verify.next ] || mv {self.root}/verify.next {self.root}/verify ;; *restore) {programs["restore"]} ;; esac""")
+
+    def archive(self, segment):
+        add_wal(self.root / "repo/archive/main/18-1", segment)
+
+    def program(self, name, text):
+        executable(self.root / "bin" / name, f"""#!/bin/sh
+echo "{name} $*" >> {self.root}/calls
+{text}
+""")
+
+    def run(self, command="now", now=NOW, cluster=OK, node="node3", turns=1):
+        """Exit code or message, and what was printed."""
+        env = {"PATH": f"{self.root}/bin:{os.environ['PATH']}", "NODE_NAME": node, "NODE_IP": "10.0.0.13",
+               "PGBACKREST_REPO1_PATH": f"{self.root}/repo", "PGBACKREST_STANZA": "main"}
+        log = io.StringIO()
+        clock = mock.Mock(time=lambda: now, monotonic=time.monotonic,
+                          sleep=mock.Mock(side_effect=[None] * (turns - 1) + [KeyboardInterrupt]))
+        with mock.patch.dict(os.environ, env), mock.patch.object(drill, "HOME", self.home), \
+             mock.patch.object(drill, "time", clock, create=True), \
+             mock.patch.object(drill, "api", lambda path: cluster, create=True), \
+             mock.patch("shutil.disk_usage", lambda path: self.usage), \
+             contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            try:
+                drill.main(command)
+                code = 0
+            except SystemExit as stop:
+                code = stop.code
+            except KeyboardInterrupt:
+                code = None
+        return code, log.getvalue()
+
+    def calls(self):
+        file = self.root / "calls"
+        return file.read_text() if file.exists() else ""
+
+    def drilled(self, **options):
+        """Whether the loop started a drill."""
+        before = self.calls().count(" restore")
+        self.run("run", **options)
+        return self.calls().count(" restore") > before
+
+    def alert(self, now, node="node3"):
+        with mock.patch.object(monitor, "DRILL_FILE", str(self.home / "drill.json"), create=True), \
+             mock.patch("time.time", lambda: now):
+            return " ".join(filter(None, (monitor_check(name, node=node) for name in monitor.CHECKS if "drill" in name)))
+
+
+@contextlib.contextmanager
+def a_drill(**options):
+    # A shell starts a job in the background with SIGQUIT ignored, and the stand-in for postgres inherits that.
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+    with tempfile.TemporaryDirectory() as temp:
+        yield Drill(temp, **options)
+
+
+def check_drill():
+    with a_drill() as fine:
+        code, log = fine.run()
+        calls = fine.calls()
+        order = [calls.find(f"\n{name}") for name in ("postgres ", "pg_amcheck ")]
+        assert code == 0 and 0 < calls.find(" restore") < order[0] < order[1], f"exit {code}: {log}\n{calls}"
+        assert "20261231-144554F" in log, f"it does not say which backup: {log}"
+        assert "archive_mode=off" in calls and "max_logical_replication_workers=0" in calls, \
+            f"the restored server could write outside: {calls}"
+        assert not (fine.home / "drill").exists(), "the restored copy is still there"
+    failures = {
+        "damage in the repository": {"verify": VERIFY_DAMAGED},
+        "status that is not known": {"verify": VERIFY_OK.replace("status: ok", "status: resting")},
+        "no status": {"verify": ""},
+        "restore": {"restore": "echo 'ERROR: [026]: checksum' >&2; exit 26"},
+        "server that does not start": {"postgres": "echo 'FATAL:  WAL ends before end of online backup'; exit 1"},
+        "WAL that could not be read": {"postgres": "echo 'P00  ERROR: [042]: unable to read'; " + SERVER_RUNS},
+        "damaged index": {"pg_amcheck": "echo 'btree index \"a\": item order'; exit 2"},
+        "no backup": {"size": 0},
+        "disk that would be too full": {"size": 30 * GIB},
+    }
+    for name, options in failures.items():
+        with a_drill(**options) as bad:
+            code, log = bad.run()
+            assert code not in (0, None), f"passed in spite of a {name}: {log}"
+            assert not (bad.home / "drill").exists(), f"the copy is still there after: {name}"
+            assert bad.alert(NOW), f"no alert after: {name}"
+            if name == "disk that would be too full":
+                assert " restore" not in bad.calls(), "it filled the disk"
+    with a_drill(pg_amcheck="printf 'index \\033[31mred\\n'; exit 2") as rude:
+        assert "\033" not in rude.run()[1], "an escape sequence from a name reached the terminal"
+    with a_drill() as gap:
+        gap.archive("0000001D0000000000000070")
+        code, log = gap.run()
+        assert code and "0000001D0000000000000070" in log, f"passed although WAL is missing before the newest segment: {log}"
+    with a_drill(pg_amcheck="echo \"$PGOPTIONS\" | grep -q statement_timeout=0 || { echo 'canceling statement'; exit 2; }") as slow:
+        assert slow.run()[0] == 0, "a time limit of the database stops pg_amcheck"
+    with a_drill(verify=VERIFY_DAMAGED) as expired:
+        (expired.root / "verify.next").write_text(VERIFY_OK)
+        assert expired.run()[0] == 0, "a backup that was expired during verify fails the drill"
+    with a_drill(pg_amcheck="seq 300; exit 2") as long:
+        assert "100 more lines" in long.run()[1]
+    with a_drill(label="20261231-144554F\033[31m") as forged:
+        code, log = forged.run()
+        assert code and "\033" not in log and " restore" not in forged.calls(), f"a label that is none was used: {log!r}"
+
+
+def check_drill_turns():
+    with a_drill() as monthly:
+        assert not monthly.drilled(node="node1") and not monthly.drilled(node="node2"), "the leader or the sync standby drills"
+        assert not monthly.drilled(cluster={"members": OK["members"][1:]}), "a drill in a cluster that lost a node"
+        assert monthly.drilled(), "no first drill"
+        assert not monthly.drilled(now=NOW + 29 * DAY), "a second drill in the same month"
+        assert monthly.alert(NOW + 39 * DAY) == "", monthly.alert(NOW + 39 * DAY)
+        assert "41 days" in monthly.alert(NOW + 41 * DAY), monthly.alert(NOW + 41 * DAY)
+        assert monthly.alert(NOW + 41 * DAY, node="node2") == "", "a node that does not drill reports its old one"
+        assert monthly.drilled(now=NOW + 41 * DAY), "no drill in the next month"
+        assert monthly.alert(NOW + 41 * DAY) == ""
+    with a_drill(verify=VERIFY_DAMAGED) as bad:
+        bad.run("run")
+        assert "failed" in bad.alert(NOW)
+        bad.run("run", now=NOW + DAY / 2)
+        assert bad.calls().count("verify") == 2, "a failed drill is repeated at once"
+        assert "failed" in bad.alert(NOW + 41 * DAY) and "41 days" in bad.alert(NOW + 41 * DAY)
+        (bad.root / "verify").write_text(VERIFY_OK)
+        assert bad.drilled(now=NOW + DAY), "a failed drill is not repeated the next day"
+        assert bad.alert(NOW + DAY) == "", "a success does not end the alert"
+    with a_drill(verify=VERIFY_DAMAGED) as moved:
+        moved.run("run")
+        assert "failed" in moved.alert(NOW, node="node2"), "a failure is silent once the turn moves to another node"
+    with a_drill() as cut:
+        assert cut.drilled()
+        record = json.loads((cut.home / "drill.json").read_text())
+        (cut.home / "drill.json").write_text(json.dumps({**record, "tried": NOW + 41 * DAY - 60}))
+        assert "41 days" in cut.alert(NOW + 41 * DAY), "silent while every drill is cut off"
+        # Another node had the turn in between, and here a new drill has just begun.
+        cut.run("run", now=NOW + 41 * DAY - 120, node="node1")
+        cut.run("run", now=NOW + 41 * DAY - 60)
+        (cut.home / "drill.json").write_text(json.dumps({**record, "tried": NOW + 41 * DAY - 60}))
+        assert cut.alert(NOW + 41 * DAY) == "", "an old record is told although the turn has just come"
+        assert "42 days" in cut.alert(NOW + 42 * DAY)
+    with a_drill(size=0) as new:
+        new.run("run")
+        assert "verify" not in new.calls() and new.alert(NOW) == "", "a new cluster without a backup fails its drill"
+        assert "41 days" in new.alert(NOW + 41 * DAY), "a drill that never ran is not told"
+    two_sync = copy.deepcopy(OK)
+    two_sync["members"][2]["role"] = "sync_standby"
+    with a_drill() as other:
+        assert [other.drilled(cluster=two_sync, node=n) for n in ("node1", "node3", "node2")] == [False, False, True], \
+            "without an asynchronous replica exactly one of the others drills"
+
+
+def drill_process(drilled):
+    """A drill by hand as a process of its own: its command and environment."""
+    code = "import sys, pathlib, drill; drill.HOME = pathlib.Path(sys.argv[1]); drill.main('now')"
+    env = {**os.environ, "PATH": f"{drilled.root}/bin:{os.environ['PATH']}", "NODE_NAME": "node3", "NODE_IP": "127.0.0.1",
+           "PYTHONPATH": str(pathlib.Path(__file__).resolve().parent), "PYTHONDONTWRITEBYTECODE": "1",
+           "PGBACKREST_REPO1_PATH": f"{drilled.root}/repo", "PGBACKREST_STANZA": "main"}
+    return [sys.executable, "-c", code, str(drilled.home)], env
+
+
+def check_drill_stopped_twice():
+    # Like pgBackRest: a process of its own goes on writing files when only the first one is killed.
+    worker = ('mkdir -p "$PGBACKREST_PG1_PATH"; (i=0; while [ $i -lt 40000 ]; do i=$((i+1)); : > "$PGBACKREST_PG1_PATH/$i"; done) & '
+              'sleep 60')
+    with a_drill(restore=worker) as cut:
+        command, env = drill_process(cut)
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
+            until = time.monotonic() + 20
+            while not (cut.home / "drill/data/500").exists():
+                assert time.monotonic() < until and process.poll() is None, "it did not get to the restore"
+                time.sleep(0.01)
+            while process.poll() is None:
+                assert time.monotonic() < until, "it does not stop"
+                process.send_signal(signal.SIGINT)
+                time.sleep(0.005)
+            log = process.stdout.read()
+        assert not (cut.home / "drill").exists(), f"the copy is still there after Ctrl-C twice: {log}"
+        assert cut.alert(time.time()) == "", f"a stopped drill is told as a failed one: {log}"
+
+
+def check_drill_interrupted(end):
+    with a_drill(pg_amcheck="exec sleep 60") as cut:
+        command, env = drill_process(cut)
+        first = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            until = time.monotonic() + 20
+            while "pg_amcheck" not in cut.calls():
+                assert time.monotonic() < until and first.poll() is None, f"it did not get to pg_amcheck: {cut.calls()}"
+                time.sleep(0.05)
+            second = subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)
+            assert second.returncode and "running" in second.stderr, f"two drills at once: {second}"
+            assert (cut.home / "drill").exists(), "the second one removed the copy of the first"
+            first.send_signal(end)
+            assert first.wait(20) != 0
+        finally:
+            first.kill()
+            log = first.communicate()[0]
+        assert not (cut.home / "drill").exists(), f"the copy is still there after {end.name}"
+        assert "Traceback" not in log, f"{end.name}: {log}"
+        assert cut.alert(time.time()) == "", "an interrupted drill is told as a failed one"
+        # As after SIGKILL: nobody cleaned up, and it is not this node's turn.
+        (cut.home / "drill/data").mkdir(parents=True)
+        cut.run("run", node="node1")
+        assert not (cut.home / "drill").exists(), "a copy left behind by a crash fills the disk"
+
+
 @contextlib.contextmanager
 def throwaway_postgres():
     """psql in a new server that ends with the block: run(role, database, sql, *options) gives exit code and output."""
@@ -1400,5 +1645,10 @@ check_node_alerts()
 check_alert_text()
 check_changing_problems()
 check_backup_alerts()
+check_drill()
+check_drill_turns()
+check_drill_stopped_twice()
+check_drill_interrupted(signal.SIGTERM)
+check_drill_interrupted(signal.SIGINT)
 check_create_app()
 print("ok")

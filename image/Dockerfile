@@ -27,7 +27,7 @@ RUN for extension in ${EXTENSIONS}; do \
 COPY --from=etcd /usr/local/bin/etcd /usr/local/bin/etcdctl /usr/local/bin/etcdutl /usr/local/bin/
 COPY patroni.yml.tmpl /etc/patroni/patroni.yml.tmpl
 COPY pgbouncer.ini.tmpl pgbouncer-role.sql /etc/pgbouncer/
-COPY --chmod=0755 entrypoint.sh cluster.py monitor.py /usr/local/bin/
+COPY --chmod=0755 entrypoint.sh cluster.py drill.py monitor.py /usr/local/bin/
 USER postgres
 # The base image sets SIGINT, which is for a bare postgres; Patroni shuts down on SIGTERM.
 STOPSIGNAL SIGTERM

@@ -48,6 +48,7 @@ HAProxy ve PgBouncer her düğümde çalışır; hangi düğümün adresi verili
 | **Commit kaybolmaz** | Commit, ikinci bir düğüm de alınca onaylanır. Hiç replika kalmazsa yazma bekler. |
 | **Devralma** | Patroni senkron replikayı terfi ettirir; etcd tek primary olmasını sağlar. Lab'da 26-34 saniye sürdü. |
 | **Yedek** | Haftalık tam, günlük fark, sürekli WAL arşivi, AES-256, yaklaşık dört hafta saklanır. |
+| **Geri yükleme tatbikatı** | Ayda bir, bir replika son yedeği ayrı bir volume'a geri yükler, açar ve `pg_amcheck` çalıştırır. Başarısız olursa ya da gecikirse uyarı gelir. |
 | **Uyarı** | Takılan arşiv, eski yedek, dolan disk, kayıp düğüm, replikasyon gecikmesi ve başkaları [ntfy](https://ntfy.sh) ile telefonunuza gelir. `.env`'de `NTFY_URL`'i doldurun: [operasyon](docs/OPERASYON.md). |
 | **Güncelleme** | `scripts/update-node.sh` tek düğümü günceller; küme o düğümü kaybetmeye hazır değilse başlamaz. `--no-build` eski imaja döner. |
 | **Major yükseltme ön kontrolü** | `scripts/update/check-upgrade.sh`, PostgreSQL 14'ten 18'e `pg_upgrade`'i neyin durduracağını ve hangi işlerin kalacağını listeler. Salt okunur. |
@@ -107,6 +108,7 @@ HAProxy 24 saat sessiz kalan bağlantıyı keser.
 | Servis | Bugün | Kapatılabilir mi |
 |---|---|---|
 | PostgreSQL + Patroni, etcd, yedek | açık | hayır, küme bunlara dayanır |
+| Geri yükleme tatbikatı (`drill`) | açık | hayır; ayda bir, tek bir replika dışında bekler |
 | İzleme (`monitor`) | açık | hayır; `NTFY_URL` boşsa yalnızca log'una yazar |
 | HAProxy | varsayılan açık | evet, load balancer'ı zaten olanlar için |
 | PgBouncer | varsayılan açık | evet, bağlantı havuzunu kendisi tutan uygulamalar için |

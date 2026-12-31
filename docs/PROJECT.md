@@ -33,6 +33,7 @@ Type: service, scripts
 | haproxy | istemciyi doğru düğüme yollar, isteğe bağlı | HAProxy 3.4.11 |
 | pgbouncer | bağlantı havuzu, isteğe bağlı | PgBouncer 1.26.2 |
 | backup | yedek zamanlama | pgBackRest 2.60.2, Python |
+| drill | aylık geri yükleme tatbikatı | pgBackRest, pg_amcheck, Python |
 | monitor | uyarı: ntfy ve nabız | Python |
 
 ## Decisions
@@ -48,3 +49,4 @@ Type: service, scripts
 - 010-wal-replikada-bekler.md — `archive_mode=always`; WAL arşive girene kadar üç düğümde de durur
 - 011-izleme.md — her düğümde `monitor` servisi; uyarı ntfy'ye, nabız dışarıdaki bir servise
 - 012-uygulama-erisimi.md — uygulama başına sahip ve kullanıcı rolü; veritabanları herkese kapalı; HAProxy boşta 24 saat bekler
+- 013-tatbikat.md — `drill` servisi ayda bir son yedeği asenkron replikada geri yükler ve denetler

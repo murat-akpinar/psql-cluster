@@ -216,7 +216,7 @@ Rules:
   - Acceptance: a silent query longer than 30 minutes and an idle pool connection are tried through HAProxy; `timeout client/server` is set to match, or the limit is documented
   - Acceptance: a sample client reconnects during a failover; `docs/OPERASYON.md` says that a transaction whose `COMMIT` got no reply may have been written, and how to handle it
 
-- [ ] The restore drill is regular and automatic
+- [x] The restore drill is regular and automatic
   - Uses: the steps written in the restore box
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high

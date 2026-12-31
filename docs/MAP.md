@@ -3,7 +3,7 @@
 Bookmarks, read in every session: one line per directory, no file or function lists. Updated in the same commit when a directory, a feature marker or a shared helper is added, moved or removed.
 
 ## Directories
-- `image/` → PostgreSQL, Patroni, etcd, pgBackRest ve PgBouncer imajı; küme kontrolü, yedek döngüsü, izleme ve uyarı, PgBouncer ayarı ve rolü
+- `image/` → PostgreSQL, Patroni, etcd, pgBackRest ve PgBouncer imajı; küme kontrolü, yedek döngüsü, geri yükleme tatbikatı, izleme ve uyarı, PgBouncer ayarı ve rolü
 - `haproxy/` → istemci yönlendirme ayarı
 - `scripts/` → host'ta çalışan betikler: ilk kurulum, uygulama veritabanı ve rolleri, düğüm güncelleme, erişim denetimi, lab'da devralma denemesi; `update/` → major yükseltme ön kontrolü ve provası
 - `lab/` → tek makinede üç düğüm için ortam dosyaları, devralmaya dayanan örnek istemci
@@ -20,3 +20,4 @@ Bookmarks, read in every session: one line per directory, no file or function li
 |---|---|
 | Küme bir düğümü kaybetmeye hazır mı | `image/cluster.py healthy` |
 | Son yedek yeterince yeni mi, sonrasında WAL boşluğu var mı | `image/cluster.py backup-check` |
+| Son yedek gerçekten açılıyor mu | `image/drill.py now` |

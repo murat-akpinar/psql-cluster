@@ -291,6 +291,7 @@ docker compose exec monitor monitor.py test    # telefona "Alerts from this node
 | `etcd: …` | düğümün etcd'si yanıt vermiyor ya da sağlıksız; neden satırda | `docker compose logs etcd` |
 | `wal: … not in the archive yet` | bir WAL 15 dakikadır arşive girmedi | [WAL arşivi takıldı mı](#wal-arşivi-takıldı-mı) |
 | `backup: …` | bir saattir: 30 saat içinde temiz yedek yok, arşivde boşluk var ya da son yedek bozuk sayfa içeriyor | [Yedek](#yedek) |
+| `drill: the restore drill failed: …`, `drill age: no restore drill has succeeded …` | yedek geri yüklenemedi ya da 40 gündür başarılı tatbikat yok | [Geri yükleme tatbikatı](#geri-yükleme-tatbikatı) |
 | `disk: …`, `backup disk: …` | disk %80 dolu | yer aç; `pg_wal`'dan elle dosya silme |
 | `postgres: … connections are in use` | bağlantıların %80'i dolu | uygulamanın havuzu; [PgBouncer](#pgbouncer) |
 | `postgres: a transaction is open for …` | bir saatten eski transaction | `SELECT pg_terminate_backend(<pid>)`; önce ne olduğuna bak |
@@ -299,7 +300,7 @@ docker compose exec monitor monitor.py test    # telefona "Alerts from this node
 | `certificates: …` | 45 günden az kaldı; üç düğümünki aynı gün biter | sertifikaları yenile (adımları Phase 3'te denenecek); `resolved` yalnızca **dosyanın** yeni olduğunu söyler, servisler yeniden başlayana kadar eskisini sunar |
 | `…: the check failed`, `…: the check gives no answer` | denetim yanıt alamadı | servis kapalı; yanıt yoksa çoğunlukla NFS takılmış |
 
-- Kümenin tamamını ilgilendiren uyarıları yalnızca lider yollar. Lider değişirse süren sorun yeniden bildirilir.
+- Kümenin tamamını ilgilendiren uyarıları yalnızca lider yollar. Lider değişirse süren sorun yeniden bildirilir. Tatbikatın başarısızlığını hangi düğümde olduysa o, gecikmesini sırası gelen düğüm yollar.
 - Uyarı gönderilemezse dakikada bir yeniden denenir, `monitor` `unhealthy` olur ve nabız durur: `docker compose logs monitor`.
 - ntfy'ye ulaşılamazken başlayıp biten sorun telefona gelmez, yalnızca `monitor` log'unda kalır.
 - Planlı bakım (düğüm 3 dakikadan uzun kapalı) da uyarı yollar.
@@ -442,6 +443,28 @@ docker compose exec backup pgbackrest info
 docker compose exec backup cluster.py backup-check
 ```
 
+### Geri yükleme tatbikatı
+
+`drill` servisi ayda bir, asenkron replikada (`patronictl list`'te `Replica`), son yedeği ayrı bir volume'a geri yükler, açar, `pg_amcheck` ile denetler ve siler. Çalışan kümeye ve depoya yazmaz. Elle, herhangi bir düğümde:
+
+```bash
+docker compose exec drill drill.py now; echo "çıkış: $?"    # 0: yedek açıldı ve temiz
+docker compose exec drill drill.py check                    # bu düğümdeki son tatbikat
+docker compose logs drill
+```
+
+- O düğümün Docker diskinde verinin bir kopyası + 1 GB yer ister; disk %80'i geçecekse başlamaz. Sürerken disk ve NFS yükü artar.
+- Ctrl-C tatbikatı durdurur ve kopyayı siler. Terminal koptuysa tatbikat sürer; `docker compose restart drill` durdurur, kopya açılışta silinir.
+- Başarısız tatbikat, sıra hâlâ o düğümdeyse ertesi gün yinelenir. Uyarı **o düğümdeki** ilk başarılı tatbikatla biter, rol değişse de sürer: düzelttikten sonra **uyaran düğümde** `drill.py now` çalıştır.
+
+| Log | Ne yapmalı |
+|---|---|
+| `pgbackrest verify does not call the repository ok` | üstünde `invalid` yazan yedek ya da WAL depoda bozuk. Primary'de hemen tam yedek al (`docker compose exec backup pgbackrest --type=full backup`), yinele ve log'da yeni yedeğin `valid` olduğuna bak; yedek diskini denetle. Uyarı, bozuk dosya saklama süresi dolup silinene kadar (yaklaşık 4 hafta) sürer ve o arada tatbikat geri yüklemeye geçmez |
+| `restore of … failed`, `the restored server does not start`, `could not read all WAL` | neden üstündeki satırlarda; yeni tam yedek al, yinele |
+| `pg_amcheck failed` | adı yazan index ya da tablo bozuk, büyük olasılıkla primary'de de. Index: `REINDEX INDEX CONCURRENTLY <ad>`, yeni yedek, yinele. Tablo: önce [Yedek bozuk sayfa içeriyor](#yedek-bozuk-sayfa-içeriyor) |
+| `WAL is missing: the replay ended at …` | arşivde boşluk var, ondan sonrasına dönülemez: hemen yeni tam yedek al, yinele |
+| `no room` | diskte yer aç |
+
 ### Yedek bozuk sayfa içeriyor
 
 `pgbackrest info` çıktısında `error(s) detected during backup`, `backup` log'unda `invalid page checksum found in file … at page …`: primary'nin diskinde bozuk bir sayfa var ve yedeğe de girdi. Böyle bir yedek geçerli sayılmaz.
@@ -464,8 +487,8 @@ Replikaların kendi kopyası çoğunlukla sağlamdır: primary'yi bir replikaya 
 
 `backup` log'unda `the repository is empty but this cluster has archived WAL before`: `BACKUP_DIR` boş görünüyor, oysa küme daha önce arşive yazmış. Yeni depo açılmaz, yedek alınmaz, `backup-check` hata verir; WAL düğümlerde bekler.
 
-- **Konteyner başlarken disk bağlı değildi:** diski host'ta bağla, yeniden başlatma gerekmez. Bekleyen WAL bir iki dakikada, zamanı gelmiş yedek en geç 10 dakikada kendiliğinden gider.
-- **Disk konteyner çalışırken değişti, koptu ya da sökülüp yeniden bağlandı:** konteyner eski bağlantıda kalır. Her düğümde, replikalar önce, primary en son (önce devret): `docker compose restart db backup monitor`.
+- **Konteyner başlarken disk bağlı değildi:** diski host'ta bağla, yeniden başlatma gerekmez. Bekleyen WAL bir iki dakikada, zamanı gelmiş yedek en geç 10 dakikada kendiliğinden gider. Sonradan bağlanan disk `drill` ve `monitor` içinde salt okunur **olmaz**; onlar depoya yazmaz, ama korumayı geri getirmek için uygun bir anda `docker compose restart drill monitor`.
+- **Disk konteyner çalışırken değişti, koptu ya da sökülüp yeniden bağlandı:** konteyner eski bağlantıda kalır. Her düğümde, replikalar önce, primary en son (önce devret): `docker compose restart db backup drill monitor`.
 - **Depo gerçekten yeniyse** (eski disk bozuldu, yeri değişti): önce üç düğümü de yukarıdaki gibi yeniden başlat, sonra primary'de bir kez `docker compose exec backup pgbackrest stanza-create`. İlk tam yedek 10 dakika içinde başlar; ondan öncesine dönülemez.
 - Yeni kümede, ilk yedekten önce primary değişirse `the repository is empty` yine çıkabilir: diskin bağlı olduğunu gör, sonra aynı `stanza-create`.
 - `the repository cannot be read: …`: depo orada ama okunamıyor (izin, yanlış `BACKUP_CIPHER_PASS`); neden satırda yazar. `stanza-create` çalıştırma.

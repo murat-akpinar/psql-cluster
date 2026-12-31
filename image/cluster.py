@@ -233,6 +233,12 @@ def archive_folder():
     return max(stanza.glob("*-*"), key=lambda folder: int(folder.name.split("-")[1]), default=stanza / "none")
 
 
+def archived_segments():
+    # The names are read from the directory because "pgbackrest repo-ls" also looks into every file: slow over NFS.
+    stored = [STORED_SEGMENT.fullmatch(f.name) for f in archive_folder().glob("*/*")]
+    return [match[1] for match in stored if match and len(match[1]) == 24]
+
+
 def newest_history(pg_wal):
     return max(pg_wal.glob("*.history"), default=None)
 
@@ -251,10 +257,7 @@ def wal_gap(info):
     pg_wal = pathlib.Path(os.environ["PGBACKREST_PG1_PATH"], "pg_wal")
     # Waiting files first: one that is archived in between is then seen twice, not missed.
     waiting = [f.stem for f in pg_wal.glob("archive_status/*.ready") if re.fullmatch(r"[0-9A-F]{24}", f.stem)]
-    # The names are read from the directory because "pgbackrest repo-ls" also looks into every file: slow over NFS.
-    stored = [STORED_SEGMENT.fullmatch(f.name) for f in archive_folder().glob("*/*")]
-    archived = [match[1] for match in stored if match and len(match[1]) == 24]
-    lost = lost_wal(last["archive"]["start"], archived + waiting, *timeline_history())
+    lost = lost_wal(last["archive"]["start"], archived_segments() + waiting, *timeline_history())
     if not lost:
         return None
     log, number = divmod(lost[0], SEGMENTS_PER_LOG)
