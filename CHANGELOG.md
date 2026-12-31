@@ -41,6 +41,7 @@
 - Refuse an empty backup repository on a cluster that has archived before
 - Keep the clean backups when full backups are damaged
 - Let the database start after a reboot that follows a certificate renewal
+- Let the certificate check close its connections without an error in the log
 
 ### Maintenance
 

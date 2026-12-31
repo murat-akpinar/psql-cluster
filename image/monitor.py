@@ -5,6 +5,7 @@
   test   send one notification now
   alive  exit 0 when the monitor is running and its alerts get through
 """
+import contextlib
 import http.client
 import json
 import os
@@ -224,7 +225,12 @@ def served_end(port):
     node = os.environ["NODE_IP"]
     with socket.create_connection((node, port), HTTP_TIMEOUT) as plain, \
          context.wrap_socket(plain, server_hostname=node) as tls:
-        return tls.getpeercert()["notAfter"]
+        end = tls.getpeercert()["notAfter"]
+        # Without the closing message of TLS, PostgreSQL and Patroni log an error for every look. Whether the service
+        # answers it does not matter: the certificate is read.
+        with contextlib.suppress(OSError):
+            tls.unwrap()
+        return end
 
 
 def served_certificates():

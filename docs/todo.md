@@ -247,7 +247,7 @@ Rules:
   - Acceptance: on the VMs, one hour of `pgbench` with data larger than RAM and a full backup at the same time → the leader does not change and WAL archiving does not fall behind
   - Acceptance: TPS and p95 latency are written down together with the cost of synchronous replication; whether etcd needs its own disk is decided
 
-- [ ] The certificate check of `monitor` leaves no errors in the log of `db`
+- [x] The certificate check of `monitor` leaves no errors in the log of `db`
   - Why: it closes the TLS connection without a request, so once a minute Patroni logs a traceback (`no attribute 'requestline'`) and PostgreSQL an `SSL error: unexpected eof` on every node; real errors get lost in it (seen in the load test, 2027-01-01)
   - Uses: `image/monitor.py` (`served_certificates`)
   - Run: sonnet/medium
@@ -274,6 +274,20 @@ Rules:
   - Agents: test-runner
   - Acceptance: a `docker exec` or `docker compose exec` with `-T` or `-i` and no stated input (`<`, `<<`, a pipe, or an `exec < /dev/null` before it) in `scripts/` fails the lint command, with its file and line
   - Acceptance: today's scripts pass; a planted bad call in a test fails
+
+- [ ] The health check of HAProxy leaves no errors in the log of `db`
+  - Why: `nc -z` on port 5000 is passed on to the primary and closed at once, so PostgreSQL logs `could not receive data from client: Connection reset by peer` there: 60 lines in five minutes in the lab, 22 for 30 tries by hand (2027-01-01)
+  - Uses: `compose.yaml` (`healthcheck` of `haproxy`), `haproxy/haproxy.cfg`
+  - Run: sonnet/medium
+  - Agents: test-runner
+  - Acceptance: in the lab, five minutes of the primary's `db` log have no such line; a HAProxy that does not listen is still unhealthy
+
+- [ ] The tests leave no core dumps behind
+  - Why: the drill tests stop a stand-in for `postgres` with SIGQUIT, and each run leaves about 15 `core.*` files in the current directory (541 in the repository root on 2027-01-01); run from `image/`, they make `check_passwords_not_logged` fail with a `UnicodeDecodeError` until they are deleted
+  - Uses: `image/test_cluster.py` (`check_drill` and `Drill`)
+  - Run: sonnet/medium
+  - Agents: test-runner
+  - Acceptance: a test run leaves no new `core.*` file, from the repository root and from `image/`; the test still sends SIGQUIT
 
 - [ ] The upgrade tests do not depend on how busy the machine is
   - Run: sonnet/medium

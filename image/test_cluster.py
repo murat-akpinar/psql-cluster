@@ -1308,23 +1308,35 @@ def issue_certificate(folder, name, days):
 
 @contextlib.contextmanager
 def tls_service(port, certificate):
-    """Presents a certificate, as PostgreSQL does to a client that starts with TLS."""
+    """Presents a certificate, as PostgreSQL does to a client that starts with TLS. Like the real services it takes a
+    connection that ends without the closing message of TLS for an error."""
+    cut_off = []
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certificate)
     context.set_alpn_protocols(["postgresql"])
+
+    def answer(client):
+        # A client that refuses the certificate ends the handshake.
+        with client, contextlib.suppress(OSError), \
+             context.wrap_socket(client, server_side=True, suppress_ragged_eofs=False) as tls:
+            try:
+                tls.recv(1)
+            except OSError as error:
+                cut_off.append(error)
+
     with socket.create_server(("127.0.0.77", port)) as server:
         def serve():
             with contextlib.suppress(OSError):  # closed at the end of the block
                 while True:
-                    client, _ = server.accept()
-                    # A client that refuses the certificate ends the handshake.
-                    with client, contextlib.suppress(OSError), context.wrap_socket(client, server_side=True) as tls:
-                        tls.recv(1)
-        threading.Thread(target=serve, daemon=True).start()
+                    answer(server.accept()[0])
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
         try:
             yield
         finally:
             server.shutdown(socket.SHUT_RDWR)
+            thread.join(10)
+    assert not cut_off, f"the check leaves an error in the log of the service on {port}: {cut_off}"
 
 
 def served_alerts(folder, **certificates):
