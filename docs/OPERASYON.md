@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab" ve "Erişim kurallarını denemek" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Erişim kurallarını denemek" ve "Devralmayı denemek" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -61,6 +61,20 @@ scripts/check-access.sh
 
 - Denemeler düğüm adresinden çıkar; yalnızca ayrı bir `CLIENT_CIDR` için gevşetilmiş bir satırı göremez.
 - Yarıda öldürülürse rol ve veritabanı kalabilir, sonraki çalıştırma "already exists" deyip durur. İçinde yalnızca `written` tablosu olduğunu gördükten sonra primary'de `DROP DATABASE access_check;` ve `DROP ROLE access_check;`.
+
+## Devralmayı denemek
+
+Yalnızca lab'da (`pg1`, `pg2`, `pg3`); primary'yi öldürür, replikaları durdurur. Önce sorar, `--yes` soruyu atlar:
+
+```bash
+scripts/check-failover.sh   # 1-1,5 dakika
+```
+
+HAProxy üzerinden sürekli yazarken üç şeyi dener: primary öldürülünce onaylanan her satır yeni primary'de mi, eski primary `pg_rewind` ile replika olarak dönüyor mu, iki replika da kapalıyken yazma bekleyip biri dönünce sürüyor mu. `failover_check` adlı geçici bir rol ve veritabanı açar, sonunda siler.
+
+- Devralma lab'da 26-34 saniye sürdü; bu sürede yazma durur. Süreyi `ttl: 30` belirler: ölen primary'nin kilidi en geç 30 saniyede düşer.
+- Öldürülen konteyner kendiliğinden kalkmaz (`docker kill` elle durdurma sayılır): `docker start pgN-db-1`.
+- Ctrl-C ve hata sonrası düğümleri kendisi açar, rolü ve veritabanını siler. `kill -9` ile öldürülürse kalabilirler: üç düğümde `docker start pgN-db-1`; veritabanında yalnızca `written` ve `acked` tabloları olduğunu gördükten sonra primary'de `DROP DATABASE failover_check;` ve `DROP ROLE failover_check;`.
 
 ## Ayar değiştirmek
 

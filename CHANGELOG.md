@@ -11,6 +11,7 @@
 ### Features
 
 - Erişim kurallarını deneyen betik
+- Add a lab script that proves failover loses no data
 
 ### Fixes
 

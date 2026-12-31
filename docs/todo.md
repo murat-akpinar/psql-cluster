@@ -24,7 +24,8 @@ Rules:
   - Acceptance: TLS'siz bağlantı, ağdan superuser, sertifikasız etcd ve sertifikasız Patroni POST reddedilir
   - Acceptance: `sslmode=verify-full` ile üç HAProxy'nin 5000 portundan yazılır
 
-- [ ] Devralma veri kaybetmez
+- [x] Devralma veri kaybetmez
+  - Produces: `scripts/check-failover.sh` (yalnızca lab; primary'yi öldürür, onaylanan bir satır eksikse 1 döner)
   - Run: opus/high
   - Agents: test-runner
   - Acceptance: sürekli yazarken primary `docker kill` edilir → onaylanan her satır yeni primary'de
