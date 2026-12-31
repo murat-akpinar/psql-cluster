@@ -8,71 +8,71 @@ Rules:
 - **The last box of every phase is the security and test closure.** It cannot be skipped; the next phase doesn't start until it passes.
 - Acceptance commands are bash; run them with the Bash tool (Git Bash on Windows).
 
-## Phase 1: Küme ayağa kalkar
+## Phase 1: The cluster comes up
 
-- [x] İmaj derlenir ve lab'da üç düğüm açılır
+- [x] The image builds and three nodes start in the lab
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
-  - Acceptance: `scripts/init-secrets.sh lab/common.env` iki kez çalışınca ikincisi hiçbir sırrı ve sertifikayı değiştirmez
-  - Acceptance: üç düğümde `docker compose exec db cluster.py healthy` → 0
+  - Acceptance: when `scripts/init-secrets.sh lab/common.env` runs twice, the second run changes no secret and no certificate
+  - Acceptance: on all three nodes `docker compose exec db cluster.py healthy` → 0
   - Acceptance: `patronictl list main`: 1 Leader, 1 Sync Standby, 1 Replica
 
-- [x] TLS ve erişim kuralları gerçekten reddediyor
-  - Produces: `scripts/check-access.sh` (primary düğümde çalışır; kurallardan biri gevşekse 1 döner)
+- [x] TLS and the access rules really refuse
+  - Produces: `scripts/check-access.sh` (runs on the primary's node; returns 1 if any rule is loose)
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
-  - Acceptance: TLS'siz bağlantı, ağdan superuser, sertifikasız etcd ve sertifikasız Patroni POST reddedilir
-  - Acceptance: `sslmode=verify-full` ile üç HAProxy'nin 5000 portundan yazılır
+  - Acceptance: a connection without TLS, a superuser from the network, etcd without a certificate and a Patroni POST without a certificate are refused
+  - Acceptance: writes with `sslmode=verify-full` succeed through port 5000 of all three HAProxies
 
-- [x] Devralma veri kaybetmez
-  - Produces: `scripts/check-failover.sh` (yalnızca lab; primary'yi öldürür, onaylanan bir satır eksikse 1 döner)
+- [x] A failover loses no data
+  - Produces: `scripts/check-failover.sh` (lab only; kills the primary, returns 1 if an acknowledged row is missing)
   - Run: opus/high
   - Agents: test-runner
-  - Acceptance: sürekli yazarken primary `docker kill` edilir → onaylanan her satır yeni primary'de
-  - Acceptance: iki replika da kapalıyken yazma bekler, biri dönünce sürer
-  - Acceptance: eski primary `pg_rewind` ile replika olarak döner
+  - Acceptance: the primary is killed with `docker kill` during continuous writes → every acknowledged row is on the new primary
+  - Acceptance: writes wait while both replicas are down and continue when one is back
+  - Acceptance: the old primary returns as a replica by `pg_rewind`
 
-- [ ] İlk veri girmeden sabitlenecek ayarlar
-  - Neden: `bootstrap.dcs` ve `initdb` yalnızca ilk kurulumda okunur; sonradan değiştirmek restart ya da veriyi yeniden yükleme ister
+- [ ] Settings to fix before the first data goes in
+  - Why: `bootstrap.dcs` and `initdb` are read only at the first setup; changing them later needs a restart or reloading the data
   - Run: opus/high
   - Agents: test-runner
-  - Acceptance: `pg_stat_statements` yüklü; üç düğümde `SHOW shared_preload_libraries` onu gösterir ve primary'de görünümü sorgulanır
-  - Acceptance: günlük satırında kullanıcı, veritabanı ve uygulama adı var; yavaş sorgu ve uzun autovacuum günlüğe düşer
-  - Acceptance: işlem açıkken boşta kalan oturum süre sınırında kapatılır
-  - Acceptance: `COLLATE "tr-x-icu"` ile sıralama ç, ğ, ı, ö, ş, ü için doğru; varsayılan C.UTF-8'in bunu yapmadığı ve ne zaman gerektiği `docs/OPERASYON.md`'de
-  - Acceptance: RAM ve diske göre `shared_buffers`, `effective_cache_size`, `max_wal_size`, `random_page_cost` için kısa bir tablo `docs/OPERASYON.md`'de
+  - Acceptance: `pg_stat_statements` is loaded; `SHOW shared_preload_libraries` lists it on all three nodes and its view can be queried on the primary
+  - Acceptance: log lines carry the user, database and application name; slow queries and long autovacuum runs are logged
+  - Acceptance: a session left idle in an open transaction is closed at the time limit
+  - Acceptance: sorting with `COLLATE "tr-x-icu"` is correct for ç, ğ, ı, ö, ş, ü; `docs/OPERASYON.md` says that the default C.UTF-8 does not do this, and when it is needed
+  - Acceptance: a short table of `shared_buffers`, `effective_cache_size`, `max_wal_size`, `random_page_cost` by RAM and disk is in `docs/OPERASYON.md`
 
-- [ ] HAProxy `.env`'den kapatılabilir
+- [ ] HAProxy can be turned off from `.env`
   - Uses: `docs/decisions/006-haproxy-istege-bagli.md`; `scripts/check-access.sh`, `scripts/update-node.sh`
-  - Produces: `haproxy` compose profili, `.env.example`'da `COMPOSE_PROFILES`
+  - Produces: the `haproxy` compose profile, `COMPOSE_PROFILES` in `.env.example`
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
-  - Acceptance: `.env.example` ile HAProxy başlar; profil listeden çıkarılınca başlamaz ve üç düğümde `cluster.py healthy` yine 0 döner
-  - Acceptance: HAProxy kapalıyken `host=<üç düğüm> port=5432 target_session_attrs=read-write sslmode=verify-full` ile primary'ye yazılır
-  - Acceptance: HTTPS `8008/primary` yalnızca primary'de, `8008/replica` yalnızca replikalarda 200 döner
-  - Acceptance: `scripts/check-access.sh` ve `scripts/update-node.sh` HAProxy kapalıyken de çalışır; ilki 5000 ve 5001'i atladığını yazar
-  - Acceptance: `docs/OPERASYON.md`'de load balancer ayarları, çalışan kurulumda HAProxy'yi kapatma ve eski `.env`'ye `COMPOSE_PROFILES` ekleme adımı; README'ler güncel
+  - Acceptance: HAProxy starts with `.env.example`; with the profile removed from the list it does not start, and `cluster.py healthy` still returns 0 on all three nodes
+  - Acceptance: with HAProxy off, `host=<three nodes> port=5432 target_session_attrs=read-write sslmode=verify-full` writes to the primary
+  - Acceptance: HTTPS `8008/primary` returns 200 only on the primary, `8008/replica` only on the replicas
+  - Acceptance: `scripts/check-access.sh` and `scripts/update-node.sh` also work with HAProxy off; the first one says that it skips 5000 and 5001
+  - Acceptance: `docs/OPERASYON.md` has the load balancer settings, how to turn HAProxy off in a running installation and the step that adds `COMPOSE_PROFILES` to an old `.env`; the READMEs are up to date
 
-- [ ] PgBouncer eklenir, `.env`'den kapatılabilir
-  - Uses: `docs/decisions/005-pgbouncer.md`, `docs/decisions/006-haproxy-istege-bagli.md`; HAProxy 5000 portu, `COMPOSE_PROFILES`
-  - Produces: `pgbouncer` compose profili, `NODE_IP:6432`
+- [ ] PgBouncer is added and can be turned off from `.env`
+  - Uses: `docs/decisions/005-pgbouncer.md`, `docs/decisions/006-haproxy-istege-bagli.md`; HAProxy port 5000, `COMPOSE_PROFILES`
+  - Produces: the `pgbouncer` compose profile, `NODE_IP:6432`
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
-  - Acceptance: `COMPOSE_PROFILES=haproxy,pgbouncer` iken üç düğümde servis sağlıklı; `pgbouncer` listede yokken başlamaz ve `cluster.py healthy` yine 0 döner
-  - Acceptance: HAProxy kapalıyken PgBouncer `.env`'de verilen hedefe gider; hedef de yoksa açık bir hatayla durur
-  - Acceptance: 6432'ye 500 istemci bağlanıp sorgu çalıştırır; üç havuzun toplamı `max_connections` altında kalır
-  - Acceptance: TLS'siz bağlantı, yanlış parola ve superuser 6432'den reddedilir; `sslmode=verify-full` ile yazılır
-  - Acceptance: yeni açılan rol, PgBouncer ayarı değişmeden bağlanır
-  - Acceptance: primary kapatılınca 6432'deki istemciler yeniden deneyince yeni primary'ye yazar
-  - Acceptance: `.env.example`, `scripts/init-secrets.sh`, README'ler ve `docs/OPERASYON.md` (hangi iş 5000'e, hangisi 6432'ye) güncel
+  - Acceptance: with `COMPOSE_PROFILES=haproxy,pgbouncer` the service is healthy on all three nodes; without `pgbouncer` in the list it does not start and `cluster.py healthy` still returns 0
+  - Acceptance: with HAProxy off, PgBouncer connects to the target given in `.env`; with no target either, it stops with a clear error
+  - Acceptance: 500 clients connect to 6432 and run queries; the three pools together stay below `max_connections`
+  - Acceptance: 6432 refuses a connection without TLS, a wrong password and a superuser; writes with `sslmode=verify-full` succeed
+  - Acceptance: a newly created role connects without a change to the PgBouncer settings
+  - Acceptance: after the primary is shut down, clients on 6432 write to the new primary when they retry
+  - Acceptance: `.env.example`, `scripts/init-secrets.sh`, the READMEs and `docs/OPERASYON.md` (which work goes to 5000 and which to 6432) are up to date
 
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: tests pass → `python3 -B image/test_cluster.py`
-  - Acceptance: lab'da duman turu: kur, primary'yi kapat, geri getir → üç düğüm `cluster.py healthy`
+  - Acceptance: smoke run in the lab: set up, shut the primary down, bring it back → `cluster.py healthy` on all three nodes
   - Acceptance: format and lint clean → `shellcheck scripts/*.sh image/entrypoint.sh`
-  - Acceptance: imaj taraması temiz → `trivy image --severity CRITICAL,HIGH <image>`
+  - Acceptance: image scan clean → `trivy image --severity CRITICAL,HIGH <image>`
   - Acceptance: no secret leaks → every match is looked at and none is a real value (code such as `password=payload.password` matches too; name the matches in **Verification**, a secret's value is never printed there) (Phase 1 scans the whole history, later phases start at the previous `chore: close phase` commit):
     `r=$(git log --grep='^chore: close phase' -1 --format=%H); [ -n "$r" ] && r="$r..HEAD"; git log -p $r -- . ':!.env.example' | grep -nEi "^\+.*(password|secret|token|api[_-]?key)[a-z_]*[[:space:]]*[:=][[:space:]]*[\"']?[^\$\"'[:space:]<{][^[:space:]]{5,}" | grep -vE 'environ|getenv|process\.env'`
   - Acceptance: `security-reviewer` returns PASS on the files changed in this phase (all of `security.md`, and `web.md` and `scripts.md` if present); findings are fixed or written to a decision record. Files:
@@ -81,59 +81,59 @@ Rules:
   - Acceptance: `.env.example` (if the project reads env variables) and `docs/MAP.md` up to date; a `MAP.md` directory line that has grown into a file list is cut back to its purpose
   - Acceptance: every `TODO` in code is done or turned into a box → `git grep --untracked -n "TODO" -- . ':!.claude' ':!docs' ':!*.md'`
 
-## Phase 2: Yedek ve güncelleme
+## Phase 2: Backup and updates
 
-- [ ] Yedek alınır ve failover'dan sonra sürer
+- [ ] Backups are taken and continue after a failover
   - Run: opus/high
   - Agents: test-runner
-  - Acceptance: `pgbackrest info` tam yedek ve kesintisiz WAL aralığı gösterir
-  - Acceptance: yeni replika yedekten kurulur
-  - Acceptance: failover sonrası sıradaki yedeği yeni primary alır
-  - Acceptance: yeni kümede ilk yedek PostgreSQL açıldıktan sonra 2 dakika içinde başlar (şimdi `backup_loop` veritabanı açılmadan hata alıp 10 dakika bekliyor; o sürede WAL arşivi de başarısız)
+  - Acceptance: `pgbackrest info` shows a full backup and an unbroken WAL range
+  - Acceptance: a new replica is built from the backup
+  - Acceptance: after a failover the new primary takes the next backup
+  - Acceptance: on a new cluster the first backup starts within 2 minutes after PostgreSQL is up (now `backup_loop` fails before the database is up and waits 10 minutes; WAL archiving fails during that time too)
 
-- [ ] Bağlanmamış yedek diski fark edilir
-  - Neden: NFS bağlı değilken klasör yine vardır; `backup_loop` boş depo görünce `stanza-create` çalıştırıp yedeği sessizce yerel diske başlatır (`image/cluster.py`)
+- [ ] An unmounted backup disk is noticed
+  - Why: the directory still exists when NFS is not mounted; `backup_loop` sees an empty repository, runs `stanza-create` and silently starts backing up to the local disk (`image/cluster.py`)
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
-  - Acceptance: kurulu kümede `BACKUP_DIR` boş bir klasöre çevrilince yeni stanza oluşmaz, yedek alınmaz, hata günlüğe düşer ve `cluster.py backup-check` sıfırdan farklı döner
-  - Acceptance: doğru depo geri gelince yedek ve WAL arşivi elle müdahale olmadan sürer
-  - Acceptance: yeni kümede ilk stanza oluşturma hâlâ çalışır
+  - Acceptance: when `BACKUP_DIR` of an existing cluster is pointed at an empty directory, no new stanza is created, no backup is taken, the error is logged and `cluster.py backup-check` returns non-zero
+  - Acceptance: when the right repository is back, backups and WAL archiving continue without manual work
+  - Acceptance: creating the first stanza on a new cluster still works
 
-- [ ] Geri yükleme denenir ve yazılır
+- [ ] Restore is tested and written down
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
-  - Acceptance: silinen tablo, silinmeden önceki ana dönülerek geri gelir
-  - Acceptance: üç düğüm de yokken yalnızca depo ve `.env` ile küme kurulur
-  - Acceptance: kesin adımlar `docs/OPERASYON.md`'de
+  - Acceptance: a dropped table comes back by restoring to the moment before it was dropped
+  - Acceptance: with all three nodes gone, the cluster is rebuilt from only the repository and `.env`
+  - Acceptance: the exact steps are in `docs/OPERASYON.md`
 
-- [ ] Kalıcı olarak ölen makinenin yerine yenisi konur
-  - Neden: `ETCD_CLUSTER_STATE` compose'da var ama `.env.example`'da ve dokümanda yok; boş diskle dönen düğüm etcd'ye kendiliğinden katılamaz
+- [ ] A permanently dead machine is replaced
+  - Why: `ETCD_CLUSTER_STATE` is in the compose file but not in `.env.example` or the docs; a node that returns with an empty disk cannot join etcd by itself
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
-  - Not: lab'da bir düğümün volume'ları silinecek; `docker compose down -v` önce onay ister
-  - Acceptance: sürekli yazarken bir düğümün verisi silinir, etcd üyesi çıkarılıp eklenir → üç düğüm `cluster.py healthy`, onaylanan satır kaybolmaz
-  - Acceptance: iki düğüm kalıcı giderse kalan tek düğümden küme yeniden kurulur; hangi satırların riskte olduğu yazılır
-  - Acceptance: iki durumun kesin adımları `docs/OPERASYON.md`'de
+  - Note: one node's volumes will be deleted in the lab; `docker compose down -v` needs approval first
+  - Acceptance: during continuous writes one node's data is deleted and its etcd member is removed and added again → `cluster.py healthy` on all three nodes, no acknowledged row is lost
+  - Acceptance: if two nodes are gone for good, the cluster is rebuilt from the one that is left; which rows are at risk is written down
+  - Acceptance: the exact steps for both cases are in `docs/OPERASYON.md`
 
-- [ ] Düğüm düğüm güncelleme
+- [ ] Node-by-node update
   - Run: opus/high
   - Agents: test-runner
-  - Acceptance: sürekli yazarken üç düğüm `update-node.sh` ile güncellenir, onaylanan satır kaybolmaz
-  - Acceptance: bir replika kapalıyken betik hiçbir şeye dokunmadan durur
-  - Acceptance: eski etikete dönüş çalışır
+  - Acceptance: during continuous writes all three nodes are updated with `update-node.sh`, no acknowledged row is lost
+  - Acceptance: with one replica down the script stops without touching anything
+  - Acceptance: going back to the old tag works
 
-- [ ] Eklenti ekleme
+- [ ] Adding an extension
   - Run: opus/high
   - Agents: test-runner
-  - Acceptance: pgvector kurulur; failover sonrası yeni primary'de sorgu çalışır
+  - Acceptance: pgvector is installed; after a failover a query works on the new primary
 
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: tests pass → `python3 -B image/test_cluster.py`
-  - Acceptance: lab'da duman turu: kur, primary'yi kapat, geri getir → üç düğüm `cluster.py healthy`
+  - Acceptance: smoke run in the lab: set up, shut the primary down, bring it back → `cluster.py healthy` on all three nodes
   - Acceptance: format and lint clean → `shellcheck scripts/*.sh image/entrypoint.sh`
-  - Acceptance: imaj taraması temiz → `trivy image --severity CRITICAL,HIGH <image>`
+  - Acceptance: image scan clean → `trivy image --severity CRITICAL,HIGH <image>`
   - Acceptance: no secret leaks → every match is looked at and none is a real value (code such as `password=payload.password` matches too; name the matches in **Verification**, a secret's value is never printed there) (Phase 1 scans the whole history, later phases start at the previous `chore: close phase` commit):
     `r=$(git log --grep='^chore: close phase' -1 --format=%H); [ -n "$r" ] && r="$r..HEAD"; git log -p $r -- . ':!.env.example' | grep -nEi "^\+.*(password|secret|token|api[_-]?key)[a-z_]*[[:space:]]*[:=][[:space:]]*[\"']?[^\$\"'[:space:]<{][^[:space:]]{5,}" | grep -vE 'environ|getenv|process\.env'`
   - Acceptance: `security-reviewer` returns PASS on the files changed in this phase (all of `security.md`, and `web.md` and `scripts.md` if present); findings are fixed or written to a decision record. Files:
@@ -142,57 +142,57 @@ Rules:
   - Acceptance: `.env.example` (if the project reads env variables) and `docs/MAP.md` up to date; a `MAP.md` directory line that has grown into a file list is cut back to its purpose
   - Acceptance: every `TODO` in code is done or turned into a box → `git grep --untracked -n "TODO" -- . ':!.claude' ':!docs' ':!*.md'`
 
-## Phase 3: Üretime hazırlık
+## Phase 3: Production readiness
 
-- [ ] İzleme ve uyarı kararı
+- [ ] Monitoring and alerting decision
   - Run: opus/high
   - Agents: test-runner
-  - Acceptance: başarısız WAL arşivi, eski yedek, dolan disk ve eksik düğüm uyarı üretir
-  - Acceptance: artan replikasyon gecikmesi, uzun süren işlem, `max_connections` sınırına yaklaşma, transaction ID yaşı (wraparound) ve checksum hatası uyarı üretir
-  - Acceptance: sertifikalar bitmeden en az 30 gün önce uyarı gelir (üç düğümünki aynı gün biter)
+  - Acceptance: failed WAL archiving, an old backup, a filling disk and a missing node raise an alert
+  - Acceptance: growing replication lag, a long-running transaction, getting close to the `max_connections` limit, transaction ID age (wraparound) and a checksum failure raise an alert
+  - Acceptance: an alert comes at least 30 days before the certificates expire (all three nodes' expire on the same day)
 
-- [ ] Uygulamanın bağlanma biçimi
+- [ ] How the application connects
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
-  - Acceptance: tabloların sahibi ile uygulamanın rolü ayrı; uygulama rolü tablo silemez, başka veritabanına bağlanamaz ve bağlantı sınırını aşamaz
-  - Acceptance: 30 dakikadan uzun süren sessiz sorgu ve boşta bekleyen havuz bağlantısı HAProxy'de denenir; `timeout client/server` buna göre ayarlanır ya da sınır yazılır
-  - Acceptance: devralma sırasında örnek istemci yeniden bağlanır; `COMMIT` cevabı gelmeyen işlemin yazılmış olabileceği ve nasıl ele alınacağı `docs/OPERASYON.md`'de
+  - Acceptance: the owner of the tables and the application's role are separate; the application role cannot drop a table, connect to another database or go over its connection limit
+  - Acceptance: a silent query longer than 30 minutes and an idle pool connection are tried through HAProxy; `timeout client/server` is set to match, or the limit is documented
+  - Acceptance: a sample client reconnects during a failover; `docs/OPERASYON.md` says that a transaction whose `COMMIT` got no reply may have been written, and how to handle it
 
-- [ ] Geri yükleme provası düzenli ve otomatik
-  - Uses: geri yükleme kutucuğunda yazılan adımlar
+- [ ] The restore drill is regular and automatic
+  - Uses: the steps written in the restore box
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
-  - Acceptance: tek komut son yedeği ayrı ve geçici bir dizine açar, PostgreSQL'i başlatır, `pg_amcheck` çalıştırır ve sonucu döner; çalışan kümeye ve arşive yazmaz
-  - Acceptance: depodaki bir dosya bozulunca `pgbackrest verify` ya da prova bunu yakalar
-  - Acceptance: aylık çalışır; son başarılı prova 40 günden eskiyse uyarı gelir
+  - Acceptance: one command restores the last backup into a separate temporary directory, starts PostgreSQL, runs `pg_amcheck` and returns the result; it writes nothing to the running cluster or the archive
+  - Acceptance: when a file in the repository is corrupted, `pgbackrest verify` or the drill catches it
+  - Acceptance: it runs monthly; an alert comes when the last successful drill is older than 40 days
 
-- [ ] Silinemeyen ikinci yedek kararı
-  - Neden: 004, bir düğümü ele geçirenin yedeği de silebileceğini söylüyor
+- [ ] Decision on a second backup that cannot be deleted
+  - Why: 004 says that whoever takes over a node can delete the backup too
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
-  - Acceptance: S3 nesne kilidi, ayrı pgBackRest sunucusu ya da depo tarafında snapshot arasından seçim karar kaydında
-  - Acceptance: düğümlerdeki yetkiyle ikinci kopya silinemez; küme yalnızca ondan geri kurulur
+  - Acceptance: the choice between S3 object lock, a separate pgBackRest server and snapshots on the storage side is in a decision record
+  - Acceptance: the second copy cannot be deleted with the permissions the nodes have; the cluster is rebuilt from it alone
 
-- [ ] Üç gerçek makine (VM) üzerinde kurulum
+- [ ] Installation on three real machines (VMs)
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
-  - Acceptance: ağ kablosu çekilen primary yazmayı bırakır, yenisi terfi eder
-  - Acceptance: sertifika yenileme adımları denenir ve yazılır; watchdog kararı verilir
+  - Acceptance: a primary whose network cable is pulled stops writing and a new one is promoted
+  - Acceptance: the certificate renewal steps are tested and written down; the watchdog decision is made
 
-- [ ] Yük altında kararlılık
-  - Neden: etcd ve PostgreSQL aynı diski paylaşıyor; yavaşlayan disk gereksiz devralma başlatabilir
+- [ ] Stability under load
+  - Why: etcd and PostgreSQL share a disk; a slowing disk can start a needless failover
   - Run: opus/high
   - Agents: test-runner
-  - Acceptance: VM'lerde, RAM'den büyük veriyle bir saat `pgbench` ve aynı anda tam yedek → lider değişmez, WAL arşivi geride kalmaz
-  - Acceptance: TPS ve p95 gecikme, senkron replikasyonun bedeliyle birlikte yazılır; etcd'ye ayrı disk gerekip gerekmediğine karar verilir
+  - Acceptance: on the VMs, one hour of `pgbench` with data larger than RAM and a full backup at the same time → the leader does not change and WAL archiving does not fall behind
+  - Acceptance: TPS and p95 latency are written down together with the cost of synchronous replication; whether etcd needs its own disk is decided
 
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: tests pass → `python3 -B image/test_cluster.py`
-  - Acceptance: lab'da duman turu: kur, primary'yi kapat, geri getir → üç düğüm `cluster.py healthy`
+  - Acceptance: smoke run in the lab: set up, shut the primary down, bring it back → `cluster.py healthy` on all three nodes
   - Acceptance: format and lint clean → `shellcheck scripts/*.sh image/entrypoint.sh`
-  - Acceptance: imaj taraması temiz → `trivy image --severity CRITICAL,HIGH <image>`
+  - Acceptance: image scan clean → `trivy image --severity CRITICAL,HIGH <image>`
   - Acceptance: no secret leaks → every match is looked at and none is a real value (code such as `password=payload.password` matches too; name the matches in **Verification**, a secret's value is never printed there) (Phase 1 scans the whole history, later phases start at the previous `chore: close phase` commit):
     `r=$(git log --grep='^chore: close phase' -1 --format=%H); [ -n "$r" ] && r="$r..HEAD"; git log -p $r -- . ':!.env.example' | grep -nEi "^\+.*(password|secret|token|api[_-]?key)[a-z_]*[[:space:]]*[:=][[:space:]]*[\"']?[^\$\"'[:space:]<{][^[:space:]]{5,}" | grep -vE 'environ|getenv|process\.env'`
   - Acceptance: `security-reviewer` returns PASS on the files changed in this phase (all of `security.md`, and `web.md` and `scripts.md` if present); findings are fixed or written to a decision record. Files:
