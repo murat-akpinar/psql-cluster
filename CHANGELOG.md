@@ -30,6 +30,7 @@
 - Restore the last backup once a month and tell when that fails
 - Keep snapshots of the backup that a node cannot delete
 - Keep the certificate alert until the services present the new one
+- Replace the CA node by node without an outage
 
 ### Fixes
 

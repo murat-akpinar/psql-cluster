@@ -177,6 +177,12 @@ def check_init_secrets():
         assert init() == 0
         assert (certs / "ca.crt").read_bytes() == ca, "CA replaced after ca.key was moved away"
 
+        (certs / "ca.crt").unlink()
+        init()
+        assert not (certs / "ca.crt").exists(), "a new CA was made beside node certificates of the old one"
+        assert init() != 0, "node certificates without ca.crt must stop the script"
+        (certs / "ca.crt").write_bytes(ca)
+
         shutil.rmtree(certs / "node3")
         assert init() != 0, "a node certificate cannot be issued without ca.key"
         assert not (certs / "node3").exists(), "empty certificate directory left behind"
@@ -864,6 +870,9 @@ def check_update_from_disk():
     assert code == 0 and "up -d --no-build" in calls, shown
     assert " build" not in calls and " pull" not in calls, f"--no-build still builds or pulls: {calls}"
     assert "psql-cluster:18.7-9" in shown, f"the image is not named: {shown}"
+    assert "--no-build --force-recreate" not in calls, "containers that did not change are replaced without being asked"
+    code, shown, calls = update_node("--yes", "--no-build", "--recreate")
+    assert code == 0 and "up -d --no-build --force-recreate" in calls, f"a new ca.crt is not read: {shown}"
     code, shown, calls = update_node("--yes", "--no-build", images="gone")
     assert code == 1 and "up -d" not in calls and "is not on this machine" in shown, f"a missing image: {shown}"
 

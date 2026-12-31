@@ -3,6 +3,8 @@
 # Stops before touching anything unless the cluster can lose this node without losing data.
 # Asks first; --yes skips the question. --no-build takes the images that are on this machine: the way back to an
 # old tag, which may not build any more once PGDG has dropped its package versions.
+# --recreate replaces every container although nothing changed for Compose: etcd, Patroni and HAProxy read ca.crt only
+# when they start.
 # Not for a PostgreSQL major version (docs/OPERASYON.md).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -53,11 +55,13 @@ confirm() {
 
 assume_yes=no
 build=yes
+recreate=()
 for argument in "$@"; do
   case "$argument" in
     --yes) assume_yes=yes ;;
     --no-build) build=no ;;
-    *) echo "Usage: $0 [--yes] [--no-build]" >&2; exit 2 ;;
+    --recreate) recreate=(--force-recreate) ;;
+    *) echo "Usage: $0 [--yes] [--no-build] [--recreate]" >&2; exit 2 ;;
   esac
 done
 services=$(docker compose config --services)
@@ -113,7 +117,7 @@ fi
 echo "4/5 restart this node"
 # haproxy.cfg is a mounted file: Compose does not see that its content changed.
 if grep -qx haproxy <<< "$services"; then docker compose up -d --force-recreate --no-deps haproxy; fi
-docker compose up -d --no-build
+docker compose up -d --no-build "${recreate[@]}"
 
 echo "5/5 wait for the cluster"
 wait_ready

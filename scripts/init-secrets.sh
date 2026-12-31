@@ -26,7 +26,9 @@ mkdir -p certs
 chmod 755 certs
 # ca.key is moved away after setup, so ca.crt decides: a new CA would break trust in every existing certificate.
 if [ ! -f certs/ca.crt ]; then
-  [ ! -f certs/ca.key ] || { echo "certs/ca.key exists but certs/ca.crt is missing. Copy ca.crt from a node; delete ca.key only if the first setup never finished." >&2; exit 1; }
+  for old in certs/ca.key certs/node1 certs/node2 certs/node3; do
+    [ ! -e "$old" ] || { echo "$old exists but certs/ca.crt is missing. Copy ca.crt from a node. For a new CA on purpose: docs/OPERASYON.md. Delete ca.key only if the first setup never finished." >&2; exit 1; }
+  done
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -days 3650 \
     -subj "/CN=psql-cluster CA" -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -keyout certs/ca.key -out certs/ca.crt

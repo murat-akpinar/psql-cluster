@@ -66,7 +66,61 @@ etcd dosyayı her bağlantıda yeniden okur, bir şey istemez. PostgreSQL, Patro
 
 **Süresi dolduysa** adımlar aynıdır; üç düğümün sertifikası dolmuşken denendi, küme yeniden başlamadan toparlandı. O sırada `patronictl` ve `cluster.py healthy` yanıt vermez, takılırsa Ctrl-C ile çık.
 
-**CA'nın kendisi** (`ca.crt`, 10 yıl) bu adımlarla yenilenmez; değişmesi ya da `ca.key`'in çalınması bütün düğümleri ve istemcileri etkiler, adımları henüz yazılmadı.
+**CA'nın kendisi** (`ca.crt`, 10 yıl) bu adımlarla yenilenmez: aşağıdaki bölüm.
+
+### CA'yı değiştirmek
+
+`ca.key` çalındıysa, kaybolduysa ya da CA'nın süresi doluyorsa. Kesinti istemez: düğümler ve istemciler bir süre **iki CA'ya birden** güvenir, sertifikalar o arada değişir, en son eski CA çıkar. Sırayı bozma; her adım bütün düğümlerde bitmeden sonrakine geçme. 3. ve 6. adımda her düğüm yeniden başlar, primary rolü birer kez el değiştirir.
+
+**`ca.key` çalındıysa** 6. adım bitene kadar hırsızın üreteceği sertifika geçerlidir. Yeni CA'yı çalınan yerde değil **temiz bir makinede** üret ve orada sakla. Önce 2379, 2380 ve 8008'i güvenlik duvarında yalnızca üç düğüme, o temiz makineye (5. ve 7. adım oradan bağlanır; 5. adım 5432 ve 6432'yi de ister) ve 8008'i varsa load balancer'a aç; anahtarın çalındığı makineye açma. 7. adımdan sonra temiz makinenin iznini kaldır. Güvenlik duvarını kurar kurmaz ve en sonda `docker compose exec db patronictl show-config` çıktısında senin yapmadığın bir değişiklik var mı bak: etcd'ye giren onu değiştirebilir.
+
+Anahtarın yanında duran her şeyi de çalınmış say, en başta `.env`'i. CA'yı değiştirmek parolaları değiştirmez: `REPLICATION_PASSWORD`'ü bilen, 5000 portundan bütün veriyi kopyalayabilir. Bugün yalnızca `PGBOUNCER_PASSWORD`'ün değiştirilmesi yazılı; ötekilerin adımları **henüz yok** (`docs/todo.md`).
+
+1. CA'nın saklandığı yerde, projenin içinde `.env` ve `certs/` varken eskileri kenara al, yeni CA'yı ve sertifikaları üret (`ca.crt` yerinde durdukça betik yeni CA üretmez):
+
+   ```bash
+   mkdir -m 700 certs/eski-ca && sudo mv certs/ca.crt certs/ca.key certs/node1 certs/node2 certs/node3 certs/eski-ca/
+   scripts/init-secrets.sh
+   cat certs/ca.crt certs/eski-ca/ca.crt > certs/iki-ca.crt    # yeni CA önce: monitor yalnızca ilkinin bitişine bakar
+   ```
+
+   `ca.key` kaybolduysa `mv` satırından çıkar; `ca.crt` de yoksa önce bir düğümden `certs/ca.crt`'ye kopyala (gizli değildir). `grep -c 'BEGIN CERTIFICATE' certs/iki-ca.crt` **2** yazmalı; yazmıyorsa sürdürme, istemciler kopar.
+2. **İstemcilere** ve HAProxy yerine kullandığın **load balancer'a** (8008 denetimi) `iki-ca.crt`'yi `ca.crt` olarak ver; load balancer'ın yeni dosyayı okuduğundan emin ol, yoksa 4. adımda bütün düğümleri kapalı sayar. Sürdürmeden önce denetimleri yeşil olmalı. libpq dosyayı her yeni bağlantıda okur; başka sürücüler uygulamanın yeniden başlamasını isteyebilir.
+3. **Düğümlere** de ver: önce replikalar, en son primary, her seferinde tek düğüm. İlk satır CA'nın durduğu yerde, ikincisi düğümde:
+
+   ```bash
+   ssh nodeN 'cat > /opt/psql-cluster/certs/ca.crt' < certs/iki-ca.crt    # projenin düğümdeki yolu
+   scripts/update-node.sh --no-build --recreate
+   ```
+
+   `--recreate` şart: `HUP` yetmez, etcd, Patroni ve HAProxy `ca.crt`'yi yalnızca başlarken okur. Compose da dosyanın içinin değiştiğini görmez; seçenek olmadan betik "Done" der, eski CA ile çalışan servis kalır.
+4. Düğüm sertifikalarını sırayla değiştir: "Sertifikaları yenilemek", 2. ve 3. adım. Burada hiçbir şey yeniden başlamaz.
+5. Hepsi yeni CA'ya geçti mi, CA'nın durduğu yerde bak. Hiçbir şey yazmamalı; yazdığı servis düzelmeden sürdürme, 6. adım onu kümeden koparır. PgBouncer kapalıysa 6432'yi listeden çıkar:
+
+   ```bash
+   for ip in <node1 IP> <node2 IP> <node3 IP>; do
+     for port in 2379 2380 5432 6432 8008; do
+       tls=(); case $port in 5432|6432) tls=(-starttls postgres) ;; esac
+       timeout 5 openssl s_client -connect "$ip:$port" "${tls[@]}" -CAfile certs/ca.crt < /dev/null 2>&1 |
+         grep -q 'Verify return code: 0 ' || echo "$ip:$port yeni CA'da değil ya da ulaşılamıyor"
+     done
+   done
+   ```
+6. Eski CA'yı çıkar: 2. (istemciler, load balancer) ve 3. adımı `certs/iki-ca.crt` yerine `certs/ca.crt` ile yinele.
+7. Eski CA'nın reddedildiğini gör. İki istek de `unknown ca` hatası vermeli, zaman aşımı ya da `connection refused` ret sayılmaz; `ca.key` kaybolduysa 1. adımda kenara aldığın bir düğüm sertifikasıyla da olur (`sudo` ister):
+
+   ```bash
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=deneme \
+     -CA certs/eski-ca/ca.crt -CAkey certs/eski-ca/ca.key -addext basicConstraints=critical,CA:FALSE \
+     -addext extendedKeyUsage=clientAuth -keyout certs/eski-ca/deneme.key -out certs/eski-ca/deneme.crt
+   for port in 2379 8008; do
+     curl -sS --cacert certs/ca.crt --cert certs/eski-ca/deneme.crt --key certs/eski-ca/deneme.key "https://<düğüm IP>:$port/health"
+   done
+   ```
+
+   Üç düğümde de reddedildiyse `certs/eski-ca` ile `certs/iki-ca.crt`'yi sil; yeni `ca.key`'i ve `ca.crt`'yi eskisinin saklandığı yere koy (çalındıysa oraya değil, temiz makineye).
+
+2027-01-01'de üç sanal makinede, iki istemci (5000 ve 6432) sürekli yazarken denendi: düğüm başına 30-70 saniye, en uzun yazma arası 9 saniye (primary el değiştirirken), 4. adımda hiç hata yok, onaylanan 20.164 satırın hepsi duruyordu. libpq dışındaki sürücüler, dış load balancer, güvenlik duvarı adımı ve kaybolmuş `ca.key` denenmedi.
 
 ## Bağlanmak
 

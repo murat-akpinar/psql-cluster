@@ -254,13 +254,22 @@ Rules:
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: in the lab, five minutes of the `db` log have neither line; the alert for a service that still presents the old certificate works as before
 
-- [ ] The CA can be replaced
+- [x] The CA can be replaced
   - Why: `docs/OPERASYON.md` renews only the node certificates; a stolen `ca.key` opens etcd, and a new CA today means every node and client at once
   - Uses: `Sertifikaları yenilemek` in `docs/OPERASYON.md`; the VMs in `~/POC/psql-cluster`
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: on the VMs, nodes and a client move to a new CA one by one while a client writes; no acknowledged row is lost, and at the end a certificate of the old CA is refused by etcd and Patroni
   - Acceptance: `scripts/init-secrets.sh` still refuses to replace a CA by accident; the steps are in `docs/OPERASYON.md`
+
+- [ ] The passwords in `.env` can be changed
+  - Why: whoever steals `ca.key` often has the `.env` stored beside it; `REPLICATION_PASSWORD` alone copies the whole database through port 5000, and only the change of `PGBOUNCER_PASSWORD` is written down
+  - Uses: `CA'yı değiştirmek` and `PgBouncer` in `docs/OPERASYON.md`; the VMs in `~/POC/psql-cluster`
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: on the VMs, `POSTGRES_PASSWORD`, `REPLICATION_PASSWORD`, `REWIND_PASSWORD` and `PATRONI_API_PASSWORD` are changed while a client writes; no acknowledged row is lost and the old passwords are refused
+  - Acceptance: what a stolen `BACKUP_CIPHER_PASS` means for the backups that exist, and how to move to a new one, is written down
+  - Acceptance: the steps are in `docs/OPERASYON.md`
 
 - [ ] A node update notices a monitor that does not run
   - Why: a wrong `NTFY_URL` makes `monitor` restart for ever, and `scripts/update-node.sh` still says "Done. Next node."
