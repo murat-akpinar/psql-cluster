@@ -15,7 +15,7 @@ RUN for extension in ${EXTENSIONS}; do \
     done \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
-      "patroni=4.1.6-*" python3-etcd "pgbackrest=2.60.2-*" "pgbouncer=1.26.2-*" \
+      "patroni=4.1.6-*" python3-etcd "pgbackrest=2.60.2-*" "pgbouncer=1.26.2-*" ca-certificates \
  && allowed=$(dpkg-query -W -f '${Package}=${Version}\n'; printf '%s\n' ${EXTENSIONS}) \
  && apt-get install -y --no-install-recommends "postgresql-$PG_MAJOR=$PG_VERSION" ${EXTENSIONS} \
  && installed=$(dpkg-query -W -f '${Package}=${Version}\n') \
@@ -27,7 +27,7 @@ RUN for extension in ${EXTENSIONS}; do \
 COPY --from=etcd /usr/local/bin/etcd /usr/local/bin/etcdctl /usr/local/bin/etcdutl /usr/local/bin/
 COPY patroni.yml.tmpl /etc/patroni/patroni.yml.tmpl
 COPY pgbouncer.ini.tmpl pgbouncer-role.sql /etc/pgbouncer/
-COPY --chmod=0755 entrypoint.sh cluster.py /usr/local/bin/
+COPY --chmod=0755 entrypoint.sh cluster.py monitor.py /usr/local/bin/
 USER postgres
 # The base image sets SIGINT, which is for a bare postgres; Patroni shuts down on SIGTERM.
 STOPSIGNAL SIGTERM

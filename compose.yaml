@@ -13,7 +13,7 @@ x-service: &service
 
 x-node: &node
   <<: *service
-  image: psql-cluster:18.7-11
+  image: psql-cluster:18.7-12
   build: ./image
 
 x-pgbackrest: &pgbackrest
@@ -134,6 +134,35 @@ services:
       timeout: 1m
       retries: 2
       start_period: 1h
+
+  # Looks only: everything it reads is mounted read-only (docs/decisions/011).
+  monitor:
+    <<: *node
+    command: [monitor.py, run]
+    init: true
+    environment:
+      <<: *pgbackrest
+      NODE_NAME: ${NODE_NAME}
+      NODE_IP: ${NODE_IP}
+      # It connects as a superuser, through the socket.
+      PGOPTIONS: -c default_transaction_read_only=on
+      NTFY_URL: ${NTFY_URL:-}
+      NTFY_TOKEN: ${NTFY_TOKEN:-}
+      HEARTBEAT_URL: ${HEARTBEAT_URL:-}
+    volumes:
+      - *ca
+      - *node-certs
+      - pgdata:/var/lib/postgresql:ro
+      - pgsocket:/var/run/postgresql:ro
+      - etcd:/var/lib/etcd:ro
+      - {type: bind, source: "${BACKUP_DIR}", target: /backup, read_only: true, bind: {create_host_path: false, propagation: rslave}}
+    tmpfs: ["/tmp"]
+    healthcheck:
+      test: [CMD, monitor.py, alive]
+      interval: 1m
+      timeout: 5s
+      retries: 3
+      start_period: 3m
 
   haproxy:
     <<: *service

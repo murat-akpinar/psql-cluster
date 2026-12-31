@@ -13,14 +13,19 @@ import string
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
+import monitor
 from cluster import DAY, backup_is_fresh, backup_loop, due, main, pool_target, problems
 
 OK = {"members": [
     {"name": "node1", "role": "leader", "state": "running"},
-    {"name": "node2", "role": "sync_standby", "state": "streaming", "lag": 0},
-    {"name": "node3", "role": "replica", "state": "streaming", "lag": 0},
+    {"name": "node2", "role": "sync_standby", "state": "streaming", "lag": 0, "replay_lag": 0},
+    {"name": "node3", "role": "replica", "state": "streaming", "lag": 0, "replay_lag": 0},
 ]}
 
 
@@ -697,7 +702,7 @@ def enabled_services(**env):
 
 
 def check_profiles():
-    always = {"etcd", "db", "backup"}
+    always = {"etcd", "db", "backup", "monitor"}
     assert enabled_services() == always | {"haproxy", "pgbouncer"}, "both must be on with .env.example"
     for name in ("haproxy", "pgbouncer"):
         only = enabled_services(COMPOSE_PROFILES=name)
@@ -862,6 +867,369 @@ def check_extension_versions():
     assert re.search(f"install .*postgresql-18={re.escape(SERVER)} .*{re.escape(h3)}", calls), "an extension can upgrade the server"
 
 
+@contextlib.contextmanager
+def web_server(status=lambda number: 200):
+    """Keeps every request it gets; status is asked with the number of the request."""
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def answer(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+            requests.append((self.path, self.headers, body))
+            code = status(len(requests))
+            self.send_response(code)
+            if code == 302:
+                self.send_header("Location", "/stolen")
+            self.end_headers()
+
+        do_GET = do_POST = answer
+
+        def log_message(self, *_):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", requests
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def monitored(rounds, status=lambda number: 200, heartbeat=False, ntfy=True):
+    """Runs the monitor with one round a minute. A round gives the answer of each check: its problems, None when
+    another node reports them, or an error. Returns the notifications, the heartbeats, the log and its health."""
+    clock = [1000.0]
+    turn = [0]
+
+    def answer(name):
+        given = rounds[turn[0]].get(name, {})
+        if isinstance(given, Exception):
+            raise given
+        return given
+
+    def next_round(seconds):
+        clock[0] += seconds
+        turn[0] += 1
+        if turn[0] == len(rounds):
+            raise KeyboardInterrupt
+
+    names = {name for given in rounds for name in given}
+    log = io.StringIO()
+    with web_server(status) as (address, requests), tempfile.TemporaryDirectory() as temp:
+        env = {"NODE_NAME": "node1", "NTFY_URL": f"{address}/alerts" if ntfy else "", "NTFY_TOKEN": "",
+               "HEARTBEAT_URL": f"{address}/beat" if heartbeat else ""}
+        with mock.patch.dict(os.environ, env), mock.patch("time.sleep", next_round), \
+             mock.patch("time.monotonic", lambda: clock[0]), \
+             mock.patch.object(monitor, "ALIVE_FILE", f"{temp}/alive", create=True), \
+             mock.patch.object(monitor, "CHECKS", {name: lambda name=name: answer(name) for name in names}), \
+             contextlib.redirect_stdout(log), contextlib.redirect_stderr(log), contextlib.suppress(KeyboardInterrupt):
+            monitor.main("run")
+        alive = pathlib.Path(temp, "alive").exists()
+    sent = [(headers["Title"], body) for path, headers, body in requests if path == "/alerts"]
+    beats = sum(path == "/beat" for path, _, _ in requests)
+    return sent, beats, log.getvalue(), alive
+
+
+def check_notifications():
+    full = {"disk": {"data": "the disk is 91% full"}}
+    sent = monitored([full] * 3)[0]
+    assert sent == [], f"told before the problem lasted three minutes: {sent}"
+    sent = monitored([full] * 60)[0]
+    assert len(sent) == 1 and "91% full" in sent[0][1] and "node1" in sent[0][0], f"one hour of one problem: {sent}"
+    sent = monitored([full] * (24 * 60 + 5))[0]
+    assert len(sent) == 2, f"no reminder after a day: {len(sent)}"
+    sent = monitored([full, {}, {}, {}, {}, {}] * 3)[0]
+    assert sent == [], f"told about blips: {sent}"
+    sent = monitored([full, {}] * 5)[0]
+    assert len(sent) == 1, f"a problem that comes and goes is not told: {sent}"
+    sent = monitored([full] * 5 + [{}] * 10)[0]
+    assert len(sent) == 2 and sent[1][1] == "disk: resolved" and "resolved" in sent[1][0], f"the end is not told: {sent}"
+    sent = monitored([full] * 5 + [{"disk": {**full["disk"], "etcd": "etcd is full"}}] * 5)[0]
+    assert len(sent) == 2 and "etcd is full" in sent[1][1] and "91%" in sent[1][1], f"not all that is wrong now: {sent}"
+    both = {"disk": {**full["disk"], "etcd": "etcd is full"}}
+    sent = monitored([both] * 6 + [full] * 10 + [both] * 6 + [{}] * 6)[0]
+    assert ["etcd is full" in body for _, body in sent] == [True, False, True, False], f"its return is not told: {sent}"
+    assert sent[1][1] == "disk: still open: the disk is 91% full" and "resolved" not in sent[1][0], sent[1]
+    sent = monitored([{**full, "etcd": {"etcd": "no leader"}}] * 6 + [full] * 6)[0]
+    assert sent[1][1] == "etcd: resolved", f"another check that is still open must not hold it back: {sent}"
+
+
+def check_alert_not_lost():
+    full = {"disk": {"data": "the disk is 91% full"}}
+    sent, beats, log, alive = monitored([full] * 8, status=lambda number: 500 if number < 3 else 200)
+    assert len(sent) == 3, f"tried until the first success, then not again: {len(sent)}"
+    assert "not sent" in log and "500" in log, log
+    sent, beats, log, alive = monitored([full] * 8, status=lambda number: 500, heartbeat=True)
+    assert beats == 3, f"the heartbeat must stop while an alert cannot be sent: {beats}"
+    failing_end = monitored([full] * 5 + [{}] * 8, status=lambda number: 500 if number == 2 else 200)[0]
+    assert len(failing_end) == 3 and "resolved" in failing_end[2][1], f"the end is lost: {failing_end}"
+    sent, beats, log, alive = monitored([full] * 5, ntfy=False)
+    assert not sent and "91% full" in log and "NTFY_URL is empty" in log and alive, log
+    assert monitored([{}] * 4, heartbeat=True)[1] == 4
+
+
+def check_failed_check():
+    """A check without an answer is a problem, and says nothing about the problems it found before."""
+    lost = {"postgres": subprocess.CalledProcessError(2, "psql", stderr="no\x1b[31m socket")}
+    busy = {"postgres": {"connections": "180 of 197 connections are in use"}}
+    sent = monitored([lost] * 5)[0]
+    assert len(sent) == 1 and "postgres" in sent[0][1] and "socket" in sent[0][1] and "\x1b" not in sent[0][1], sent
+    sent = monitored([busy] * 5 + [lost] * 10)[0]
+    assert not any("resolved" in body for _, body in sent), f"told as resolved without looking: {sent}"
+    sent = monitored([busy] * 5 + [{"postgres": None}] * 10)[0]
+    assert len(sent) == 1, f"another node has it now, that is not the end of it: {sent}"
+
+
+def check_hanging_check():
+    """A dead NFS server blocks the call that asks it. The other checks must go on, and nothing piles up."""
+    release = threading.Event()
+    started = []
+
+    def hang():
+        started.append(1)
+        release.wait(20)
+
+    rounds = [{"disk": {"data": "the disk is 91% full"}}] * 6
+    with mock.patch.object(monitor, "CHECK_TIMEOUT", 0.05, create=True), web_server() as (address, requests):
+        turn = [0]
+
+        def next_round(seconds):
+            clock[0] += seconds
+            turn[0] += 1
+            if turn[0] == len(rounds):
+                raise KeyboardInterrupt
+
+        clock = [1000.0]
+        with mock.patch.dict(os.environ, {"NODE_NAME": "node1", "NTFY_URL": f"{address}/alerts"}), \
+             mock.patch("time.sleep", next_round), mock.patch("time.monotonic", lambda: clock[0]), \
+             mock.patch.object(monitor, "ALIVE_FILE", os.devnull, create=True), \
+             mock.patch.object(monitor, "CHECKS", {"backup disk": hang, "disk": lambda: rounds[0]["disk"]}), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.suppress(KeyboardInterrupt):
+            monitor.main("run")
+    release.set()
+    bodies = " ".join(body for _, _, body in requests)
+    assert "91% full" in bodies and "backup disk" in bodies and "no answer" in bodies, bodies
+    assert len(started) == 1, f"{len(started)} calls hang at once"
+
+
+def monitor_refuses(**env):
+    done = subprocess.run([sys.executable, pathlib.Path(__file__).with_name("monitor.py"), "test"],
+                          env={"NODE_NAME": "node1", **env}, capture_output=True, text=True, timeout=30)
+    assert done.returncode, f"accepted {env}"
+    return done.stdout + done.stderr
+
+
+def check_monitor_settings():
+    # An address may carry its password or be the secret itself, so a message never repeats one.
+    for url in ("ftp://ntfy.example.com/hunter2", "https://ntfy.example.com", "https://me:hunter2@ntfy.example.com/a",
+                "https://ntfy.example.com/hunter2 x", "https://ntfy..example.com/hunter2",
+                f"https://{'a' * 64}.example.com/hunter2", "https://ntfy.example.com:99999/hunter2", "file:///etc/hunter2", "https://ntfy.example.com:hunter2/a"):
+        for name in ("NTFY_URL", "HEARTBEAT_URL"):
+            shown = monitor_refuses(**{"NTFY_URL": "http://127.0.0.1:1/a", name: url})
+            assert name in shown and "hunter2" not in shown and "Traceback" not in shown, f"{url}: {shown}"
+    shown = monitor_refuses(NTFY_URL="http://ntfy.example.com/a", NTFY_TOKEN="hunter2")
+    assert "https" in shown and "hunter2" not in shown, shown
+    shown = monitor_refuses(NTFY_URL="https://ntfy.example.com/a", NTFY_TOKEN="hunter2\nX: y")
+    assert "NTFY_TOKEN" in shown and "hunter2" not in shown and "Traceback" not in shown, shown
+    assert "NTFY_URL is empty" in monitor_refuses(NTFY_URL="")
+    with web_server(lambda number: 302) as (address, requests):
+        shown = monitor_refuses(NTFY_URL=f"{address}/alerts")
+        assert "302" in shown and [path for path, _, _ in requests] == ["/alerts"], f"followed: {requests}"
+
+
+def etcd_reply(status, body):
+    """urlopen as it answers for etcd: an error status is an exception that carries the body."""
+    def urlopen(url, **_):
+        if status != 200:
+            raise urllib.error.HTTPError(url, status, "Service Unavailable", {}, io.BytesIO(body))
+        return io.BytesIO(body)
+    return urlopen
+
+
+def monitor_check(name, programs=None, cluster=OK, node="node1", waiting=None, disk=(50, 50), etcd=(200, b'{"health":"true","reason":""}'),
+                  whole=False, raw=False):
+    """The answer of one real check; only what is outside the program is replaced."""
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        status = root / "data/pg_wal/archive_status"
+        status.mkdir(parents=True)
+        for file, age in (waiting or {}).items():
+            (status / file).touch()
+            os.utime(status / file, (time.time() - age, time.time() - age))
+        for program, text in (programs or {}).items():
+            executable(root / program, f"#!/bin/sh\n{text}\n")
+        env = {"PATH": f"{root}:{os.environ['PATH']}", "PGBACKREST_PG1_PATH": str(root / "data"), "NODE_NAME": node,
+               "NODE_IP": "10.0.0.11"}
+        usage = shutil._ntuple_diskusage(disk[0] + disk[1], *disk)
+        with mock.patch.dict(os.environ, env), mock.patch.object(monitor, "api", lambda path: cluster, create=True), \
+             mock.patch("ssl.create_default_context"), mock.patch("urllib.request.urlopen", etcd_reply(*etcd)), \
+             mock.patch("shutil.disk_usage", lambda path: usage), \
+             mock.patch.object(monitor, "DATA_DISKS", [str(root)], create=True):
+            found = monitor.look({})[name] if whole else monitor.CHECKS[name]()
+    return found if raw or found is None else " ".join(found.values())
+
+
+def server_values(**change):
+    values = {"connections": 5, "connection_limit": 197, "oldest": {"pid": 77, "database": "app", "seconds": 10},
+              "checksum_failures": 0, **change}
+    return {"psql": f"cat <<'END'\n{json.dumps(values)}\nEND"}
+
+
+def check_cluster_alerts():
+    assert monitor_check("cluster") == ""
+    gone = {"members": OK["members"][:2]}
+    assert "2 members instead of 3" in monitor_check("cluster", cluster=gone)
+    assert "node1, node2" in monitor_check("cluster", cluster=gone), "it does not say which nodes are left"
+    lagging = copy.deepcopy(OK)
+    lagging["members"][2]["lag"] = 10**9
+    assert "node3 lag" in monitor_check("cluster", cluster=lagging)
+    assert monitor_check("cluster", cluster=gone, node="node2") is None, "one node is enough to tell it"
+    headless = {"members": OK["members"][1:]}
+    assert "no leader" in monitor_check("cluster", cluster=headless, node="node3"), "without a leader everybody tells it"
+    for check in ("cluster", "backup", "backup disk", "wraparound"):
+        with mock.patch.object(monitor, "reports_for_cluster", side_effect=ConnectionRefusedError("refused")):
+            silent = {check: monitor_check(check, whole=True, raw=True)}
+        assert monitored([silent] * 70)[0] == [], "the cluster check tells already that Patroni does not answer"
+        trouble = {check: {"x": "the real problem"}}
+        told = monitored([trouble] * 30 + [silent] + [trouble] * 35)[0]
+        assert len(told) == 1, f"{check}: one lost answer of Patroni hides or repeats a problem: {told}"
+        told = monitored([{check: {monitor.UNKNOWN: "the check failed"}}] * 65 + [{check: None}] * 6)[0]
+        assert len(told) == 1, f"{check}: called resolved, but nobody looked: {told}"
+    assert monitor_check("etcd") == ""
+    # Recorded from etcd 3.6.18 with its quota used up.
+    alarm = monitor_check("etcd", etcd=(503, b'{"health":"false","reason":"ALARM NOSPACE"}\n'))
+    assert "ALARM NOSPACE" in alarm, alarm
+    assert "500" in monitor_check("etcd", etcd=(500, b"<html>"), whole=True), "an answer that is not etcd's"
+    behind = copy.deepcopy(OK)
+    behind["members"][2]["replay_lag"] = 10**9
+    assert "node3" in monitor_check("cluster", cluster=behind) and "replay" in monitor_check("cluster", cluster=behind)
+    behind["members"][2]["replay_lag"] = "unknown"
+    assert "replay" in monitor_check("cluster", cluster=behind)
+    del behind["members"][2]["replay_lag"]
+    assert "replay" in monitor_check("cluster", cluster=behind), "a missing number is not a good one"
+    assert monitor_check("patroni", node="node2") == "", "every node asks its own Patroni"
+
+
+def check_alert_text():
+    """What arrives has the cause, no SQL, no control characters, and says so when it was cut."""
+    def answer(name, check=None, **outside):
+        if not check:
+            return monitor_check(name, whole=True, **outside)
+        with mock.patch.object(monitor, "CHECKS", {name: check}):
+            return " ".join(monitor.look({})[name].values())
+
+    down = answer("postgres", programs={"psql": "echo 'psql: error: no such socket' >&2; exit 2"})
+    assert "no such socket" in down and "psql" in down and "SELECT" not in down, down
+    slow = answer("postgres", lambda: subprocess.run(["sh", "-c", "exec sleep 9", "SELECT"], timeout=0.05))
+    assert "timed out" in slow and "SELECT" not in slow, slow
+    forged = answer("cluster", lambda: {"node2": "node2 is \x1b[2J\nresolved: disk" + "x" * 9999})
+    assert "\n" not in forged and "\x1b" not in forged and len(forged) <= 500, forged[:80]
+    many = {"disk": {str(number): f"{number} " + "ğ" * 400 for number in range(20)}}
+    body = monitored([many] * 5)[0][0][1]
+    assert len(body.encode()) <= 4096 and "log" in body.splitlines()[-1], f"cut without a word: {body[-60:]}"
+
+
+def check_changing_problems():
+    """A problem that turns into another one: no false "resolved", and the new one is told."""
+    def seen_by(node, *clusters):
+        """Told by the monitor of a node that finds the cluster in these states, one a minute."""
+        turns = iter(clusters)
+
+        def state():
+            with mock.patch.dict(os.environ, NODE_NAME=node), mock.patch.object(monitor, "api", lambda _: next(turns)):
+                return monitor.cluster_state()
+
+        cluster_answers = [state() for _ in clusters]
+        return [body for _, body in monitored([{"cluster": answer} for answer in cluster_answers])[0]]
+
+    two = {"members": OK["members"][:2]}
+    one = {"members": OK["members"][:1]}
+    told = seen_by("node1", *[two] * 6, *[one] * 8)
+    assert not any("resolved" in body for body in told), f"called resolved while another node was lost: {told}"
+    assert "2 members" in told[0] and "1 members" in told[1], told
+    assert all(len(body.splitlines()) == len(set(body.splitlines())) for body in told), f"said twice: {told}"
+
+    gap, old = {"backup": {"gap": "1 WAL segment missing"}}, {"backup": {"old": "no good backup"}}
+    told = [body for _, body in monitored([gap] * 65 + [old] * 65 + [{}] * 6)[0]]
+    assert told == ["backup: 1 WAL segment missing", "backup: no good backup", "backup: resolved"], told
+    # The next problem of a check that has already raised the alarm does not wait an hour.
+    assert len(monitored([gap] * 65 + [old] * 8)[0]) == 2
+
+    down = mock.Mock(side_effect=ConnectionRefusedError("refused"))
+    with mock.patch.object(monitor, "api", down):
+        lost = {name: monitor.attempt(monitor.CHECKS[name]) for name in ("patroni", "cluster")}
+    told = [body for _, body in monitored([lost] * 6 + [{"patroni": {}, "cluster": None}] * 6)[0]]
+    assert len(told) == 2 and told[1] == "patroni: resolved", f"a replica cannot call the cluster fine: {told}"
+
+    def transaction(pid):
+        return {"pid": pid, "database": "app", "seconds": 7200}
+
+    def names(check, **outside):
+        with mock.patch.object(monitor, "sql", lambda _: outside.get("values")), \
+             mock.patch.object(monitor, "backup_problem", lambda: outside.get("problem")), \
+             mock.patch.object(monitor, "backup_info", lambda: []):
+            return set(check())
+
+    values = {"connections": 1, "connection_limit": 197, "checksum_failures": 0}
+    assert names(monitor.server_state, values={**values, "oldest": transaction(77)}) != \
+        names(monitor.server_state, values={**values, "oldest": transaction(90)}), "the second transaction stays unknown"
+    gap = "{} missing from the archive, first 0000000100000002 (without the timeline)"
+    kinds = [names(monitor.backup_state, problem=text) for text in
+             ("no good backup in the last 30 hours", gap.format("1 WAL segment"), gap.format("7 WAL segments"))]
+    assert kinds[0] != kinds[1] == kinds[2], f"another kind of backup problem stays unknown: {kinds}"
+
+
+def check_node_alerts():
+    assert monitor_check("wal", waiting={"a.done": 9000, "b.ready": 600}) == ""
+    late = monitor_check("wal", waiting={"a.ready": 1200, "b.ready": 60})
+    assert "2 WAL files" in late and "20 min" in late, late
+    assert monitor_check("disk", disk=(79, 21)) == ""
+    assert "81% full" in monitor_check("disk", disk=(81, 19))
+    assert "95% full" in monitor_check("backup disk", disk=(95, 5))
+    assert monitor_check("backup disk", disk=(95, 5), node="node2") is None
+
+    assert monitor_check("postgres", server_values()) == ""
+    assert monitor_check("postgres", server_values(connections=157)) == ""
+    assert "158 of 197" in monitor_check("postgres", server_values(connections=158))
+    old = {"pid": 77, "database": "app", "seconds": 7200}
+    assert "pid 77" in monitor_check("postgres", server_values(oldest=old))
+    assert monitor_check("postgres", server_values(oldest=None)) == ""
+    assert "checksum" in monitor_check("postgres", server_values(checksum_failures=1))
+
+    def ages(xid, multixact):
+        return {"psql": f"""echo '{{"transaction": {xid}, "multixact": {multixact}}}'"""}
+
+    assert monitor_check("wraparound", ages(499_999_999, 499_999_999)) == ""
+    assert "transaction" in monitor_check("wraparound", ages(500_000_000, 0))
+    assert "multixact" in monitor_check("wraparound", ages(0, 500_000_000))
+    assert monitor_check("wraparound", ages(500_000_000, 0), node="node2") is None
+
+    def expires(days):
+        end = time.strftime("%b %d %H:%M:%S %Y GMT", time.gmtime(time.time() + days * DAY))
+        return {"openssl": f"echo 'notAfter={end}'"}
+
+    assert monitor_check("certificates", expires(46)) == ""
+    assert "44 days" in monitor_check("certificates", expires(44.5))
+    assert "expired" in monitor_check("certificates", expires(-1))
+
+
+def check_backup_alerts():
+    def with_backups(problem, *taken):
+        with mock.patch.object(monitor, "backup_problem", lambda: problem, create=True), \
+             mock.patch.object(monitor, "backup_info", lambda: [{"backup": list(taken)}], create=True):
+            return monitor_check("backup")
+
+    fine = {**backup("full", 0), "label": "20261231-010101F"}
+    assert with_backups(None, fine) == ""
+    assert "no good backup" in with_backups("no good backup in the last 30 hours", fine)
+    assert "checksum" in with_backups(None, fine, {**backup("diff", -1, error=True), "label": "d"})
+    assert with_backups(None, {**backup("diff", 1, error=True), "label": "d"}, fine) == ""
+    old = {"backup": {"age": "no good backup"}}
+    assert monitored([old] * 59)[0] == [], "the first backup of a new cluster gets an hour"
+    assert len(monitored([old] * 65)[0]) == 1
+
+
 check_passwords_not_logged()
 check_init_secrets()
 check_no_core_dump()
@@ -883,4 +1251,14 @@ check_update_node()
 check_update_refused()
 check_update_from_disk()
 check_extension_versions()
+check_notifications()
+check_alert_not_lost()
+check_failed_check()
+check_hanging_check()
+check_monitor_settings()
+check_cluster_alerts()
+check_node_alerts()
+check_alert_text()
+check_changing_problems()
+check_backup_alerts()
 print("ok")

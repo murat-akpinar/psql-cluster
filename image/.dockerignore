@@ -5,3 +5,4 @@
 !pgbouncer-role.sql
 !entrypoint.sh
 !cluster.py
+!monitor.py

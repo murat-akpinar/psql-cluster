@@ -33,6 +33,7 @@ Type: service, scripts
 | haproxy | istemciyi doğru düğüme yollar, isteğe bağlı | HAProxy 3.4.11 |
 | pgbouncer | bağlantı havuzu, isteğe bağlı | PgBouncer 1.26.2 |
 | backup | yedek zamanlama | pgBackRest 2.60.2, Python |
+| monitor | uyarı: ntfy ve nabız | Python |
 
 ## Decisions
 - 001-topoloji.md — üç makine, tek compose dosyası, host ağı
@@ -45,3 +46,4 @@ Type: service, scripts
 - 008-log-kisisel-veri.md — hata log'u `terse`; sorguya gömülü değerler kabul edilen risk
 - 009-imaj-taramasi.md — düzeltmesi olmayan açıklar kapıyı durdurmaz, istisnalar burada
 - 010-wal-replikada-bekler.md — `archive_mode=always`; WAL arşive girene kadar üç düğümde de durur
+- 011-izleme.md — her düğümde `monitor` servisi; uyarı ntfy'ye, nabız dışarıdaki bir servise

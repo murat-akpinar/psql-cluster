@@ -202,7 +202,7 @@ Rules:
 
 ## Phase 3: Production readiness
 
-- [ ] Monitoring and alerting decision
+- [x] Monitoring and alerting decision
   - Run: opus/high
   - Agents: test-runner
   - Acceptance: failed WAL archiving, an old backup, a filling disk and a missing node raise an alert
@@ -236,6 +236,7 @@ Rules:
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: a primary whose network cable is pulled stops writing and a new one is promoted
   - Acceptance: the certificate renewal steps are tested and written down; the watchdog decision is made
+  - Acceptance: the certificate alert of `image/monitor.py` stays until the services present the new certificate (5432, 8008), not only until the file is new
 
 - [ ] Stability under load
   - Why: etcd and PostgreSQL share a disk; a slowing disk can start a needless failover
@@ -243,6 +244,19 @@ Rules:
   - Agents: test-runner
   - Acceptance: on the VMs, one hour of `pgbench` with data larger than RAM and a full backup at the same time → the leader does not change and WAL archiving does not fall behind
   - Acceptance: TPS and p95 latency are written down together with the cost of synchronous replication; whether etcd needs its own disk is decided
+
+- [ ] A node update notices a monitor that does not run
+  - Why: a wrong `NTFY_URL` makes `monitor` restart for ever, and `scripts/update-node.sh` still says "Done. Next node."
+  - Run: sonnet/medium
+  - Agents: test-runner
+  - Acceptance: with a refused setting the script stops and names `monitor`; an ntfy server that cannot be reached does not stop the update
+
+- [ ] Lint catches a `docker exec` that reads the caller's input
+  - Why: `docker exec -T` and `-i` read standard input to the end; this bug was found and fixed in more than one script in Phase 2
+  - Run: sonnet/medium
+  - Agents: test-runner
+  - Acceptance: a `docker exec` or `docker compose exec` with `-T` or `-i` and no stated input (`<`, `<<`, a pipe, or an `exec < /dev/null` before it) in `scripts/` fails the lint command, with its file and line
+  - Acceptance: today's scripts pass; a planted bad call in a test fails
 
 - [ ] The Ctrl-C test does not depend on how busy the machine is
   - Run: sonnet/medium

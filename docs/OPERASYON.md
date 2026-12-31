@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında), "Güncelleme" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "İzleme ve uyarı", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında), "Güncelleme" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -235,6 +235,42 @@ SELECT calls, round(total_exec_time) AS ms, query FROM pg_stat_statements ORDER 
 
 Her düğüm kendi sayacını tutar. `CREATE`, `ALTER`, `VACUUM`, `COPY` gibi komutlar sayılmaz: `CREATE ROLE … PASSWORD` parolayı görünümde açık bırakırdı.
 
+## İzleme ve uyarı
+
+Her düğümdeki `monitor` servisi dakikada bir bakar ve 3 dakikadan uzun süren sorunu ntfy'ye yollar; kapanan bir düğüm önce "stopped" görünüp sonra listeden düştüğü için onun haberi 5 dakikayı bulabilir. Bir mesaj, o denetimde (satır başındaki ad) **o an** ne sorun varsa hepsini yazar. Süren sorun günde bir yinelenir; sorunların bir kısmı bitince `still open: …` ile kalanlar, hepsi bitince `resolved` gelir.
+
+1. Her düğümün `.env`'inde `NTFY_URL`'i (konu adresinin tamamı), gerekiyorsa `NTFY_TOKEN`'ı doldur. Token yalnızca `https://` ile gönderilir. Herkese açık sunucuda konuyu bilen herkes uyarıları okur; tahmin edilemeyecek bir ad seç.
+2. `HEARTBEAT_URL`'e Healthchecks gibi **küme dışındaki** bir servisin adresini yaz, her düğüme ayrı. Üç düğüm birden giderse ya da `monitor` durursa bunu yalnızca o fark eder; ping dakikada birdir, bekleme süresini 10 dakika ver.
+3. Her düğümde:
+
+```bash
+docker compose up -d --no-deps monitor
+docker compose exec monitor monitor.py test    # telefona "Alerts from this node arrive." gelmeli
+```
+
+| Uyarı | Ne zaman | Ne yapmalı |
+|---|---|---|
+| `cluster: 2 members instead of 3`, `no leader`, `no synchronous standby` | düğüm kayıp | parantezdeki listede olmayan düğüme bak; [Ölen makineyi değiştirmek](#ölen-makineyi-değiştirmek) |
+| `cluster: nodeN lag is …`, `… replay lag is …` | replika 16 MB'tan çok geride (`replay`: WAL'ı alıyor ama uygulamıyor) ya da gecikmesi bilinmiyor | o düğümün diski, ağı ve `db` log'u |
+| `cluster: cluster is paused` | `patronictl pause` açık kalmış | `patronictl resume` |
+| `patroni: …` | bu düğümün Patroni'si yanıt vermiyor | `docker compose logs db` |
+| `etcd: …` | düğümün etcd'si yanıt vermiyor ya da sağlıksız; neden satırda | `docker compose logs etcd` |
+| `wal: … not in the archive yet` | bir WAL 15 dakikadır arşive girmedi | [WAL arşivi takıldı mı](#wal-arşivi-takıldı-mı) |
+| `backup: …` | bir saattir: 30 saat içinde temiz yedek yok, arşivde boşluk var ya da son yedek bozuk sayfa içeriyor | [Yedek](#yedek) |
+| `disk: …`, `backup disk: …` | disk %80 dolu | yer aç; `pg_wal`'dan elle dosya silme |
+| `postgres: … connections are in use` | bağlantıların %80'i dolu | uygulamanın havuzu; [PgBouncer](#pgbouncer) |
+| `postgres: a transaction is open for …` | bir saatten eski transaction | `SELECT pg_terminate_backend(<pid>)`; önce ne olduğuna bak |
+| `postgres: … page checksum failures` | bu düğümün diskinde bozuk sayfa | [Yedek bozuk sayfa içeriyor](#yedek-bozuk-sayfa-içeriyor); onarınca her veritabanında `SELECT pg_stat_reset()`, yoksa uyarı sürer |
+| `wraparound: …` | ID yaşı 500 milyon | eski transaction, kalmış replikasyon slotu ya da takılan autovacuum ara |
+| `certificates: …` | 45 günden az kaldı; üç düğümünki aynı gün biter | sertifikaları yenile (adımları Phase 3'te denenecek); `resolved` yalnızca **dosyanın** yeni olduğunu söyler, servisler yeniden başlayana kadar eskisini sunar |
+| `…: the check failed`, `…: the check gives no answer` | denetim yanıt alamadı | servis kapalı; yanıt yoksa çoğunlukla NFS takılmış |
+
+- Kümenin tamamını ilgilendiren uyarıları yalnızca lider yollar. Lider değişirse süren sorun yeniden bildirilir.
+- Uyarı gönderilemezse dakikada bir yeniden denenir, `monitor` `unhealthy` olur ve nabız durur: `docker compose logs monitor`.
+- ntfy'ye ulaşılamazken başlayıp biten sorun telefona gelmez, yalnızca `monitor` log'unda kalır.
+- Planlı bakım (düğüm 3 dakikadan uzun kapalı) da uyarı yollar.
+- Karar ve sınırlar: `docs/decisions/011-izleme.md`.
+
 ## Türkçe sıralama
 
 Varsayılan `C.UTF-8` karakter koduna göre sıralar: `zar` → `Çam` → `çam` → `ılık` → `şal`; büyük harfler küçüklerden önce gelir. Türkçe sıra için:
@@ -395,7 +431,7 @@ Replikaların kendi kopyası çoğunlukla sağlamdır: primary'yi bir replikaya 
 `backup` log'unda `the repository is empty but this cluster has archived WAL before`: `BACKUP_DIR` boş görünüyor, oysa küme daha önce arşive yazmış. Yeni depo açılmaz, yedek alınmaz, `backup-check` hata verir; WAL düğümlerde bekler.
 
 - **Konteyner başlarken disk bağlı değildi:** diski host'ta bağla, yeniden başlatma gerekmez. Bekleyen WAL bir iki dakikada, zamanı gelmiş yedek en geç 10 dakikada kendiliğinden gider.
-- **Disk konteyner çalışırken değişti, koptu ya da sökülüp yeniden bağlandı:** konteyner eski bağlantıda kalır. Her düğümde, replikalar önce, primary en son (önce devret): `docker compose restart db backup`.
+- **Disk konteyner çalışırken değişti, koptu ya da sökülüp yeniden bağlandı:** konteyner eski bağlantıda kalır. Her düğümde, replikalar önce, primary en son (önce devret): `docker compose restart db backup monitor`.
 - **Depo gerçekten yeniyse** (eski disk bozuldu, yeri değişti): önce üç düğümü de yukarıdaki gibi yeniden başlat, sonra primary'de bir kez `docker compose exec backup pgbackrest stanza-create`. İlk tam yedek 10 dakika içinde başlar; ondan öncesine dönülemez.
 - Yeni kümede, ilk yedekten önce primary değişirse `the repository is empty` yine çıkabilir: diskin bağlı olduğunu gör, sonra aynı `stanza-create`.
 - `the repository cannot be read: …`: depo orada ama okunamıyor (izin, yanlış `BACKUP_CIPHER_PASS`); neden satırda yazar. `stanza-create` çalıştırma.
@@ -618,7 +654,7 @@ Lab koşullarında, küçük veriyle, sürekli yazarken primary öldürüldü: y
 Yeni makinenin etcd'si bir kez açıldıysa diskinde eski üye kimliği kalır; üye yeniden eklenince `data-dir used by this member must be removed` deyip kapanır, değişkenler de okunmaz. Yeniden denemeden önce **yalnızca yeni makinede** etcd verisini sil:
 
 ```bash
-docker compose rm -sf etcd
+docker compose rm -sf etcd monitor     # monitor da bu volume'u kullanır
 docker volume ls -q | grep '_etcd$'     # bu makinenin etcd volume'unun adı
 docker volume rm <o ad>
 ```
