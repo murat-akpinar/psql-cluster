@@ -83,7 +83,7 @@ Rules:
 
 ## Phase 2: Backup and updates
 
-- [ ] Backups are taken and continue after a failover
+- [x] Backups are taken and continue after a failover
   - Run: opus/high
   - Agents: test-runner
   - Acceptance: `pgbackrest info` shows a full backup and an unbroken WAL range
@@ -94,11 +94,13 @@ Rules:
 - [ ] WAL archiving does not get stuck after a failover
   - Why: seen in the lab on 2026-12-31. After several failovers node1 held `.ready` files for old timelines (`000000040000000000000014`, `000000050000000000000014`); from its next restart as primary, `archive-push` failed on the first one with error 045 (already in the archive with a different checksum) and nothing newer was archived. Until it is fixed there is no point-in-time recovery for new data and `pg_wal` grows
   - Uses: `scripts/check-failover.sh`; the lab is left in this state, `pg_stat_archiver` on node1 shows it
+  - Seen later: the lab's archive has no `0000000A000000000000001D`, `1E` and `1F` (written 07:06-07:23 UTC, while node1's archiving was stuck), and no node has them any more; the segments after them are there. So the stuck WAL was lost, not only late: nothing after 07:06 can be restored in the lab until a new backup. `pgbackrest verify` still says `ok`; only listing the segment numbers (`pgbackrest repo-ls --recurse archive/main/18-1`) shows the gap
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: the cause is shown by a command that reproduces it, before anything is fixed; which copy of the segment is the right one is proven, not assumed
   - Acceptance: after three failovers in a row and a restart of the primary, `pg_stat_archiver` shows new segments archived and no new failure
   - Acceptance: a segment of the current timeline that differs from the archive is still an error; no WAL is dropped silently
+  - Acceptance: how the three segments were lost is explained, and after the same failovers the archive has no gap in the segment numbers
   - Acceptance: `docs/OPERASYON.md` says how to notice a stuck archive and what to do
 
 - [ ] An unmounted backup disk is noticed

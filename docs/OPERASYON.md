@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "Yedek" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -30,7 +30,7 @@ for i in 1 2 3; do COMPOSE_ENV_FILES=.env,lab/common.env,lab/node$i.env docker c
 2. Projeyi üç makineye kopyala. Her birine yalnızca **kendi** `certs/nodeN` dizini ve `certs/ca.crt` gider; sahiplik korunmalı (`sudo tar -p`, uid 999).
 3. Her makinede `.env` içinde `NODE_NAME` ve `NODE_IP`'yi değiştir.
 4. `BACKUP_DIR`'i **başka bir makineden** bağla (NFS), uid 999 yazabilsin.
-5. Üçünde de saat eşitlemesi (chrony) açık olsun, sonra `docker compose up -d --build`.
+5. Üçünde de saat eşitlemesi (chrony) açık olsun, sonra `docker compose up -d --build`. İlk kurulumda PostgreSQL ancak **üç etcd de** açılınca başlar; o ana kadar `db` log'unda `waiting on etcd` yazar.
 6. `certs/ca.key`'i, `certs/ca.crt`'yi ve `.env` kopyasını küme dışında, güvenli bir yerde sakla. `BACKUP_CIPHER_PASS` kaybolursa yedekler **açılamaz**.
 
 ## Bağlanmak
@@ -264,6 +264,11 @@ Betik; küme sağlıklı değilse, etcd'nin bir üyesi eksikse ya da son yedek 3
 ## Yedek
 
 `backup` servisi her düğümde çalışır, yalnızca primary olan yedek alır: haftada bir tam, günde bir fark; WAL en geç 60 saniyede bir arşive gider. Saklama 4 tam yedek (yaklaşık 4 hafta).
+
+- Yeni kümede ilk tam yedek, PostgreSQL açıldıktan sonra 1-2 dakika içinde başlar. O ana kadar `db` log'unda görülen `archive command failed` ve `unable to find a valid repository` beklenir; bekleyen WAL sonra arşive gider.
+- Primary değişince sıradaki yedeği yeni primary alır, ayar gerekmez.
+- Yeni ya da yeniden kurulan replika verisini yedekten alır, primary'yi yormaz; yedek yoksa primary'den kopyalar.
+- Yarıda kalan yedek 10 dakika sonra yeniden denenir.
 
 ```bash
 docker compose exec backup pgbackrest info

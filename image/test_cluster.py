@@ -1,5 +1,7 @@
 """python3 image/test_cluster.py"""
+import contextlib
 import copy
+import io
 import os
 import pathlib
 import re
@@ -7,8 +9,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
-from cluster import DAY, backup_is_fresh, due, pool_target, problems
+from cluster import DAY, backup_is_fresh, backup_loop, due, pool_target, problems
 
 OK = {"members": [
     {"name": "node1", "role": "leader", "state": "running"},
@@ -177,6 +180,39 @@ def check_passwords_not_logged():
         assert not logged_passwords(file.read_text()), f"{file.name}: the password can reach PostgreSQL's log"
 
 
+def backup_loop_turn(psql, pgbackrest="exit 0"):
+    """One turn of the backup loop with fake tools: seconds until the next turn and the pgbackrest calls."""
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        (root / "calls").touch()
+        executable(root / "psql", f"#!/bin/sh\n{psql}\n")
+        executable(root / "pgbackrest", f"""#!/bin/sh
+echo "$*" >> {root}/calls
+case "$*" in *info) echo '[]' ;; *) {pgbackrest} ;; esac
+""")
+        sleep = mock.Mock(side_effect=SystemExit)
+        with mock.patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"), \
+                mock.patch("cluster.time", mock.Mock(time=lambda: NOW, sleep=sleep)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                backup_loop()
+            except SystemExit:
+                pass
+        return sleep.call_args.args[0], (root / "calls").read_text()
+
+
+def check_backup_loop():
+    pause, calls = backup_loop_turn("exit 2")
+    assert pause == 60, f"looks again only after {pause} s when PostgreSQL is not up yet"
+    assert "backup" not in calls
+    pause, calls = backup_loop_turn("echo t")
+    assert pause == 60 and "backup" not in calls, "a replica took a backup"
+    pause, calls = backup_loop_turn("echo f")
+    assert calls.splitlines()[-1] == "--type=full backup", calls
+    pause, _ = backup_loop_turn("echo f", pgbackrest="exit 1")
+    assert pause == 600, f"a failed backup is tried again after {pause} s"
+
+
 def enabled_services(**env):
     source = pathlib.Path(__file__).resolve().parent.parent
     inherited = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
@@ -256,6 +292,7 @@ def check_update_node():
 
 check_passwords_not_logged()
 check_init_secrets()
+check_backup_loop()
 check_profiles()
 check_update_node()
 print("ok")

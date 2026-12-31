@@ -109,7 +109,7 @@ def is_primary():
 def backup_loop():
     # Runs on every node; only the primary acts, so a failover needs no reconfiguration.
     while True:
-        pause = 60
+        kind = None
         try:
             kind = due(backup_info(), time.time()) if is_primary() else None
             if kind:
@@ -119,8 +119,9 @@ def backup_loop():
         except (subprocess.SubprocessError, ValueError) as error:
             detail = getattr(error, "stderr", None) or ""
             print(f"backup: {error} {detail}".strip(), file=sys.stderr, flush=True)
-            pause = 600
-        time.sleep(pause)
+        # Only a backup is worth a long wait after an error. On a new cluster PostgreSQL is not up yet,
+        # and WAL archiving fails until the first turn that finds it creates the stanza.
+        time.sleep(600 if kind else 60)
 
 
 def write_private(name, text):
