@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cluster checks and the backup scheduler. Runs inside the db and backup containers.
+"""Cluster checks and the backup scheduler. Also starts PgBouncer. Runs inside the db, backup and pgbouncer containers.
 
   alive         exit 0 when PostgreSQL on this node is up
   healthy       exit 0 when it is safe to take one node down
@@ -7,10 +7,13 @@
   sync-standby  name of the synchronous standby
   backup-loop   take backups while this node is the primary
   backup-check  exit 0 when the last good backup is recent
+  pgbouncer     write the PgBouncer settings and become PgBouncer
 """
 import json
 import os
+import re
 import ssl
+import string
 import subprocess
 import sys
 import time
@@ -21,6 +24,8 @@ FULL_EVERY = 7 * DAY
 MAX_BACKUP_AGE = DAY + 6 * 3600
 MAX_LAG = 16 * 1024 * 1024
 NODES = 3
+HAPROXY_PRIMARY_PORT = "5000"
+POOL_DIR = "/run/pgbouncer"
 
 
 def problems(cluster):
@@ -68,6 +73,20 @@ def backup_is_fresh(info, now):
     return bool(good) and now - max(good) < MAX_BACKUP_AGE
 
 
+def pool_target(target, profiles, node_ip):
+    """Host and port PgBouncer connects to: the given target, or else this node's HAProxy."""
+    if target:
+        match = re.fullmatch(r"([A-Za-z0-9.-]+):([0-9]+)", target)
+        if not match:
+            raise ValueError(f"PGBOUNCER_TARGET must be host:port, not {target!r}")
+        return match.groups()
+    # As Compose reads the list: spaces are trimmed and * means every profile.
+    if {"haproxy", "*"} & {name.strip() for name in profiles.split(",")}:
+        return node_ip, HAPROXY_PRIMARY_PORT
+    raise ValueError("PgBouncer has nowhere to connect: HAProxy is off, so set PGBOUNCER_TARGET in .env "
+                     "to the host:port of the load balancer in front of the primary")
+
+
 def api(path):
     context = ssl.create_default_context(cafile="/certs/ca.crt")
     url = f"https://{os.environ['NODE_IP']}:8008{path}"
@@ -104,6 +123,28 @@ def backup_loop():
         time.sleep(pause)
 
 
+def write_private(name, text):
+    with open(f"{POOL_DIR}/{name}", "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as file:
+        file.write(text)
+
+
+def run_pgbouncer():
+    env = os.environ
+    password = env.get("PGBOUNCER_PASSWORD")
+    if not password:
+        sys.exit("PGBOUNCER_PASSWORD is empty: docs/OPERASYON.md, PgBouncer")
+    try:
+        host, port = pool_target(env.get("PGBOUNCER_TARGET", ""), env.get("COMPOSE_PROFILES", ""), env["NODE_IP"])
+    except ValueError as error:
+        sys.exit(str(error))
+    with open("/etc/pgbouncer/pgbouncer.ini.tmpl") as template:
+        settings = string.Template(template.read()).substitute(env, TARGET_HOST=host, TARGET_PORT=port)
+    write_private("pgbouncer.ini", settings)
+    quoted = password.replace('"', '""')
+    write_private("userlist.txt", f'"pgbouncer" "{quoted}"\n')
+    os.execvp("pgbouncer", ["pgbouncer", f"{POOL_DIR}/pgbouncer.ini"])
+
+
 def main(command):
     if command == "alive":
         api("/health")
@@ -120,6 +161,8 @@ def main(command):
     elif command == "backup-check":
         if not backup_is_fresh(backup_info(), time.time()):
             sys.exit("no good backup in the last 30 hours")
+    elif command == "pgbouncer":
+        run_pgbouncer()
     else:
         sys.exit(__doc__)
 

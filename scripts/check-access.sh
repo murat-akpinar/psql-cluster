@@ -5,6 +5,8 @@ set -euo pipefail
 
 ROLE=access_check
 CA=/certs/ca.crt
+# A firewall between the nodes may drop or reject instead of refusing.
+closed='Connection refused|timeout expired|No route to host'
 failed=0
 
 # statement_timeout does not cover the wait for a synchronous standby at commit.
@@ -50,6 +52,22 @@ drop_all() {
   drop_role
 }
 
+# The role was created a moment ago, so the write also shows that a new role needs no PgBouncer change.
+check_pooler() {
+  local ip=$1 user
+  local login="host=$ip port=6432 dbname=$ROLE user=$ROLE"
+  expect "$ip:6432 without TLS" 'SSL required' "$(sql unused "$login sslmode=disable" 'SELECT 1')"
+  expect "$ip:6432 wrong password" 'authentication failed' "$(sql wrong "$login sslmode=verify-full" 'SELECT 1')"
+  expect "$ip:6432 superuser" 'no such user' \
+    "$(sql "$PATRONI_SUPERUSER_PASSWORD" "host=$ip port=6432 dbname=postgres user=postgres sslmode=verify-full" 'SELECT 1')"
+  for user in replicator rewind; do
+    expect "$ip:6432 $user" 'no such user' \
+      "$(sql unused "host=$ip port=6432 dbname=postgres user=$user sslmode=verify-full" 'SELECT 1')"
+  done
+  expect "$ip:6432 write with verify-full" "^pooled $ip\$" \
+    "$(sql "$password" "$login sslmode=verify-full" "INSERT INTO written VALUES ('pooled $ip') RETURNING node")"
+}
+
 check_node() {
   local ip=$1 port user primary=503 replica=200
   local login="host=$ip dbname=$ROLE user=$ROLE"
@@ -72,11 +90,16 @@ check_node() {
       "$(sql "$password" "$login port=5000 sslmode=verify-full" "INSERT INTO written VALUES ('$ip') RETURNING node")"
   else
     # Compose leaves a running HAProxy alone when its profile is removed, and it would hide client addresses from pg_hba.
-    # A firewall between the nodes may drop or reject instead of refusing.
     for port in 5000 5001; do
-      expect "$ip:$port closed (if not: docker compose rm -sf haproxy)" 'Connection refused|timeout expired|No route to host' \
+      expect "$ip:$port closed (if not: docker compose rm -sf haproxy)" "$closed" \
         "$(sql unused "host=$ip port=$port dbname=postgres user=postgres sslmode=verify-full" 'SELECT 1')"
     done
+  fi
+  if [ "$WITH_PGBOUNCER" = on ]; then
+    check_pooler "$ip"
+  else
+    expect "$ip:6432 closed (if not: docker compose rm -sf pgbouncer)" "$closed" \
+      "$(sql unused "host=$ip port=6432 dbname=postgres user=postgres sslmode=verify-full" 'SELECT 1')"
   fi
   # A load balancer in place of HAProxy finds the primary by these two.
   if [ "$ip" = "$NODE_IP" ]; then primary=200 replica=503; fi
@@ -111,6 +134,7 @@ main() {
   else
     echo "skip  access rules on 5000 and 5001: haproxy is not in COMPOSE_PROFILES"
   fi
+  if [ "$WITH_PGBOUNCER" = off ]; then echo "skip  access rules on 6432: pgbouncer is not in COMPOSE_PROFILES"; fi
   expect "5432 write with target_session_attrs" '^direct$' \
     "$(sql "$password" "host=$NODE1_IP,$NODE2_IP,$NODE3_IP port=5432 dbname=$ROLE user=$ROLE target_session_attrs=read-write sslmode=verify-full" \
       "INSERT INTO written VALUES ('direct') RETURNING node")"
@@ -125,9 +149,8 @@ if [ -n "${PATRONICTL_CONFIG_FILE:-}" ]; then
   main
 else
   cd "$(dirname "$0")/.."
-  # From the settings, not from an open port: an HAProxy that should run but is down must fail the check.
+  # From the settings, not from an open port: a service that should run but is down must fail the check.
   services=$(docker compose config --services)
-  haproxy=off
-  if grep -qx haproxy <<< "$services"; then haproxy=on; fi
-  exec docker compose exec -T -e WITH_HAPROXY="$haproxy" db bash -s < scripts/check-access.sh
+  enabled() { if grep -qx "$1" <<< "$services"; then echo on; else echo off; fi; }
+  exec docker compose exec -T -e WITH_HAPROXY="$(enabled haproxy)" -e WITH_PGBOUNCER="$(enabled pgbouncer)" db bash -s < scripts/check-access.sh
 fi

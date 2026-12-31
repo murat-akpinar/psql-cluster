@@ -62,7 +62,7 @@ bootstrap:
         # An open transaction holds its locks and keeps vacuum from cleaning up.
         idle_in_transaction_session_timeout: 5min
   # Patroni appends the connection string. The view in "postgres" covers every database.
-  post_init: psql -X -v ON_ERROR_STOP=1 -qc "CREATE EXTENSION pg_stat_statements" -d
+  post_init: psql -X -v ON_ERROR_STOP=1 -q -c "CREATE EXTENSION pg_stat_statements" -v bootstrap=1 -f /etc/pgbouncer/pgbouncer-role.sql -d
   initdb:
     - encoding: UTF8
     - locale: C.UTF-8

@@ -28,6 +28,7 @@ ve düğüm düğüm güncelleme.<br/>Seçmek zorunda kalırsa veri kaybetmek ye
 ```mermaid
 flowchart TD
     C[İstemci] -->|":5000 primary<br/>:5001 replikalar"| H[HAProxy]
+    C -->|":6432 havuz"| P[PgBouncer] --> H
     H --> N1
     H -.-> N2
     H -.-> N3
@@ -39,7 +40,7 @@ flowchart TD
     N1 -->|yedek + WAL| B[("pgBackRest deposu<br/>başka bir makinede")]
 ```
 
-HAProxy her düğümde çalışır; hangi düğümün adresi verilirse verilsin bağlanılır. Load balancer'ınız varsa
+HAProxy ve PgBouncer her düğümde çalışır; hangi düğümün adresi verilirse verilsin bağlanılır. İkisi de
 [kapatılabilir](#servisler).
 
 | | |
@@ -71,11 +72,14 @@ Tek makine yalnızca denemek içindir; yüksek erişilebilirlik üç makine iste
 |---|---|---|
 | `5000` | primary | okuma ve yazma |
 | `5001` | replikalar | biraz geriden gelebilen okumalar |
-| `6432` | PgBouncer üzerinden primary | çok sayıda kısa bağlantı (planlandı) |
+| `6432` | PgBouncer üzerinden primary | çok sayıda istemci ya da kısa bağlantı |
 
 ```
 host=node1,node2,node3 port=5000 dbname=app user=app sslmode=verify-full sslrootcert=ca.crt
 ```
+
+Aynı satır `port=6432` ile de çalışır. PgBouncer havuzu transaction düzeyindedir: migration, `pg_dump`,
+`LISTEN/NOTIFY`, oturum düzeyinde `SET` ve advisory lock `5000` portunda kalır.
 
 ## Parçaları açıp kapatmak
 
@@ -85,32 +89,33 @@ host=node1,node2,node3 port=5000 dbname=app user=app sslmode=verify-full sslroot
 |---|---|---|
 | PostgreSQL + Patroni, etcd, yedek | açık | hayır, küme bunlara dayanır |
 | HAProxy | varsayılan açık | evet, load balancer'ı zaten olanlar için |
-| PgBouncer | henüz yok | **planlandı**: varsayılan açık gelecek |
-
-> [!NOTE]
-> PgBouncer **henüz çalışmıyor**; [docs/todo.md](docs/todo.md)'deki sıradaki iş.
+| PgBouncer | varsayılan açık | evet, bağlantı havuzunu kendisi tutan uygulamalar için |
 
 `.env` dosyasında tek satır, her düğümde aynı:
 
 ```bash
-COMPOSE_PROFILES=haproxy   # açık (varsayılan)
-COMPOSE_PROFILES=          # kapalı
+COMPOSE_PROFILES=haproxy,pgbouncer   # ikisi de açık (varsayılan)
+COMPOSE_PROFILES=haproxy             # PgBouncer kapalı
+COMPOSE_PROFILES=                    # ikisi de kapalı
 ```
 
 Sonra her düğümde:
 
 ```bash
-docker compose up -d haproxy    # açtıktan sonra
-docker compose rm -sf haproxy   # kapattıktan sonra; tek başına "up -d" onu çalışır bırakır
+docker compose up -d pgbouncer    # açtıktan sonra
+docker compose rm -sf pgbouncer   # kapattıktan sonra; tek başına "up -d" onu çalışır bırakır
 ```
 
-Bu anahtardan önceki bir `.env`'de satır yoktur, bu da kapalı demektir: `COMPOSE_PROFILES=haproxy` ekleyin.
+Bu anahtardan önceki bir `.env`'de satır yoktur, bu da kapalı demektir. Kurulu bir kümeye PgBouncer eklemek için önce
+bir parola ve bir veritabanı rolü gerekir: [operasyon](docs/OPERASYON.md).
 
 - **HAProxy kapalıyken** load balancer'ınız yalnızca portun açık olduğuna değil, `https://<düğüm>:8008/primary`
   adresine bakmalı; yoksa yazmalar replikaya gider. Load balancer da yoksa libpq istemcileri üç düğümü `5432`
   portuyla ve `target_session_attrs=read-write` ile yazar. Load balancer ayarları: [operasyon](docs/OPERASYON.md).
-- **PgBouncer açıkken** (planlandı) havuz transaction düzeyindedir. Migration, `pg_dump`, `LISTEN/NOTIFY`, oturum düzeyinde
-  `SET` ve advisory lock `5000` portunda kalır.
+- **HAProxy'siz PgBouncer** load balancer'ın adresini `PGBOUNCER_TARGET`'ta ister; yoksa durur ve nedenini yazar.
+  HAProxy'yi kaldırmadan önce adresi yazıp `docker compose up -d --no-deps pgbouncer` çalıştırın.
+- **Havuz boyutu** `PGBOUNCER_POOL_SIZE`'dır (20): her düğümde kullanıcı ve veritabanı başına. Bir uygulama 200 bağlantının
+  en çok 60'ını kullanır. Üç uygulama sınırı neredeyse doldurur; fazlası için boyutu düşürün ya da `max_connections`'ı artırın.
 
 ### PostgreSQL ayarları
 

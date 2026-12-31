@@ -28,6 +28,7 @@ and node-by-node updates.<br/>When it has to choose, it stops writes rather than
 ```mermaid
 flowchart TD
     C[Client] -->|":5000 primary<br/>:5001 replicas"| H[HAProxy]
+    C -->|":6432 pooled"| P[PgBouncer] --> H
     H --> N1
     H -.-> N2
     H -.-> N3
@@ -39,7 +40,7 @@ flowchart TD
     N1 -->|backup + WAL| B[("pgBackRest repository<br/>on another machine")]
 ```
 
-HAProxy runs on every node, so any node's address works. It can be [turned off](#services) if you have a load balancer.
+HAProxy and PgBouncer run on every node, so any node's address works. Both can be [turned off](#services).
 
 | | |
 |---|---|
@@ -70,11 +71,14 @@ One machine is for trying it out; high availability needs three. For those steps
 |---|---|---|
 | `5000` | primary | reads and writes |
 | `5001` | replicas | reads that may be slightly behind |
-| `6432` | primary, through PgBouncer | many short connections (planned) |
+| `6432` | primary, through PgBouncer | many clients or many short connections |
 
 ```
 host=node1,node2,node3 port=5000 dbname=app user=app sslmode=verify-full sslrootcert=ca.crt
 ```
+
+The same line works with `port=6432`. PgBouncer pools per transaction: migrations, `pg_dump`, `LISTEN/NOTIFY`,
+session-level `SET` and advisory locks stay on `5000`.
 
 ## Turn parts on and off
 
@@ -84,32 +88,33 @@ host=node1,node2,node3 port=5000 dbname=app user=app sslmode=verify-full sslroot
 |---|---|---|
 | PostgreSQL + Patroni, etcd, backup | on | no, the cluster depends on them |
 | HAProxy | on by default | yes, for sites that already have a load balancer |
-| PgBouncer | not included yet | **planned**: on by default |
-
-> [!NOTE]
-> PgBouncer **does not work yet**; it is the next task in [docs/todo.md](docs/todo.md).
+| PgBouncer | on by default | yes, for applications that pool their own connections |
 
 One line in `.env`, the same on every node:
 
 ```bash
-COMPOSE_PROFILES=haproxy   # on (default)
-COMPOSE_PROFILES=          # off
+COMPOSE_PROFILES=haproxy,pgbouncer   # both on (default)
+COMPOSE_PROFILES=haproxy             # PgBouncer off
+COMPOSE_PROFILES=                    # both off
 ```
 
 Then, on each node:
 
 ```bash
-docker compose up -d haproxy    # after turning it on
-docker compose rm -sf haproxy   # after turning it off; "up -d" alone leaves it running
+docker compose up -d pgbouncer    # after turning it on
+docker compose rm -sf pgbouncer   # after turning it off; "up -d" alone leaves it running
 ```
 
-An `.env` from before this switch has no such line, which means off: add `COMPOSE_PROFILES=haproxy` to it.
+An `.env` from before this switch has no such line, which means off. Adding PgBouncer to a cluster that is already
+set up takes a password and a database role first: [operations](docs/OPERASYON.md).
 
 - **Without HAProxy**, your load balancer must check `https://<node>:8008/primary`, not just an open port, or
   writes reach a replica. With no load balancer, libpq clients list all three nodes on port `5432` with
   `target_session_attrs=read-write`. Load balancer settings: [operations](docs/OPERASYON.md).
-- **With PgBouncer** (planned), pooling is per transaction. Migrations, `pg_dump`, `LISTEN/NOTIFY`, session-level `SET`
-  and advisory locks stay on port `5000`.
+- **PgBouncer without HAProxy** needs the load balancer's address in `PGBOUNCER_TARGET`; without one it stops and says so.
+  Set it and run `docker compose up -d --no-deps pgbouncer` before you remove HAProxy.
+- **Pool size** is `PGBOUNCER_POOL_SIZE` (20) per user and database on each node, so one application uses at most 60 of
+  the 200 connections. Three applications nearly fill it; for more, lower the size or raise `max_connections`.
 
 ### PostgreSQL settings
 

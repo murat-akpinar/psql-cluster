@@ -15,13 +15,26 @@ wait_healthy() {
   in_db cluster.py healthy
   exit 1
 }
+# Without this a pooler that does not start would go down on one node after the other.
+wait_pgbouncer() {
+  local container
+  container=$(docker compose ps -aq pgbouncer)
+  for _ in $(seq 30); do
+    if [ "$(docker inspect -f '{{.State.Health.Status}}' "$container")" = healthy ]; then return; fi
+    sleep 2
+  done
+  echo "The database is fine, but PgBouncer is not healthy after a minute. Do NOT update another node. See: docker compose logs pgbouncer" >&2
+  exit 1
+}
 
 services=$(docker compose config --services)
-running=$(docker compose ps -q haproxy)
-if [ -n "$running" ] && ! grep -qx haproxy <<< "$services"; then
-  echo "HAProxy is running but haproxy is not in COMPOSE_PROFILES, so it would not be updated. Add it in .env, or remove the container: docker compose rm -sf haproxy" >&2
-  exit 1
-fi
+for service in haproxy pgbouncer; do
+  running=$(docker compose ps -q "$service")
+  if [ -n "$running" ] && ! grep -qx "$service" <<< "$services"; then
+    echo "$service is running but not in COMPOSE_PROFILES, so it would not be updated. Add it in .env, or remove the container: docker compose rm -sf $service" >&2
+    exit 1
+  fi
+done
 
 echo "1/5 build"
 docker compose build --pull
@@ -50,4 +63,5 @@ docker compose up -d
 echo "5/5 wait for the cluster"
 wait_healthy
 docker compose exec -T etcd etcdctl endpoint health --cluster
+if grep -qx pgbouncer <<< "$services"; then wait_pgbouncer; fi
 echo "Done. Next node."

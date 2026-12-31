@@ -13,7 +13,7 @@ x-service: &service
 
 x-node: &node
   <<: *service
-  image: psql-cluster:18.7-1
+  image: psql-cluster:18.7-2
   build: ./image
 
 x-pgbackrest: &pgbackrest
@@ -93,6 +93,8 @@ services:
       PATRONI_REWIND_PASSWORD: ${REWIND_PASSWORD:?}
       PATRONI_RESTAPI_USERNAME: patroni
       PATRONI_RESTAPI_PASSWORD: ${PATRONI_API_PASSWORD:?}
+      # Not required here: an .env from before PgBouncer still works while the pooler is off.
+      PGBOUNCER_PASSWORD: ${PGBOUNCER_PASSWORD:-}
     volumes: &db-volumes
       - *ca
       - *node-certs
@@ -138,6 +140,33 @@ services:
       interval: 10s
       timeout: 3s
       retries: 3
+
+  pgbouncer:
+    <<: *node
+    profiles: [pgbouncer]
+    command: [cluster.py, pgbouncer]
+    # SIGTERM would wait until every client has left; SIGINT waits only for running transactions.
+    stop_signal: SIGINT
+    stop_grace_period: 2m
+    ulimits: {nofile: 4096}
+    environment:
+      NODE_IP: ${NODE_IP}
+      COMPOSE_PROFILES: ${COMPOSE_PROFILES:-}
+      PGBOUNCER_TARGET: ${PGBOUNCER_TARGET:-}
+      PGBOUNCER_POOL_SIZE: ${PGBOUNCER_POOL_SIZE:-20}
+      PGBOUNCER_PASSWORD: ${PGBOUNCER_PASSWORD:-}
+    volumes: [*ca, *node-certs]
+    tmpfs: ["/var/lib/postgresql", "/run/pgbouncer:uid=999,gid=999,mode=0700"]
+    # Through the pool to the primary, so a wrong target or password shows up here.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - PGPASSWORD="$$PGBOUNCER_PASSWORD" psql -XAtqc "SELECT 1" "host=$$NODE_IP port=6432 dbname=postgres user=pgbouncer sslmode=verify-full sslrootcert=/certs/ca.crt connect_timeout=5"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 2m
+      start_interval: 5s
 
 volumes:
   etcd:

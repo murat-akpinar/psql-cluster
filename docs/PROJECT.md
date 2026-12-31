@@ -31,7 +31,7 @@ Type: service, scripts
 | db | veritabanı, devralma | PostgreSQL 18.7, Patroni 4.1.6 |
 | etcd | lider kilidi | etcd 3.6.18 |
 | haproxy | istemciyi doğru düğüme yollar, isteğe bağlı | HAProxy 3.4.11 |
-| pgbouncer | bağlantı havuzu, isteğe bağlı (planlandı) | PgBouncer 1.26.2 |
+| pgbouncer | bağlantı havuzu, isteğe bağlı | PgBouncer 1.26.2 |
 | backup | yedek zamanlama | pgBackRest 2.60.2, Python |
 
 ## Decisions

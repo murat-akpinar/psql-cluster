@@ -53,7 +53,7 @@ Rules:
   - Acceptance: `scripts/check-access.sh` and `scripts/update-node.sh` also work with HAProxy off; the first one says that it skips 5000 and 5001
   - Acceptance: `docs/OPERASYON.md` has the load balancer settings, how to turn HAProxy off in a running installation and the step that adds `COMPOSE_PROFILES` to an old `.env`; the READMEs are up to date
 
-- [ ] PgBouncer is added and can be turned off from `.env`
+- [x] PgBouncer is added and can be turned off from `.env`
   - Uses: `docs/decisions/005-pgbouncer.md`, `docs/decisions/006-haproxy-istege-bagli.md`; HAProxy port 5000, `COMPOSE_PROFILES`
   - Produces: the `pgbouncer` compose profile, `NODE_IP:6432`
   - Run: opus/high

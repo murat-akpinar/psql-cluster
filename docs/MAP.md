@@ -3,7 +3,7 @@
 Bookmarks, read in every session: one line per directory, no file or function lists. Updated in the same commit when a directory, a feature marker or a shared helper is added, moved or removed.
 
 ## Directories
-- `image/` → PostgreSQL, Patroni, etcd ve pgBackRest imajı; küme kontrolü ve yedek döngüsü
+- `image/` → PostgreSQL, Patroni, etcd, pgBackRest ve PgBouncer imajı; küme kontrolü, yedek döngüsü, PgBouncer ayarı ve rolü
 - `haproxy/` → istemci yönlendirme ayarı
 - `scripts/` → host'ta çalışan betikler: ilk kurulum, düğüm güncelleme, erişim denetimi, lab'da devralma denemesi
 - `lab/` → tek makinede üç düğüm için ortam dosyaları

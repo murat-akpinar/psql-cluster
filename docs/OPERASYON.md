@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "Ayar değiştirmek", "Log ve sorgu istatistikleri" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -10,6 +10,7 @@ Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 |---|---|---|
 | 5000 | HAProxy → primary (okuma/yazma) | istemciler |
 | 5001 | HAProxy → replikalar (yalnızca okuma, biraz geriden gelebilir) | istemciler |
+| 6432 | PgBouncer → primary (bağlantı havuzu) | istemciler |
 | 5432 | PostgreSQL | düğümler; HAProxy kapalıysa load balancer ya da istemciler |
 | 8008 | Patroni REST | düğümler; HAProxy kapalıysa load balancer |
 | 2379, 2380 | etcd | düğümler |
@@ -57,6 +58,8 @@ Primary düğümde; kurulumdan ve erişim ayarı değiştikten sonra:
 scripts/check-access.sh
 ```
 
+PgBouncer açıksa 6432'de TLS'siz bağlantının, yanlış parolanın ve superuser'ın reddedildiğini, yeni açılan rolün yazabildiğini de dener; kapalıysa portun kapalı olduğuna bakar.
+
 Üç düğümde TLS'siz bağlantının, ağdan `postgres`'in, sertifikasız etcd'nin ve sertifikasız Patroni POST'un reddedildiğini, üç HAProxy'den ve doğrudan 5432'den `sslmode=verify-full` ile yazılabildiğini, `8008/primary` ve `8008/replica`'nın doğru düğümde 200 döndüğünü dener. HAProxy `COMPOSE_PROFILES`'ta yoksa 5000 ve 5001'in kurallarını atladığını yazar, yalnızca kapalı olduklarına bakar. `access_check` adlı geçici bir rol ve veritabanı açar, sonunda siler. Lab'da başına `COMPOSE_ENV_FILES=…` gelir.
 
 - Denemeler düğüm adresinden çıkar; yalnızca ayrı bir `CLIENT_CIDR` için gevşetilmiş bir satırı göremez.
@@ -78,9 +81,9 @@ HAProxy açık olmalı; üzerinden sürekli yazarken üç şeyi dener: primary �
 
 ## HAProxy'yi açıp kapatmak
 
-`.env`'deki `COMPOSE_PROFILES` belirler, varsayılan `haproxy`. Satır üç düğümde aynı olmalı. Küme HAProxy'ye bağlı değildir, veritabanı yeniden başlamaz.
+`.env`'deki `COMPOSE_PROFILES` belirler, varsayılan `haproxy,pgbouncer`. Satır üç düğümde aynı olmalı. Küme HAProxy'ye bağlı değildir, veritabanı yeniden başlamaz.
 
-**Kapatmak.** Önce istemcileri load balancer'a ya da aşağıdaki doğrudan bağlantıya geçir: 5000 ve 5001'deki açık bağlantılar kopar. Sonra her düğümde `.env`'de `COMPOSE_PROFILES=` yap ve:
+**Kapatmak.** Önce istemcileri load balancer'a ya da aşağıdaki doğrudan bağlantıya geçir: 5000 ve 5001'deki açık bağlantılar kopar. PgBouncer açık kalacaksa önce her düğümde `PGBOUNCER_TARGET`'ı ver (bkz. PgBouncer) ve `docker compose up -d --no-deps pgbouncer` çalıştır; hedefi yalnızca başlarken okur. Sonra her düğümde `.env`'deki `COMPOSE_PROFILES`'tan `haproxy`'yi çıkar ve:
 
 ```bash
 docker compose rm -sf haproxy
@@ -88,7 +91,7 @@ docker compose rm -sf haproxy
 
 `docker compose up -d` ve `down`, listeden çıkarılan ama çalışan HAProxy'yi durdurmaz; bu komut atlanırsa eski sürümüyle çalışmaya devam eder.
 
-**Açmak.** Her düğümde `COMPOSE_PROFILES=haproxy` yap ve `docker compose up -d haproxy`. Servis adı olmadan çalıştırılırsa, imaj ya da ayar değişmişse veritabanı da yeniden başlar.
+**Açmak.** Her düğümde `COMPOSE_PROFILES`'a `haproxy` ekle ve `docker compose up -d haproxy`. Servis adı olmadan çalıştırılırsa, imaj ya da ayar değişmişse veritabanı da yeniden başlar.
 
 **Eski `.env`.** `COMPOSE_PROFILES` satırı yoksa HAProxy kapalı sayılır: yeni kurulumda başlamaz, çalışıyorsa `scripts/update-node.sh` durup bunu söyler. `compose.yaml`'ın bu sürümünü alınca her düğümde bir kez:
 
@@ -121,6 +124,51 @@ libpq kullanan istemci primary'yi kendisi bulur; adresi `CLIENT_CIDR` içinde ol
 ```
 host=node1,node2,node3 port=5432 target_session_attrs=read-write dbname=uygulama user=uygulama sslmode=verify-full sslrootcert=ca.crt
 ```
+
+## PgBouncer
+
+Her düğümde `6432`'yi dinler, aynı düğümdeki HAProxy'nin 5000 portundan primary'ye gider. Uygulama kullanıcısı aynı kullanıcı ve parolayla bağlanır; yeni rol ya da parola değişikliği için PgBouncer'a dokunulmaz.
+
+| İş | Port |
+|---|---|
+| Web uygulaması, çok sayıda istemci, istek başına açılan bağlantı | 6432 |
+| Migration, `pg_dump`, `LISTEN/NOTIFY`, oturum düzeyinde `SET`, advisory lock, `WITH HOLD` cursor, geçici tablo | 5000 |
+| Yalnızca okuma, biraz geriden gelebilir | 5001 |
+
+- Var olmayan rol "no such user", yanlış parola "authentication failed" yanıtı alır: 6432'ye ulaşabilen biri rol adlarını deneyerek bulabilir.
+- 6432'den superuser, `replicator`, `rewind`, parolası olmayan ve süresi dolmuş roller giremez.
+- Düğümler ve PostgreSQL logu istemcinin değil düğümün adresini görür; istemcinin adresi `docker compose logs pgbouncer`'dadır. 6432'ye kimin bağlanacağını güvenlik duvarında sınırla.
+- Devralmada açık bağlantılar hata alır; istemci yeniden denemeli.
+- PgBouncer yalnızca kendi düğümündeki HAProxy'ye bağlanır. O HAProxy düşerse bu düğümün 6432'si bağlantıyı kabul edip hata verir, libpq de listedeki sonraki düğüme geçmez. Docker çöken HAProxy'yi yeniden başlatır; elle durduruyorsan o düğümün PgBouncer'ını da durdur.
+
+**Havuz boyutu.** `PGBOUNCER_POOL_SIZE` (20) her düğümde kullanıcı ve veritabanı çifti başınadır; PgBouncer'da hepsini kapsayan bir sınır yoktur. Hesap: `çift sayısı × 3 × 20`, artı PgBouncer'ın parola sorgusu için 6, artı 5000'den ve 5432'den gelenler; toplam 197'yi geçmemeli (`max_connections` 200, 3'ü superuser'a ayrılı). Üç uygulama 186 eder, doğrudan bağlananlara 11 kalır. Daha fazlası gerekiyorsa boyutu düşür, üç düğümde `docker compose up -d --no-deps pgbouncer`. Lab'da düğüm başına 500 istemciyle PostgreSQL'de uygulamadan en çok 60 bağlantı görüldü.
+
+**Hedef.** HAProxy kapalıysa her düğümde `PGBOUNCER_TARGET=db.example.com:5432` ile load balancer'ın yazma adresini ver ve `docker compose up -d --no-deps pgbouncer` çalıştır. Adres sertifikada olmalı (`CERT_EXTRA_SAN`). Hedef de yoksa PgBouncer nedenini loga yazıp durur, Docker yeniden dener.
+
+**Kapatmak.** İstemcileri 5000'e geçir, `COMPOSE_PROFILES`'tan `pgbouncer`'ı çıkar, sonra her düğümde `docker compose rm -sf pgbouncer`.
+
+### Önceden kurulmuş kümeye eklemek
+
+Yeni kurulumda parola ve rol kendiliğinden gelir. Daha önce kurulmuş kümede:
+
+1. Bir düğümde parolayı ekle, sonra oluşan satırı öteki iki düğümün `.env`'sine **aynen** kopyala:
+
+   ```bash
+   grep -q '^PGBOUNCER_PASSWORD=' .env || printf '\nPGBOUNCER_PASSWORD=%s\n' "$(openssl rand -hex 32)" >> .env
+   ```
+
+   Üretimde bunun için `scripts/init-secrets.sh` çalıştırma: düğümde öteki düğümlerin sertifikaları olmadığından `ca.key`'i geri ister, o anahtar düğüme gelmemeli. Lab'da `scripts/init-secrets.sh lab/common.env` kullanılabilir.
+2. Primary'de rolü oluştur; veritabanı yeniden başlamaz:
+
+   ```bash
+   export PGBOUNCER_PASSWORD="$(grep '^PGBOUNCER_PASSWORD=' .env | cut -d= -f2-)"
+   docker compose exec -T -e PGBOUNCER_PASSWORD db psql -U postgres -X -v ON_ERROR_STOP=1 < image/pgbouncer-role.sql
+   unset PGBOUNCER_PASSWORD
+   ```
+3. Her düğümde `COMPOSE_PROFILES=haproxy,pgbouncer` yap.
+4. Sırayla, primary en son: `scripts/update-node.sh`. PgBouncer bir dakikada sağlıklı olmazsa betik durur.
+
+**Parolayı değiştirmek.** Üç düğümün `.env`'sinde `PGBOUNCER_PASSWORD`'ü değiştir, yukarıdaki 2. adımı çalıştır, sonra üç düğümde `docker compose up -d --no-deps pgbouncer`. Rol betiğini hep 2. adımdaki gibi çalıştır: `-e` olmadan `db` container'ının taşıdığı eski parolayı geri getirir.
 
 ## Ayar değiştirmek
 

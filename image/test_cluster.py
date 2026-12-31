@@ -4,9 +4,10 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 
-from cluster import DAY, backup_is_fresh, due, problems
+from cluster import DAY, backup_is_fresh, due, pool_target, problems
 
 OK = {"members": [
     {"name": "node1", "role": "leader", "state": "running"},
@@ -47,6 +48,30 @@ assert backup_is_fresh([{"backup": [backup("full", 1)]}], NOW)
 assert not backup_is_fresh([{"backup": [backup("full", 2)]}], NOW)
 assert not backup_is_fresh([{"backup": [backup("full", 1, error=True)]}], NOW)
 
+assert pool_target("", "haproxy,pgbouncer", "10.0.0.11") == ("10.0.0.11", "5000")
+assert pool_target("db.example.com:5432", "haproxy,pgbouncer", "10.0.0.11") == ("db.example.com", "5432")
+assert pool_target("10.0.0.50:5432", "pgbouncer", "10.0.0.11") == ("10.0.0.50", "5432")
+
+
+def refused(target, profiles):
+    try:
+        pool_target(target, profiles, "10.0.0.11")
+    except ValueError as error:
+        return str(error)
+    return ""
+
+
+for listed in ("pgbouncer, haproxy", "*"):
+    assert refused("", listed) == "", f"Compose starts HAProxy with {listed!r}"
+assert "PGBOUNCER_TARGET" in refused("", "pgbouncer")
+for wrong in ("db.example.com", "db.example.com:", ":5432", "a:5432 user=postgres", "a:5432\nb", "a,b:5432"):
+    assert "host:port" in refused(wrong, "haproxy,pgbouncer"), f"accepted {wrong!r}"
+
+no_password = subprocess.run([sys.executable, pathlib.Path(__file__).with_name("cluster.py"), "pgbouncer"],
+                             env={"NODE_IP": "10.0.0.11", "COMPOSE_PROFILES": "haproxy", "PGBOUNCER_PASSWORD": ""},
+                             capture_output=True, text=True, timeout=10)
+assert no_password.returncode == 1 and "PGBOUNCER_PASSWORD is empty" in no_password.stderr
+
 
 def check_init_secrets():
     source = pathlib.Path(__file__).resolve().parent.parent
@@ -71,6 +96,15 @@ def check_init_secrets():
         certs = root / "certs"
         assert init() == 0
         assert env_file.stat().st_mode & 0o777 == 0o600, ".env is readable by others"
+
+        # An .env from before PgBouncer has no line for its password.
+        older = "".join(line for line in env_file.read_text().splitlines(keepends=True)
+                        if not line.startswith("PGBOUNCER_PASSWORD=")).rstrip("\n")
+        env_file.write_text(older)
+        assert init() == 0
+        kept, _, added = env_file.read_text().rpartition("\nPGBOUNCER_PASSWORD=")
+        assert len(added.strip()) == 64, "PGBOUNCER_PASSWORD was not added to an older .env"
+        assert kept.rstrip("\n") == older, "init-secrets.sh changed the existing lines"
 
         ca = (certs / "ca.crt").read_bytes()
         shutil.rmtree(certs / "node3")
@@ -109,9 +143,12 @@ def enabled_services(**env):
 
 def check_profiles():
     always = {"etcd", "db", "backup"}
-    assert enabled_services() == always | {"haproxy"}, "HAProxy must be on with .env.example"
+    assert enabled_services() == always | {"haproxy", "pgbouncer"}, "both must be on with .env.example"
+    for name in ("haproxy", "pgbouncer"):
+        only = enabled_services(COMPOSE_PROFILES=name)
+        assert only == always | {name}, f"with only {name} in the profiles: {sorted(only)}"
     off = enabled_services(COMPOSE_PROFILES="")
-    assert off == always, f"without the haproxy profile: {sorted(off)}"
+    assert off == always, f"without any profile: {sorted(off)}"
 
 
 check_init_secrets()

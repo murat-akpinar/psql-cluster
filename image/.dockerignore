@@ -1,5 +1,7 @@
 *
 !Dockerfile
 !patroni.yml.tmpl
+!pgbouncer.ini.tmpl
+!pgbouncer-role.sql
 !entrypoint.sh
 !cluster.py

@@ -7,7 +7,9 @@ umask 077
 
 [ -f .env ] || cp .env.example .env
 chmod 600 .env
-for name in POSTGRES_PASSWORD REPLICATION_PASSWORD REWIND_PASSWORD PATRONI_API_PASSWORD BACKUP_CIPHER_PASS; do
+for name in POSTGRES_PASSWORD REPLICATION_PASSWORD REWIND_PASSWORD PATRONI_API_PASSWORD BACKUP_CIPHER_PASS PGBOUNCER_PASSWORD; do
+  # An .env from before a secret was introduced has no line for it.
+  grep -q "^$name=" .env || printf '\n%s=\n' "$name" >> .env
   sed -i "s/^$name=\$/$name=$(openssl rand -hex 32)/" .env
 done
 set -a
