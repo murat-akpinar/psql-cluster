@@ -41,12 +41,24 @@ Rules:
   - Acceptance: `COLLATE "tr-x-icu"` ile sıralama ç, ğ, ı, ö, ş, ü için doğru; varsayılan C.UTF-8'in bunu yapmadığı ve ne zaman gerektiği `docs/OPERASYON.md`'de
   - Acceptance: RAM ve diske göre `shared_buffers`, `effective_cache_size`, `max_wal_size`, `random_page_cost` için kısa bir tablo `docs/OPERASYON.md`'de
 
+- [ ] HAProxy `.env`'den kapatılabilir
+  - Uses: `docs/decisions/006-haproxy-istege-bagli.md`; `scripts/check-access.sh`, `scripts/update-node.sh`
+  - Produces: `haproxy` compose profili, `.env.example`'da `COMPOSE_PROFILES`
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: `.env.example` ile HAProxy başlar; profil listeden çıkarılınca başlamaz ve üç düğümde `cluster.py healthy` yine 0 döner
+  - Acceptance: HAProxy kapalıyken `host=<üç düğüm> port=5432 target_session_attrs=read-write sslmode=verify-full` ile primary'ye yazılır
+  - Acceptance: HTTPS `8008/primary` yalnızca primary'de, `8008/replica` yalnızca replikalarda 200 döner
+  - Acceptance: `scripts/check-access.sh` ve `scripts/update-node.sh` HAProxy kapalıyken de çalışır; ilki 5000 ve 5001'i atladığını yazar
+  - Acceptance: `docs/OPERASYON.md`'de load balancer ayarları, çalışan kurulumda HAProxy'yi kapatma ve eski `.env`'ye `COMPOSE_PROFILES` ekleme adımı; README'ler güncel
+
 - [ ] PgBouncer eklenir, `.env`'den kapatılabilir
-  - Uses: `docs/decisions/005-pgbouncer.md`; HAProxy 5000 portu
+  - Uses: `docs/decisions/005-pgbouncer.md`, `docs/decisions/006-haproxy-istege-bagli.md`; HAProxy 5000 portu, `COMPOSE_PROFILES`
   - Produces: `pgbouncer` compose profili, `NODE_IP:6432`
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
-  - Acceptance: `COMPOSE_PROFILES=pgbouncer` iken üç düğümde servis sağlıklı; boşken başlamaz ve `cluster.py healthy` yine 0 döner
+  - Acceptance: `COMPOSE_PROFILES=haproxy,pgbouncer` iken üç düğümde servis sağlıklı; `pgbouncer` listede yokken başlamaz ve `cluster.py healthy` yine 0 döner
+  - Acceptance: HAProxy kapalıyken PgBouncer `.env`'de verilen hedefe gider; hedef de yoksa açık bir hatayla durur
   - Acceptance: 6432'ye 500 istemci bağlanıp sorgu çalıştırır; üç havuzun toplamı `max_connections` altında kalır
   - Acceptance: TLS'siz bağlantı, yanlış parola ve superuser 6432'den reddedilir; `sslmode=verify-full` ile yazılır
   - Acceptance: yeni açılan rol, PgBouncer ayarı değişmeden bağlanır

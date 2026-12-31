@@ -12,6 +12,7 @@ Type: service, scripts
 - Yedek ve geri yükleme — works when: yedekten seçilen bir ana dönülür ve veriler o andaki gibidir
 - Eklenti ekleme — works when: `CREATE EXTENSION` primary'de çalışır, terfi eden replikada da kullanılır
 - Bağlantı havuzu (kapatılabilir) — works when: 6432 portundan 500 istemci bağlanır, PostgreSQL'de bağlantı sınırı aşılmaz; profil kapalıyken küme aynı çalışır
+- HAProxy kapatılabilir — works when: profil kapalıyken küme sağlıklıdır ve istemci HAProxy'siz primary'ye yazar
 
 ## Out of v1 (deliberately not done)
 - Major sürüm yükseltme — kesinti ve ayrı prova ister
@@ -28,7 +29,7 @@ Type: service, scripts
 |---|---|---|
 | db | veritabanı, devralma | PostgreSQL 18.7, Patroni 4.1.6 |
 | etcd | lider kilidi | etcd 3.6.18 |
-| haproxy | istemciyi doğru düğüme yollar | HAProxy 3.4.11 |
+| haproxy | istemciyi doğru düğüme yollar, isteğe bağlı (planlandı) | HAProxy 3.4.11 |
 | pgbouncer | bağlantı havuzu, isteğe bağlı (planlandı) | PgBouncer 1.26.2 |
 | backup | yedek zamanlama | pgBackRest 2.60.2, Python |
 
@@ -38,3 +39,4 @@ Type: service, scripts
 - 003-surumler.md — sabit sürümler, tek imaj
 - 004-yedek.md — pgBackRest, ayrı makinede depo
 - 005-pgbouncer.md — her düğümde PgBouncer, `.env`'den kapatılır
+- 006-haproxy-istege-bagli.md — HAProxy varsayılan açık, load balancer'ı olan `.env`'den kapatır

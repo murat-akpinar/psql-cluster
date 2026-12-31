@@ -6,6 +6,7 @@
 
 - PgBouncer kararı ve kutucuğu
 - Lisans ribbonu ve güncel durum
+- HAProxy'yi kapatma kararı ve kutucuğu
 
 ### Features
 
