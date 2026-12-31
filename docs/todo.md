@@ -127,6 +127,31 @@ Rules:
   - Agents: test-runner
   - Acceptance: pgvector is installed; after a failover a query works on the new primary
 
+- [ ] Find what would break a PG14 to PG18 upgrade
+  - Why: objects that stop `pg_upgrade` must be known before the downtime starts, not during it
+  - Uses: `docs/decisions/007-major-yukseltme.md`
+  - Produces: `scripts/update/check-upgrade.sh` (read-only; connects with the libpq `PG*` variables; returns 1 if something blocks the upgrade)
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Note: take the list of checks from the PostgreSQL 15-18 release notes ("Migration to Version") and from `src/bin/pg_upgrade/check.c` of 18, not from memory. `WITH OIDS`, postfix operators and the old polymorphic array functions matter only for a source older than 14. Not known yet: whether an unlogged partitioned table (refused by 18) stops the restore; try it and class it by the result
+  - Acceptance: it scans every database that accepts connections and prints each finding with database, schema and object name, as BLOCKS (stops `pg_upgrade`) or ACTION (work before or after it)
+  - Acceptance: on a throwaway PG14 it finds each planted BLOCKS case: a table column of a `reg*` type that `pg_upgrade` refuses (`regclass`, `regrole` and `regtype` are fine), an `aclitem` column, a prepared transaction, a not-null constraint missing on a child table, an extension that is not available for 18
+  - Acceptance: it finds each planted ACTION case: data checksums off (18 turns them on by default and `pg_upgrade` needs both to match), an `md5` password, a logical replication slot (not carried over from before 17), an index or materialized view whose function relies on `search_path` (17)
+  - Acceptance: a clean PG14 gives no finding and returns 0; a database it cannot read is an error, not a clean result
+  - Acceptance: it writes nothing: every session is read-only
+
+- [ ] Rehearse the PG14 → 16 → 18 upgrade
+  - Uses: `scripts/update/check-upgrade.sh`
+  - Produces: `scripts/update/test-upgrade.sh` (throwaway containers and volumes only; never touches pg1 to pg3)
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: it starts a PG14 with several databases and the planted problem objects; `check-upgrade.sh` reports them, and `pg_upgrade --check` refuses the same BLOCKS cases
+  - Acceptance: after the problems are fixed, the upgrade goes 14 → 16 → 18 with `pg_upgrade`; row counts and content checksums of every table are equal before and after each step
+  - Acceptance: after each step `pg_amcheck` is clean, sequences continue from the right value and the extensions work
+  - Acceptance: a failed step leaves the old data directory usable: the old version starts again from it
+  - Acceptance: it removes only the containers and volumes it created, also after Ctrl-C
+  - Acceptance: `docs/OPERASYON.md` has the steps, the measured time and the work after the upgrade (`vacuumdb --analyze`, `REINDEX` where the check says so); the lint command in `CLAUDE.md` and the closure boxes covers `scripts/update/*.sh`
+
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high

@@ -13,9 +13,10 @@ Type: service, scripts
 - Eklenti ekleme — works when: `CREATE EXTENSION` primary'de çalışır, terfi eden replikada da kullanılır
 - Bağlantı havuzu (kapatılabilir) — works when: 6432 portundan 500 istemci bağlanır, PostgreSQL'de bağlantı sınırı aşılmaz; profil kapalıyken küme aynı çalışır
 - HAProxy kapatılabilir — works when: profil kapalıyken küme sağlıklıdır ve istemci HAProxy'siz primary'ye yazar
+- Major yükseltme denemesi — works when: ön kontrol, PG14'te sorun çıkaracak nesneleri veritabanı ve tablo adıyla listeler; geçici konteynerlerde 14 → 16 → 18 geçişinde hiçbir satır kaybolmaz
 
 ## Out of v1 (deliberately not done)
-- Major sürüm yükseltme — kesinti ve ayrı prova ister
+- Gerçek veriyi çalışan kümede major yükseltmek — kesinti ve yedek planı ister; v1'de yalnızca denemesi var (007)
 - Sanal IP (keepalived) — istemci üç adres verebiliyorsa gerekmez
 - Watchdog — makineye özel; üretim öncesi değerlendirilir
 
@@ -40,3 +41,4 @@ Type: service, scripts
 - 004-yedek.md — pgBackRest, ayrı makinede depo
 - 005-pgbouncer.md — her düğümde PgBouncer, `.env`'den kapatılır
 - 006-haproxy-istege-bagli.md — HAProxy varsayılan açık, load balancer'ı olan `.env`'den kapatır
+- 007-major-yukseltme.md — PG14 → 16 → 18 yalnızca geçici konteynerlerde denenir, önce salt okunur ön kontrol
