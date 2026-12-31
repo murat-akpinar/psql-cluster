@@ -42,7 +42,8 @@ bootstrap:
       parameters:
         wal_level: replica
         wal_log_hints: "on"
-        archive_mode: "on"
+        # Replicas keep WAL until it is in the archive: docs/decisions/010.
+        archive_mode: always
         archive_timeout: 60s
         max_wal_senders: 10
         max_replication_slots: 10
@@ -88,7 +89,7 @@ postgresql:
     ssl_ca_file: /certs/ca.crt
     ssl_cert_file: /certs/node/node.crt
     ssl_key_file: /certs/node/node.key
-    archive_command: pgbackrest archive-push "%p" || cluster.py archive-failed "%p" $$?
+    archive_command: cluster.py archive pgbackrest archive-push "%p"
   recovery_conf:
     restore_command: pgbackrest archive-get %f "%p"
   # First match wins. No plain "host" line: connections without TLS are refused.

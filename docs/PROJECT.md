@@ -44,3 +44,4 @@ Type: service, scripts
 - 007-major-yukseltme.md — PG14 → 16 → 18 yalnızca geçici konteynerlerde denenir, önce salt okunur ön kontrol
 - 008-log-kisisel-veri.md — hata log'u `terse`; sorguya gömülü değerler kabul edilen risk
 - 009-imaj-taramasi.md — düzeltmesi olmayan açıklar kapıyı durdurmaz, istisnalar burada
+- 010-wal-replikada-bekler.md — `archive_mode=always`; WAL arşive girene kadar üç düğümde de durur

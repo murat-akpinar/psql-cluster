@@ -277,12 +277,12 @@ docker compose exec backup cluster.py backup-check
 
 ### WAL arşivi takıldı mı
 
-Primary'de bak:
+Önce primary'de, sonra replikalarda bak; arşiv replikada da takılabilir ve orada da `pg_wal` büyür:
 
 ```bash
 docker compose exec db psql -U postgres -xc "SELECT last_archived_wal, last_archived_time, last_failed_wal, last_failed_time FROM pg_stat_archiver"
 docker compose exec db psql -U postgres -Atc "SELECT count(*) FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready'"
-docker compose logs --since 10m db | grep -E 'ERROR: \[|archive: skipped'
+docker compose logs --since 10m db | grep -E 'ERROR: \[|archive: '
 ```
 
 `last_failed_time`, `last_archived_time`'dan yeniyse ve bekleyen (`.ready`) sayısı artıyorsa arşiv takılmıştır: o andan sonrasına geri dönülemez ve `pg_wal` büyür.
@@ -290,8 +290,22 @@ docker compose logs --since 10m db | grep -E 'ERROR: \[|archive: skipped'
 - **`archive: skipped …` satırı:** sorun değil. Failover'dan sonra bir düğümde, eski zaman çizgisinin bittiği segmentin bayat kopyası kalabilir. Arşivde aynı adla başka bir kopya varsa bu kopya gönderilmez; o noktaya kadarki WAL yeni zaman çizgisinin segmentinde vardır.
 - **`[045]` hatası, ardından `skipped` yok:** kümenin geçmişinde gereken bir segment arşivdekinden farklı. Dosyayı ya da `.ready` kaydını silme; iki ayrı küme aynı `BACKUP_DIR`'e yazıyor olabilir, önce onu denetle.
 - **Başka hata:** çoğunlukla `BACKUP_DIR` bağlı değil, dolu ya da yazılamıyor. Giderilince bekleyen WAL kendiliğinden gider.
-- **Arşiv takılıyken primary'yi devretme ve durdurma.** Replika olan düğüm bekleyen segmentleri silebilir, yeni primary de onları göndermez; arşivde kalıcı boşluk oluşur.
-- **Boşluk oluştuysa** `pgbackrest verify` ve `info` bunu göstermez; segment numaralarına bakılır: `docker compose exec backup pgbackrest repo-ls --recurse archive/main/18-1`. Boşluktan sonrasına dönebilmek için hemen yeni bir tam yedek al: `docker compose exec backup pgbackrest --type=full backup`.
+- **Replikalarda `archive command failed`:** arşiv kapalıyken beklenir. Her düğüm, arşive girmemiş WAL'ı saklar (`docs/decisions/010-wal-replikada-bekler.md`); primary bu sırada değişse de kayıp olmaz. Karşılığı: arşiv kapalı kaldıkça **üç düğümde de** `pg_wal` büyür, disk dolmadan arşivi aç.
+- **`archive: … not sent: …`:** gönderim kilidi (`archive/main/push.lock`) alınamadı ya da gönderim 5 dakikada bitmedi. `No locks available` → `BACKUP_DIR`'i NFSv4 ile bağla. `another node holds push.lock` sürüyorsa üç düğümde de takılı kalmış `pgbackrest` sürecini ara: `docker compose top db`.
+- **`N WAL segments missing from the archive`:** son yedekten sonra arşivde kalıcı boşluk var; `backup` log'una yazılır ve `backup-check` yeni yedeğe kadar hata verir. `pgbackrest verify` ve `info` bunu göstermez. Hemen yeni yedek al: `docker compose exec backup pgbackrest --type=diff backup`. Boşluktan yeni yedeğe kadarki ana dönülemez.
+  Yeni kurulmuş bir replika, başka düğümde hâlâ bekleyen WAL'ı da eksik sayabilir; arşiv açılınca birkaç dakikada geçer.
+
+#### Önceden kurulmuş kümede açmak
+
+`18.7-6` ve sonrasında yeni küme böyle kurulur. Eski kümede, **üç düğüm de** yeni imaja geçtikten sonra bir kez:
+
+```bash
+patronictl edit-config main --pg archive_mode=always
+```
+
+Sonra "Ayar değiştirmek" bölümündeki sırayla restart. Üç düğümde de `SHOW archive_mode` → `always` olmadan koruma tam değildir.
+
+`18.7-5` ya da daha eskisine dönmeden **önce** aynı yolla `archive_mode=on` yap ve restart et; eski imaj `always` ile yedek alamaz.
 
 ## Geri yükleme (taslak)
 

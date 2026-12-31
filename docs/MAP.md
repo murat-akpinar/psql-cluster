@@ -19,4 +19,4 @@ Bookmarks, read in every session: one line per directory, no file or function li
 | What it does | Where |
 |---|---|
 | Küme bir düğümü kaybetmeye hazır mı | `image/cluster.py healthy` |
-| Son yedek yeterince yeni mi | `image/cluster.py backup-check` |
+| Son yedek yeterince yeni mi, sonrasında WAL boşluğu var mı | `image/cluster.py backup-check` |

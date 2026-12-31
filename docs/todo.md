@@ -103,7 +103,7 @@ Rules:
   - Acceptance: how the three segments were lost is explained, and after the same failovers the archive has no gap in the segment numbers
   - Acceptance: `docs/OPERASYON.md` says how to notice a stuck archive and what to do
 
-- [ ] A handover while archiving is behind loses no WAL
+- [x] A handover while archiving is behind loses no WAL
   - Why: this is how the lab lost `1D` to `1F`. After a clean switchover the old primary becomes a replica and its checkpoints remove segments still marked `.ready` once they are older than `wal_keep_size` (128MB); Patroni archives them only before a `pg_rewind`. The new primary has the same segments marked `.done`, so nobody sends them. Stale segments no longer block the archiver, but an unreachable `BACKUP_DIR` followed by a switchover still leaves a gap
   - Uses: `backup_loop` and `archive_failed` in `image/cluster.py`
   - Run: opus/high
@@ -131,6 +131,7 @@ Rules:
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: a dropped table comes back by restoring to the moment before it was dropped
+  - Acceptance: after a restore to an earlier moment, `cluster.py backup-check` returns non-zero until there is a backup of the new timeline, and that backup is taken right away: `due` and `wal_gap` in `image/cluster.py` go by the backup's age and segment number and do not see that the newest backup is on the abandoned timeline
   - Acceptance: with all three nodes gone, the cluster is rebuilt from only the repository and `.env`
   - Acceptance: the exact steps are in `docs/OPERASYON.md`
 

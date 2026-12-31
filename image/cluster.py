@@ -6,10 +6,13 @@
   role          role of this node
   sync-standby  name of the synchronous standby
   backup-loop   take backups while this node is the primary
-  backup-check  exit 0 when the last good backup is recent
-  archive-failed  called by archive_command with the WAL file and pgBackRest's exit code
+  backup-check  exit 0 when the last good backup is recent and no WAL after it is lost
+  archive       archive_command: run the given command on a WAL file; on a replica wait until the primary has sent it
   pgbouncer     write the PgBouncer settings and become PgBouncer
 """
+import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -29,8 +32,16 @@ NODES = 3
 HAPROXY_PRIMARY_PORT = "5000"
 POOL_DIR = "/run/pgbouncer"
 WAL_SEGMENT = 16 * 1024 * 1024
+SEGMENTS_PER_LOG = 2**32 // WAL_SEGMENT
+SEGMENT_FILE = re.compile(r"[0-9A-F]{24}(\.partial)?")
+# A finished segment in the archive. While pgBackRest writes it, the name ends in .pgbackrest.tmp.
+STORED_SEGMENT = re.compile(r"([0-9A-F]{24}(?:\.partial)?)-([0-9a-f]{40})(?:\.[a-z0-9]+)?")
 # pgBackRest: the archive already has this file with a different checksum.
 ARCHIVED_DIFFERENTLY = 45
+# Seconds a replica gives the primary to archive a new segment. There is no wait for older ones: after an outage
+# there are many, and PostgreSQL does not stop, nor Patroni rejoin a node, before each was tried.
+ARCHIVE_WAIT = 30
+PUSH_TIMEOUT = 300
 
 
 def problems(cluster):
@@ -72,10 +83,15 @@ def due(info, now):
     return None
 
 
-def backup_is_fresh(info, now):
+def last_good_backup(info):
     # "error" marks page checksum failures found while copying: not a backup to rely on.
-    good = [b["timestamp"]["stop"] for b in backups(info) if not b.get("error")]
-    return bool(good) and now - max(good) < MAX_BACKUP_AGE
+    good = [b for b in backups(info) if not b.get("error")]
+    return max(good, key=lambda b: b["timestamp"]["stop"], default=None)
+
+
+def backup_is_fresh(info, now):
+    last = last_good_backup(info)
+    return last is not None and now - last["timestamp"]["stop"] < MAX_BACKUP_AGE
 
 
 def timeline_end(segment, history):
@@ -90,6 +106,19 @@ def timeline_end(segment, history):
             position = (int(ended[2], 16) << 32) + int(ended[3], 16)
             return f"{ended[2]}/{ended[3]}" if (log << 32) + number * WAL_SEGMENT + WAL_SEGMENT > position else None
     return None
+
+
+def segment_number(segment):
+    return int(segment[8:16], 16) * SEGMENTS_PER_LOG + int(segment[16:24], 16)
+
+
+def lost_wal(start, segments, history, timeline):
+    """Numbers missing from the backup's first segment to the newest one, on the timelines the cluster went through."""
+    ours = {timeline} | {int(line.split("\t")[0]) for line in history.splitlines() if line[:1].isdigit()}
+    have = {segment_number(s) for s in segments if int(s[:8], 16) in ours and not timeline_end(s, history)}
+    first = segment_number(start)
+    # The backup itself needs its first segment, also when the archive has nothing newer.
+    return [n for n in range(first, max(have | {first + 1})) if n not in have]
 
 
 def pool_target(target, profiles, node_ip):
@@ -125,12 +154,59 @@ def is_primary():
     return output("psql", "-U", "postgres", "-Atc", "select pg_is_in_recovery()").strip() == "f"
 
 
+def archive_folder():
+    """Where the archive keeps this cluster's WAL. A major upgrade starts a new folder: 17-1, then 18-2."""
+    stanza = pathlib.Path(os.environ["PGBACKREST_REPO1_PATH"], "archive", os.environ["PGBACKREST_STANZA"])
+    return max(stanza.glob("*-*"), key=lambda folder: int(folder.name.split("-")[1]), default=stanza / "none")
+
+
+def newest_history(pg_wal):
+    return max(pg_wal.glob("*.history"), default=None)
+
+
+def wal_gap(info):
+    """What is lost for good after the last good backup, or None. WAL that this node will still send is not lost."""
+    last = last_good_backup(info)
+    if not last:
+        return None
+    pg_wal = pathlib.Path(os.environ["PGBACKREST_PG1_PATH"], "pg_wal")
+    # Waiting files first: one that is archived in between is then seen twice, not missed.
+    waiting = [f.stem for f in pg_wal.glob("archive_status/*.ready") if re.fullmatch(r"[0-9A-F]{24}", f.stem)]
+    # The names are read from the directory because "pgbackrest repo-ls" also looks into every file: slow over NFS.
+    stored = [STORED_SEGMENT.fullmatch(f.name) for f in archive_folder().glob("*/*")]
+    archived = [match[1] for match in stored if match and len(match[1]) == 24]
+    history = newest_history(pg_wal)
+    lost = lost_wal(last["archive"]["start"], archived + waiting, history.read_text() if history else "",
+                    int(history.stem, 16) if history else 1)
+    if not lost:
+        return None
+    log, number = divmod(lost[0], SEGMENTS_PER_LOG)
+    count = f"{len(lost)} WAL segment{'s' if len(lost) > 1 else ''}"
+    return f"{count} missing from the archive, first {log:08X}{number:08X} (without the timeline): " \
+           "nothing after it can be restored until a new backup is taken"
+
+
+def report_gap(info, reported):
+    """Log a gap once. Its own error handling: a new backup is the cure, so a failed check must not stop one."""
+    try:
+        gap = wal_gap(info)
+    except (OSError, ValueError) as error:
+        gap = f"looking for missing WAL failed: {error}"
+    if gap and gap != reported:
+        print(f"archive: {gap}", file=sys.stderr, flush=True)
+    return gap
+
+
 def backup_loop():
     # Runs on every node; only the primary acts, so a failover needs no reconfiguration.
+    reported = None
     while True:
         kind = None
         try:
-            kind = due(backup_info(), time.time()) if is_primary() else None
+            if is_primary():
+                info = backup_info()
+                reported = report_gap(info, reported)
+                kind = due(info, time.time())
             if kind:
                 subprocess.run(["pgbackrest", "stanza-create"], check=True)
                 subprocess.run(["pgbackrest", "check"], check=True)
@@ -143,12 +219,90 @@ def backup_loop():
         time.sleep(600 if kind else 60)
 
 
-def archive_failed(path, code):
-    """Exit code for archive_command. After a failover a replica can keep a stale copy of the segment in which the
-    old timeline ended; once it is the primary PostgreSQL archives that copy, and the refusal would block all newer WAL."""
-    wal = pathlib.Path(path)
-    histories = sorted(wal.parent.glob("*.history"))
-    end = timeline_end(wal.name, histories[-1].read_text()) if code == ARCHIVED_DIFFERENTLY and histories else None
+def is_archived(wal):
+    """Whether the archive has this file; a segment must also have the same content."""
+    stored = archive_folder()
+    if (stored / wal.name).exists() or (stored / wal.name[:16] / wal.name).exists():
+        return True
+    with wal.open("rb") as file:
+        checksum = hashlib.file_digest(file, "sha1").hexdigest()
+    copies = [STORED_SEGMENT.fullmatch(f.name) for f in stored.glob(f"{wal.name[:16]}/{wal.name}-*")]
+    return any(match and match[2] == checksum for match in copies)
+
+
+def archive_is_past(wal):
+    """The primary sends in the order of the names, so it will not send this file once a later segment is there."""
+    folders = archive_folder().glob("[0-9A-F]" * 16)
+    newest = max(folders, key=lambda f: f.name, default=None)
+    return newest is not None and any(f.name > wal.name and not f.name.startswith(wal.name) for f in newest.iterdir())
+
+
+def primary_archives(wal):
+    """True: the archive has the file. False: this node has to send it. None: the primary's turn, ask again later."""
+    # A file from the future (the clock was set back) gets no more than the full wait.
+    age = max(0, int(time.time() - wal.stat().st_mtime))
+    for left in range(max(0, ARCHIVE_WAIT - age), -1, -1):
+        if not (wal.parent.parent / "standby.signal").exists():
+            return False
+        # Asked before is_archived: the primary may send this file and the next one between the two questions.
+        past = archive_is_past(wal)
+        if is_archived(wal):
+            return True
+        if past:
+            return False
+        if left:
+            time.sleep(1)
+    return None
+
+
+def lock_archive():
+    """Lock in the repository, None before the stanza exists. Two nodes that write one file at once can damage it."""
+    try:
+        file = (archive_folder().parent / "push.lock").open("a")
+    except FileNotFoundError:
+        return None
+    for _ in range(ARCHIVE_WAIT):
+        with contextlib.suppress(BlockingIOError):
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return file
+        time.sleep(1)
+    file.close()
+    raise TimeoutError("another node holds push.lock")
+
+
+def send(wal, command):
+    try:
+        with lock_archive() or contextlib.nullcontext() as lock:
+            # Another node may have sent it before this one got the lock. Only a segment's name shows its content.
+            if SEGMENT_FILE.fullmatch(wal.name) and is_archived(wal):
+                return 0
+            # A node cut off from NFS in the middle of a push may still write to its file: start with a new one.
+            for unfinished in archive_folder().glob(f"{wal.name[:16]}/{wal.name}-*.pgbackrest.tmp") if lock else []:
+                unfinished.unlink(missing_ok=True)
+            # pgBackRest inherits the lock, so it stays locked for as long as the push really runs.
+            return subprocess.run(command, timeout=PUSH_TIMEOUT, pass_fds=[lock.fileno()] if lock else []).returncode
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"archive: {wal.name} not sent: {error}", file=sys.stderr, flush=True)
+        return 1
+
+
+def archive(command):
+    """Exit code for archive_command. With archive_mode=always a replica keeps every segment until this returns 0, so
+    WAL the primary could not archive survives a handover (docs/decisions/010). Two nodes must not send one file."""
+    wal = pathlib.Path(command[-1])
+    done = primary_archives(wal)
+    if done is None:
+        return 1
+    # The command comes from archive_command because pgBackRest takes no backup unless it finds its own name there.
+    code = 0 if done else send(wal, command)
+    return archive_failed(wal, code) if code else 0
+
+
+def archive_failed(wal, code):
+    """After a failover a replica can keep a stale copy of the segment in which the old timeline ended; once it is the
+    primary PostgreSQL archives that copy, and the refusal would block all newer WAL."""
+    history = newest_history(wal.parent) if code == ARCHIVED_DIFFERENTLY else None
+    end = timeline_end(wal.name, history.read_text()) if history else None
     if not end:
         return code
     print(f"archive: skipped {wal.name}, the archive keeps its own copy: this timeline ended at {end}, "
@@ -192,11 +346,14 @@ def main(command, *arguments):
     elif command == "backup-loop":
         backup_loop()
     elif command == "backup-check":
-        if not backup_is_fresh(backup_info(), time.time()):
+        info = backup_info()
+        if not backup_is_fresh(info, time.time()):
             sys.exit("no good backup in the last 30 hours")
-    elif command == "archive-failed":
-        path, code = arguments
-        sys.exit(archive_failed(path, int(code)))
+        gap = wal_gap(info)
+        if gap:
+            sys.exit(gap)
+    elif command == "archive":
+        sys.exit(archive(arguments))
     elif command == "pgbouncer":
         run_pgbouncer()
     else:

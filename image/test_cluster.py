@@ -1,7 +1,10 @@
 """python3 image/test_cluster.py"""
 import contextlib
 import copy
+import errno
+import hashlib
 import io
+import json
 import os
 import pathlib
 import re
@@ -12,7 +15,7 @@ import sys
 import tempfile
 from unittest import mock
 
-from cluster import DAY, backup_is_fresh, backup_loop, due, pool_target, problems
+from cluster import DAY, backup_is_fresh, backup_loop, due, main, pool_target, problems
 
 OK = {"members": [
     {"name": "node1", "role": "leader", "state": "running"},
@@ -223,16 +226,20 @@ def archive(segment, pgbackrest_exit, history=HISTORY):
     """Exit code and messages of the archive_command in patroni.yml.tmpl with a fake pgbackrest."""
     here = pathlib.Path(__file__).resolve().parent
     line = re.search("^    archive_command: (.*)$", (here / "patroni.yml.tmpl").read_text(), re.M).group(1)
+    assert "pgbackrest" in line, "pgBackRest refuses to take a backup: error 068"
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         (root / "pg_wal").mkdir()
         (root / "pg_wal/00000002.history").write_text("1\t0/801C330\tno recovery target specified\n")
         if history:
             (root / "pg_wal/00000004.history").write_text(history)
+        (root / "pg_wal" / segment).touch()
         executable(root / "pgbackrest", f"#!/bin/sh\nexit {pgbackrest_exit}\n")
         executable(root / "cluster.py", f'#!/bin/sh\nexec {sys.executable} {here / "cluster.py"} "$@"\n')
         command = string.Template(line).substitute().replace("%p", f"pg_wal/{segment}")
-        run = subprocess.run(["sh", "-c", command], cwd=root, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"},
+        run = subprocess.run(["sh", "-c", command], cwd=root, env={
+            **os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+            "PGBACKREST_REPO1_PATH": temp, "PGBACKREST_STANZA": "main"},
                              capture_output=True, text=True, timeout=10)
         return run.returncode, run.stderr
 
@@ -249,6 +256,171 @@ def check_archive_command():
         assert archive(needed, 45)[0] == 45, f"{needed} differs from the archive and that was hidden"
     assert archive("00000002000000000000000D", 82)[0] == 82, "a failure other than a different copy was hidden"
     assert archive("000000010000000000000001", 45, history="")[0] == 45, "a segment of the history was skipped"
+
+
+def add_wal(folder, name, content=b"wal", suffix=""):
+    """The file as pgBackRest stores it: a segment carries the SHA-1 of its content in its name."""
+    segment = re.fullmatch(r"([0-9A-F]{24})(\.partial)?", name)
+    stored = f"{name[:16]}/{name}-{hashlib.sha1(content).hexdigest()}.zst{suffix}" if segment else name
+    target = folder / stored
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.touch()
+
+
+def replica_archive(name, archived=(), push="exit 0", age=0, during_wait=lambda root: None, standby=True):
+    """archive_command on a replica: exit code, the seconds it waited and whether it sent the file itself."""
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        (root / "data/pg_wal").mkdir(parents=True)
+        if standby:
+            (root / "data/standby.signal").touch()
+        (root / f"data/pg_wal/{name}").write_bytes(b"wal")
+        (root / "data/pg_wal/00000004.history").write_text(HISTORY)
+        for other, content in archived:
+            add_wal(root / "repo/archive/main/18-1", other, content)
+        executable(root / "pgbackrest", f"#!/bin/sh\ntouch {root}/sent\nREPO={root}/repo/archive/main/18-1\n{push}\n")
+        os.utime(root / f"data/pg_wal/{name}", (NOW - age, NOW - age))
+        def pause(seconds):
+            assert clock.sleep.call_count < 1000, "waits forever"
+            during_wait(root)
+
+        clock = mock.Mock(sleep=mock.Mock(side_effect=pause))
+        clock.time = lambda: NOW + sum(call.args[0] for call in clock.sleep.call_args_list)
+        env = {"PATH": f"{root}:{os.environ['PATH']}", "PGBACKREST_REPO1_PATH": f"{root}/repo",
+               "PGBACKREST_STANZA": "main"}
+        with mock.patch.dict(os.environ, env), mock.patch("cluster.time", clock), \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                main("archive", "pgbackrest", "archive-push", f"{root}/data/pg_wal/{name}")
+                code = 0
+            except SystemExit as stop:
+                code = stop.code or 0
+        return code, sum(call.args[0] for call in clock.sleep.call_args_list), (root / "sent").exists()
+
+
+def check_replica_archive():
+    segment, later = "000000040000000100000011", "000000040000000100000012"
+    assert replica_archive(segment, [(segment, b"wal")]) == (0, 0, False), "sent although the archive has it"
+    code, waited, sent = replica_archive(segment)
+    assert code != 0, "a segment the archive does not have may be removed from the replica"
+    assert not sent and 0 < waited <= 60, f"sent: {sent}, waited {waited} s for the primary"
+    code, waited, sent = replica_archive(segment, age=300)
+    assert code != 0 and not sent and waited == 0, f"a restart in an outage waits {waited} s for each old segment"
+    assert replica_archive(segment, [("000000040000000100000010", b"wal")])[2] is False, "did not wait for its turn"
+    assert replica_archive(segment, [(later, b"x")]) == (0, 0, True), "the primary went past it and nobody sent it"
+    assert replica_archive(segment, [(later, b"x")], push="exit 82")[0] == 82, "a failed push was hidden"
+    assert replica_archive(segment, [(segment, b"other"), (later, b"x")], push="exit 45")[::2] == (45, True), \
+        "a different copy was hidden"
+    # The archive has only another file that starts with the same name.
+    assert replica_archive(segment, [(f"{segment}.partial", b"wal")])[0] != 0
+    assert replica_archive(segment, [(f"{segment[:16]}/{segment}.00000028.backup", b"")])[0] != 0
+    for name in ("00000004.history", f"{segment}.00000028.backup"):
+        stored = name if name.endswith(".history") else f"{segment[:16]}/{name}"
+        assert replica_archive(name, [(stored, b"")])[::2] == (0, False), name
+        assert replica_archive(name, [(later, b"x")])[::2] == (0, True), f"nobody sent {name}"
+
+    code, waited, sent = replica_archive(
+        segment, during_wait=lambda root: add_wal(root / "repo/archive/main/18-1", segment))
+    assert (code, sent) == (0, False) and 0 < waited < 5, "did not notice that the primary sent it"
+    unfinished = replica_archive(segment, during_wait=lambda root: add_wal(
+        root / "repo/archive/main/18-1", segment, suffix=".pgbackrest.tmp"))
+    assert unfinished[0] != 0, "a copy that pgBackRest is still writing counted as archived"
+    code, waited, sent = replica_archive(
+        segment, during_wait=lambda root: (root / "data/standby.signal").unlink(missing_ok=True))
+    assert (code, sent) == (0, True) and waited < 5, "kept waiting after it became the primary"
+
+
+def check_send_failures():
+    segment, later = "000000040000000100000011", ("000000040000000100000012", b"x")
+    with mock.patch("fcntl.flock", side_effect=OSError(errno.ENOLCK, "No locks available")):
+        code, _, sent = replica_archive(segment, [later])
+        assert code != 0 and not sent, "sent without the lock, so another node can write the same file"
+    with mock.patch("cluster.subprocess.run", side_effect=subprocess.TimeoutExpired("pgbackrest", 1)):
+        assert replica_archive(segment, [later])[0] != 0, "a push that hangs"
+    code, waited, _ = replica_archive(segment, age=-7200)
+    assert code != 0 and waited <= 60, f"waited {waited} s for a file from the future"
+    half = "0000000400000001/000000040000000100000011-" + "a" * 40 + ".zst.pgbackrest.tmp"
+    code, _, sent = replica_archive(segment, [later, (half, b"")], push=f'[ ! -e "$REPO/{half}" ]')
+    assert (code, sent) == (0, True), "a node that was cut off can still write into the file this push creates"
+    has_lock = "ls -l /proc/$$/fd | grep -q push.lock"
+    assert replica_archive(segment, [later], push=has_lock)[0] == 0, "pgbackrest runs on without the lock"
+    # The name of a history file says nothing about its content: pgBackRest has to look at it.
+    assert replica_archive("00000004.history", [("00000004.history", b"")], standby=False)[2], "not compared"
+
+
+def check_one_sender():
+    segment, later = "000000040000000100000011", ("000000040000000100000012", b"x")
+
+    def held(during_wait):
+        """The push of a segment the primary skipped, while another node holds the lock."""
+        with mock.patch("fcntl.flock", side_effect=BlockingIOError) as flock:
+            return replica_archive(segment, [later], during_wait=lambda root: during_wait(root, flock))
+
+    code, waited, sent = held(lambda root, flock: None)
+    assert code != 0 and not sent and 0 < waited <= 60, f"two nodes send one segment: {code}, {waited} s, sent {sent}"
+
+    def other_node_finished(root, flock):
+        add_wal(root / "repo/archive/main/18-1", segment)
+        flock.side_effect = None
+
+    assert held(other_node_finished)[::2] == (0, False), "sent again after another node had sent it"
+
+
+def wal(first, last, timeline="00000004"):
+    return [f"{timeline}00000001{number:08X}" for number in range(first, last + 1)]
+
+
+def gap_run(archived, waiting=(), sent=(), start=wal(0x11, 0x11)[0], turns=0, primary=True):
+    """Output and exit code of backup-check, or the log of `turns` turns of the backup loop."""
+    info = [{"backup": [{**backup("full", 0.5), "archive": {"start": start, "stop": start}}]}]
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        status = root / "data/pg_wal/archive_status"
+        status.mkdir(parents=True)
+        (root / "data/pg_wal/00000004.history").write_text(HISTORY)
+        for names, state in ((waiting, "ready"), (sent, "done")):
+            for name in names:
+                (status / f"{name}.{state}").touch()
+        (root / "repo/archive/main/18-2").mkdir(parents=True)
+        for name in archived:
+            add_wal(root / "repo/archive/main/18-2", name)
+        add_wal(root / "repo/archive/main/17-1", wal(0x13, 0x13)[0])
+        executable(root / "pgbackrest", f"#!/bin/sh\necho '{json.dumps(info)}'\n")
+        executable(root / "psql", f"#!/bin/sh\necho {'f' if primary else 't'}\n")
+        env = {"PATH": f"{root}:{os.environ['PATH']}", "PGBACKREST_REPO1_PATH": f"{root}/repo",
+               "PGBACKREST_STANZA": "main", "PGBACKREST_PG1_PATH": f"{root}/data"}
+        clock = mock.Mock(time=lambda: NOW, sleep=mock.Mock(side_effect=[None] * (turns - 1) + [SystemExit]))
+        with mock.patch.dict(os.environ, env), mock.patch("cluster.time", clock), \
+                contextlib.redirect_stderr(io.StringIO()) as shown:
+            try:
+                main("backup-loop" if turns else "backup-check")
+                return 0, shown.getvalue()
+            except SystemExit as stop:
+                return stop.code or 0, shown.getvalue()
+
+
+def check_wal_gap():
+    assert gap_run(wal(0x11, 0x15)) == (0, ""), "no gap"
+    assert gap_run(wal(0x11, 0x12) + wal(0x14, 0x15), waiting=wal(0x13, 0x13))[0] == 0, "it is still going to be sent"
+    gap = wal(0x11, 0x12) + wal(0x15, 0x16)
+    for sent in ((), wal(0x13, 0x14)):
+        code, _ = gap_run(gap, sent=sent)
+        assert "2 WAL segments" in str(code) and "0000000100000013" in str(code), f"the gap was not reported: {code}"
+    assert gap_run(gap, start=wal(0x15, 0x15)[0])[0] == 0, "a newer backup does not need the lost WAL"
+    # Timeline 3 ended where segment 10 begins: its own 10 has nothing the cluster needs. Numbers go on from FF to 1/00.
+    old = [f"0000000300000000{number:08X}" for number in (0xFE, 0xFF)] + wal(0, 0xF, "00000003")
+    assert gap_run(old + wal(0x10, 0x12), start=old[0])[0] == 0
+    assert "1 WAL segment" in str(gap_run(old + wal(0x10, 0x10, "00000003") + wal(0x11, 0x12), start=old[0])[0])
+
+    assert "1 WAL segment" in str(gap_run([])[0]), "an empty archive passed for one without a gap"
+    dead = wal(0x13, 0x14, "00000003") + wal(0x13, 0x20, "00000005")
+    assert "2 WAL segments" in str(gap_run(gap + dead)[0]), "a timeline the cluster left hides the gap"
+    with mock.patch("cluster.wal_gap", side_effect=PermissionError("pg_wal")):
+        pause, calls = backup_loop_turn("echo f")
+        assert calls.splitlines()[-1] == "--type=full backup", "a failed gap check stopped the backup"
+    log = gap_run(gap, turns=3)[1]
+    assert log.count("2 WAL segments") == 1, f"logged {log.count('WAL segments')} times in three turns: {log}"
+    assert gap_run(gap, turns=1, primary=False)[1] == "", "a replica logged it too"
 
 
 def enabled_services(**env):
@@ -332,6 +504,10 @@ check_passwords_not_logged()
 check_init_secrets()
 check_backup_loop()
 check_archive_command()
+check_replica_archive()
+check_one_sender()
+check_send_failures()
+check_wal_gap()
 check_profiles()
 check_update_node()
 print("ok")

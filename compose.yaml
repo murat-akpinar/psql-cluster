@@ -13,7 +13,7 @@ x-service: &service
 
 x-node: &node
   <<: *service
-  image: psql-cluster:18.7-5
+  image: psql-cluster:18.7-6
   build: ./image
 
 x-pgbackrest: &pgbackrest
@@ -28,6 +28,8 @@ x-pgbackrest: &pgbackrest
   PGBACKREST_REPO1_RETENTION_FULL: "4"
   PGBACKREST_COMPRESS_TYPE: zst
   PGBACKREST_START_FAST: "y"
+  # Lets pgBackRest accept archive_mode=always; cluster.py makes sure that one node sends each segment (decisions/010).
+  PGBACKREST_ARCHIVE_MODE_CHECK: "n"
   PGBACKREST_LOG_LEVEL_CONSOLE: info
   PGBACKREST_LOG_LEVEL_FILE: "off"
 
