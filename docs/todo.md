@@ -10,7 +10,7 @@ Rules:
 
 ## Phase 1: Küme ayağa kalkar
 
-- [ ] İmaj derlenir ve lab'da üç düğüm açılır
+- [x] İmaj derlenir ve lab'da üç düğüm açılır
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: `scripts/init-secrets.sh lab/common.env` iki kez çalışınca ikincisi hiçbir sırrı ve sertifikayı değiştirmez
@@ -75,6 +75,7 @@ Rules:
   - Acceptance: `pgbackrest info` tam yedek ve kesintisiz WAL aralığı gösterir
   - Acceptance: yeni replika yedekten kurulur
   - Acceptance: failover sonrası sıradaki yedeği yeni primary alır
+  - Acceptance: yeni kümede ilk yedek PostgreSQL açıldıktan sonra 2 dakika içinde başlar (şimdi `backup_loop` veritabanı açılmadan hata alıp 10 dakika bekliyor; o sürede WAL arşivi de başarısız)
 
 - [ ] Bağlanmamış yedek diski fark edilir
   - Neden: NFS bağlı değilken klasör yine vardır; `backup_loop` boş depo görünce `stanza-create` çalıştırıp yedeği sessizce yerel diske başlatır (`image/cluster.py`)

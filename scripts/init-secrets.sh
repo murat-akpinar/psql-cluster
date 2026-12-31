@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 umask 077
 
 [ -f .env ] || cp .env.example .env
+chmod 600 .env
 for name in POSTGRES_PASSWORD REPLICATION_PASSWORD REWIND_PASSWORD PATRONI_API_PASSWORD BACKUP_CIPHER_PASS; do
   sed -i "s/^$name=\$/$name=$(openssl rand -hex 32)/" .env
 done
@@ -18,7 +19,9 @@ set +a
 
 mkdir -p certs
 chmod 755 certs
-if [ ! -f certs/ca.key ]; then
+# ca.key is moved away after setup, so ca.crt decides: a new CA would break trust in every existing certificate.
+if [ ! -f certs/ca.crt ]; then
+  [ ! -f certs/ca.key ] || { echo "certs/ca.key exists but certs/ca.crt is missing. Copy ca.crt from a node; delete ca.key only if the first setup never finished." >&2; exit 1; }
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -days 3650 \
     -subj "/CN=psql-cluster CA" -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -keyout certs/ca.key -out certs/ca.crt
@@ -29,13 +32,16 @@ fi
 san="IP:$NODE1_IP,IP:$NODE2_IP,IP:$NODE3_IP${CERT_EXTRA_SAN:+,$CERT_EXTRA_SAN}"
 for node in node1 node2 node3; do
   [ ! -d "certs/$node" ] || continue
-  mkdir "certs/$node"
+  [ -f certs/ca.key ] || { echo "certs/ca.key is needed to issue a certificate for $node. Bring it back first." >&2; exit 1; }
+  # Renamed only when complete: an existing directory is taken as done.
+  mkdir -p "certs/$node.new"
   # etcd uses one certificate as server and as client, so both usages are needed.
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 825 \
     -CA certs/ca.crt -CAkey certs/ca.key -subj "/CN=$node" \
     -addext "basicConstraints=critical,CA:FALSE" -addext "keyUsage=critical,digitalSignature" \
     -addext "extendedKeyUsage=serverAuth,clientAuth" -addext "subjectAltName=$san" \
-    -keyout "certs/$node/node.key" -out "certs/$node/node.crt"
+    -keyout "certs/$node.new/node.key" -out "certs/$node.new/node.crt"
+  mv "certs/$node.new" "certs/$node"
 done
 
 # uid 999 is postgres in the image; it refuses a key owned by anybody else.

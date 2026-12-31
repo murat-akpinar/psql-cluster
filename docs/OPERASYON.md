@@ -25,12 +25,12 @@ for i in 1 2 3; do COMPOSE_ENV_FILES=.env,lab/common.env,lab/node$i.env docker c
 
 ## Üretim: üç makine
 
-1. Bir makinede: `cp .env.example .env`, adresleri doldur, `scripts/init-secrets.sh`.
+1. Bir makinede: `cp .env.example .env`, adresleri doldur, `scripts/init-secrets.sh`. `certs/` boş olmalı: betik var olan sertifikaları korur, lab'dan kalanlar üretimde çalışmaz.
 2. Projeyi üç makineye kopyala. Her birine yalnızca **kendi** `certs/nodeN` dizini ve `certs/ca.crt` gider; sahiplik korunmalı (`sudo tar -p`, uid 999).
 3. Her makinede `.env` içinde `NODE_NAME` ve `NODE_IP`'yi değiştir.
 4. `BACKUP_DIR`'i **başka bir makineden** bağla (NFS), uid 999 yazabilsin.
 5. Üçünde de saat eşitlemesi (chrony) açık olsun, sonra `docker compose up -d --build`.
-6. `certs/ca.key`'i ve `.env` kopyasını küme dışında, güvenli bir yerde sakla. `BACKUP_CIPHER_PASS` kaybolursa yedekler **açılamaz**.
+6. `certs/ca.key`'i, `certs/ca.crt`'yi ve `.env` kopyasını küme dışında, güvenli bir yerde sakla. `BACKUP_CIPHER_PASS` kaybolursa yedekler **açılamaz**.
 
 ## Bağlanmak
 

@@ -1,5 +1,10 @@
 """python3 image/test_cluster.py"""
 import copy
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
 
 from cluster import DAY, backup_is_fresh, due, problems
 
@@ -41,4 +46,55 @@ assert not backup_is_fresh([], NOW)
 assert backup_is_fresh([{"backup": [backup("full", 1)]}], NOW)
 assert not backup_is_fresh([{"backup": [backup("full", 2)]}], NOW)
 assert not backup_is_fresh([{"backup": [backup("full", 1, error=True)]}], NOW)
+
+
+def check_init_secrets():
+    source = pathlib.Path(__file__).resolve().parent.parent
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        (root / "scripts").mkdir()
+        (root / "bin").mkdir()
+        shutil.copy(source / "scripts/init-secrets.sh", root / "scripts")
+        env_file = root / ".env"
+        shutil.copyfile(source / ".env.example", env_file)
+        env_file.chmod(0o644)
+        # Only the chown to uid 999 goes through docker.
+        fake_docker = root / "bin/docker"
+        fake_docker.write_text("#!/bin/sh\n")
+        fake_docker.chmod(0o755)
+
+        def init():
+            path = f"{root / 'bin'}:{os.environ['PATH']}"
+            return subprocess.run([root / "scripts/init-secrets.sh"], env={**os.environ, "PATH": path},
+                                  capture_output=True, timeout=30).returncode
+
+        certs = root / "certs"
+        assert init() == 0
+        assert env_file.stat().st_mode & 0o777 == 0o600, ".env is readable by others"
+
+        ca = (certs / "ca.crt").read_bytes()
+        shutil.rmtree(certs / "node3")
+        settings = env_file.read_text()
+        env_file.write_text(settings.replace("CERT_EXTRA_SAN=", "CERT_EXTRA_SAN=missing-DNS-prefix"))
+        assert init() != 0
+        env_file.write_text(settings)
+        assert init() == 0
+        assert (certs / "node3/node.crt").exists(), "failed certificate was not issued again"
+
+        key = (certs / "ca.key").read_bytes()
+        (certs / "ca.crt").unlink()
+        assert init() != 0, "ca.key without ca.crt must stop the script"
+        assert (certs / "ca.key").read_bytes() == key, "existing ca.key overwritten"
+        (certs / "ca.crt").write_bytes(ca)
+
+        (certs / "ca.key").unlink()
+        assert init() == 0
+        assert (certs / "ca.crt").read_bytes() == ca, "CA replaced after ca.key was moved away"
+
+        shutil.rmtree(certs / "node3")
+        assert init() != 0, "a node certificate cannot be issued without ca.key"
+        assert not (certs / "node3").exists(), "empty certificate directory left behind"
+
+
+check_init_secrets()
 print("ok")
