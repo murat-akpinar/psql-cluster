@@ -262,7 +262,7 @@ Rules:
   - Acceptance: on the VMs, nodes and a client move to a new CA one by one while a client writes; no acknowledged row is lost, and at the end a certificate of the old CA is refused by etcd and Patroni
   - Acceptance: `scripts/init-secrets.sh` still refuses to replace a CA by accident; the steps are in `docs/OPERASYON.md`
 
-- [ ] The passwords in `.env` can be changed
+- [x] The passwords in `.env` can be changed
   - Why: whoever steals `ca.key` often has the `.env` stored beside it; `REPLICATION_PASSWORD` alone copies the whole database through port 5000, and only the change of `PGBOUNCER_PASSWORD` is written down
   - Uses: `CA'yı değiştirmek` and `PgBouncer` in `docs/OPERASYON.md`; the VMs in `~/POC/psql-cluster`
   - Run: opus/high

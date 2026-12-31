@@ -1,6 +1,7 @@
 tmp/
 .env
-.env.local
+.env.*
+!.env.example
 *.log
 # core dumps: they can hold a password
 core

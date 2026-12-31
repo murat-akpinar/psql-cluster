@@ -31,6 +31,7 @@
 - Keep snapshots of the backup that a node cannot delete
 - Keep the certificate alert until the services present the new one
 - Replace the CA node by node without an outage
+- Change the passwords and the backup cipher without an outage
 
 ### Fixes
 

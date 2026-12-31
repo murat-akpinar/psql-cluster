@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab", "Bağlanmak", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "İzleme ve uyarı", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında), "Güncelleme" ve "Türkçe sıralama" bölümleri lab'da; "Üretim: üç makine", "Sertifikaları yenilemek", "Yük altında ölçüm" ve "Silinemeyen ikinci yedek" (Btrfs) üç düğüm ve bir yedek makinesinden oluşan sanal makinelerde (Debian 13) çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Bağlanmak", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "İzleme ve uyarı", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında), "Güncelleme" ve "Türkçe sıralama" bölümleri lab'da; "Üretim: üç makine", "Sertifikaları yenilemek", "Parolaları değiştirmek", "Yük altında ölçüm" ve "Silinemeyen ikinci yedek" (Btrfs) üç düğüm ve bir yedek makinesinden oluşan sanal makinelerde (Debian 13) çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -74,7 +74,7 @@ etcd dosyayı her bağlantıda yeniden okur, bir şey istemez. PostgreSQL, Patro
 
 **`ca.key` çalındıysa** 6. adım bitene kadar hırsızın üreteceği sertifika geçerlidir. Yeni CA'yı çalınan yerde değil **temiz bir makinede** üret ve orada sakla. Önce 2379, 2380 ve 8008'i güvenlik duvarında yalnızca üç düğüme, o temiz makineye (5. ve 7. adım oradan bağlanır; 5. adım 5432 ve 6432'yi de ister) ve 8008'i varsa load balancer'a aç; anahtarın çalındığı makineye açma. 7. adımdan sonra temiz makinenin iznini kaldır. Güvenlik duvarını kurar kurmaz ve en sonda `docker compose exec db patronictl show-config` çıktısında senin yapmadığın bir değişiklik var mı bak: etcd'ye giren onu değiştirebilir.
 
-Anahtarın yanında duran her şeyi de çalınmış say, en başta `.env`'i. CA'yı değiştirmek parolaları değiştirmez: `REPLICATION_PASSWORD`'ü bilen, 5000 portundan bütün veriyi kopyalayabilir. Bugün yalnızca `PGBOUNCER_PASSWORD`'ün değiştirilmesi yazılı; ötekilerin adımları **henüz yok** (`docs/todo.md`).
+Anahtarın yanında duran her şeyi de çalınmış say, en başta `.env`'i. CA'yı değiştirmek parolaları değiştirmez: `REPLICATION_PASSWORD`'ü bilen, 5000 portundan bütün veriyi kopyalayabilir. Güvenlik duvarını kurar kurmaz, 1. adımdan önce [parolaları değiştir](#parolaları-değiştirmek); duvarı kuramıyorsan CA bittikten sonra bir kez daha, çünkü etcd'ye giren yeni parolaları da ele geçirebilir.
 
 1. CA'nın saklandığı yerde, projenin içinde `.env` ve `certs/` varken eskileri kenara al, yeni CA'yı ve sertifikaları üret (`ca.crt` yerinde durdukça betik yeni CA üretmez):
 
@@ -121,6 +121,102 @@ Anahtarın yanında duran her şeyi de çalınmış say, en başta `.env`'i. CA'
    Üç düğümde de reddedildiyse `certs/eski-ca` ile `certs/iki-ca.crt`'yi sil; yeni `ca.key`'i ve `ca.crt`'yi eskisinin saklandığı yere koy (çalındıysa oraya değil, temiz makineye).
 
 2027-01-01'de üç sanal makinede, iki istemci (5000 ve 6432) sürekli yazarken denendi: düğüm başına 30-70 saniye, en uzun yazma arası 9 saniye (primary el değiştirirken), 4. adımda hiç hata yok, onaylanan 20.164 satırın hepsi duruyordu. libpq dışındaki sürücüler, dış load balancer, güvenlik duvarı adımı ve kaybolmuş `ca.key` denenmedi.
+
+## Parolaları değiştirmek
+
+`.env` çalındıysa ya da parolalar düzenli değişecekse. Patroni parolaları role yalnızca küme kurulurken yazar: `.env`'yi değiştirmek tek başına bir şey yapmaz. Kesinti istemez, primary rolü bir kez el değiştirir.
+
+| `.env` satırı | Çalan ne yapabilir | Nasıl değişir |
+|---|---|---|
+| `REPLICATION_PASSWORD`, `REWIND_PASSWORD` | 5000, 5001 ya da 5432'ye ulaşıyorsa bütün veriyi kopyalar | aşağıda |
+| `PATRONI_API_PASSWORD` | tek başına hiçbir şey: CA'nın imzaladığı bir sertifika da gerekir | aşağıda |
+| `POSTGRES_PASSWORD` | ağdan hiçbir şey: `postgres` yalnızca düğümün içinden, parolasız girer | aşağıda |
+| `PGBOUNCER_PASSWORD` | uygulama rollerinin parola özetlerini okur | [PgBouncer](#önceden-kurulmuş-kümeye-eklemek), "Parolayı değiştirmek"; aşağıdaki adımlar bittikten sonra |
+| `BACKUP_CIPHER_PASS` | depoya ya da bir kopyasına ulaşırsa bütün yedekleri açar | [Yedek şifresini değiştirmek](#yedek-şifresini-değiştirmek) |
+| `NTFY_URL`, `NTFY_TOKEN`, `HEARTBEAT_URL` | uyarıları okur, sahtesini gönderir; sahte nabızla ölen düğümü gizler | serviste yenile, saklanan `.env`'ye ve düğümlerinkine yaz (`HEARTBEAT_URL` her düğümde ayrıdır), üç düğümde `docker compose up -d --no-deps monitor`. Belirteç istemeyen konuya tahmin edilemez yeni bir ad ver |
+
+Bir rolün aynı anda tek parolası olur. 2. adımdan sonra, henüz yeniden başlamamış düğüm açık bağlantısıyla çalışmayı sürdürür ama koparsa **yeniden bağlanamaz**. Bu yüzden 2, 3 ve 4'ü ara vermeden yap. Başlamadan `scripts/change-passwords.sql` üç düğümde de olsun: 2. adım çalışmadan 3'e geçilirse yeniden başlayan düğüm bağlanamaz.
+
+1. `.env` kopyasını sakladığın yerde (çalındıysa temiz bir makinede) dört parolayı üret, sonra üç düğüme de yaz. **Dört özet de aynı** olmalı; değilse sürdürme:
+
+   ```bash
+   cp -p .env ".env.eski-parolalar-$(date +%Y%m%dT%H%M%S)"
+   for ad in POSTGRES REPLICATION REWIND PATRONI_API; do
+     sed -i -f - .env <<< "s/^${ad}_PASSWORD=.*/${ad}_PASSWORD=$(openssl rand -hex 32)/"
+   done
+   satirlar='^(POSTGRES|REPLICATION|REWIND|PATRONI_API)_PASSWORD='
+   grep -E "$satirlar" .env | sha256sum
+   for d in node1 node2 node3; do     # projenin düğümdeki yolu: /opt/psql-cluster
+     grep -E "$satirlar" .env | sed 's/^\([A-Z_]*\)=\(.*\)/s|^\1=.*|\1=\2|/' | ssh $d 'sed -i -f - /opt/psql-cluster/.env' &&
+       ssh $d "grep -E '$satirlar' /opt/psql-cluster/.env | sha256sum"
+   done
+   ```
+   **2. adım çalışmadan vazgeçersen** `.env.eski-parolalar-…`'ı `.env`'nin üstüne kopyala ve `satirlar=` satırından sonrasını yinele; roller hâlâ eski parolaları taşır. 2. adımdan sonra 1'i yineleme, yeni bir takım daha üretir. 4. adım bitince eski kopyayı sil.
+2. **Primary'de** rollere yaz. Biri boşsa hiçbiri değişmez. `COMMIT` görmelisin:
+
+   ```bash
+   docker compose exec -T db cluster.py healthy && (set -a; . ./.env; set +a
+     docker compose exec -T -e POSTGRES_PASSWORD -e REPLICATION_PASSWORD -e REWIND_PASSWORD db psql -U postgres -X < scripts/change-passwords.sql)
+   ```
+3. İki replikada, sırayla: `scripts/update-node.sh --no-build`.
+4. **Primary'de `update-node.sh` kullanma:** rolü devreden düğüm eski parolayla replika olamaz, betik de onu 10 dakika bekleyip durur. Yerine, primary'de:
+
+   ```bash
+   docker compose exec -T db cluster.py healthy &&
+     yeni=$(docker compose exec -T db cluster.py sync-standby) &&
+     docker compose exec -T db patronictl switchover main --leader "$(docker compose exec -T db printenv NODE_NAME)" --candidate "$yeni" --force &&
+     rol=$(docker compose exec -T db cluster.py role) && [ "$rol" != leader ] &&
+     docker compose up -d
+   ```
+
+   Çıktı `docker compose up -d`'ye gelmeden bittiyse `docker compose exec db patronictl list`'e bak: primary hâlâ bu düğümse rol devredilmemiştir, nedenini giderip yinele; değilse yalnızca `docker compose up -d` çalıştır. Bir dakika içinde `docker compose exec db cluster.py healthy` 0 dönmeli.
+
+**Yarıda bir düğüm koptuysa** ya da primary kendiliğinden değiştiyse `update-node.sh` "not healthy" deyip durur. Yeniden başlamamış **replikada** `docker compose up -d` yeni parolayı verir, düğüm bağlanır.
+
+**`.env` çalındıysa** ayrıca:
+
+- Eski parolayla **açılmış** oturum 2. adımda kopmaz, düğümü yeniden başlayınca kopar. 4. adım bitmeden hırsız çıkmış sayılmaz.
+- Bıraktıklarına primary'de bak. Tanımadığın bir replikasyon yuvası diski doldurur; Patroni'ninkiler düğüm adlarıdır:
+
+  ```bash
+  docker compose exec db psql -U postgres -c "SELECT slot_name, active FROM pg_replication_slots" -c "SELECT application_name, client_addr FROM pg_stat_replication" -c '\du'
+  ```
+- `PGBOUNCER_PASSWORD`'ü de değiştir. Sonra o rolün açık oturumlarını **üç düğümde de** kes; PgBouncer kendisi yeniden bağlanır:
+
+  ```bash
+  docker compose exec db psql -U postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'pgbouncer'"
+  ```
+- Veriyi kopyaladıysa uygulama rollerinin parola özetleri de ondadır. Yalnızca `.env` çalındıysa tahmin edilebilir parolaları değiştirmek yeter ([Bağlanmak](#bağlanmak)'taki `\password` komutuyla); rastgele üretilenler özetten bulunamaz. **`ca.key` de çalındıysa hepsini**, CA değişikliği bittikten sonra değiştir: özeti ve sahte bir sunucu sertifikası olan, tek bir girişi yakalayıp o rolle girebilir. Sonra üç düğümde **önce** `docker compose restart pgbouncer`, ardından yukarıdaki komut rolün adıyla: 6432'deki açık oturum yalnızca PgBouncer yeniden başlayınca kopar, o arada bütün uygulamalar yeniden bağlanır.
+
+2027-01-01'de üç sanal makinede, iki istemci (5000 ve 6432) sürekli yazarken bu bölüm ve yedek şifresi art arda denendi: düğüm başına yaklaşık 30 saniye, en uzun yazma arası 9 saniye, onaylanan 17.866 satırın hepsi duruyordu. Eski parolalar üç düğümde de reddedildi. `ntfy` ve nabız adresinin değiştirilmesi denenmedi.
+
+### Yedek şifresini değiştirmek
+
+`BACKUP_CIPHER_PASS` çalındıysa **var olan yedekler için yapılacak bir şey yoktur**: pgBackRest bir deponun şifresini değiştiremez, kopyalanmış yedek eski parolayla hep açılır. Yeni şifre yalnızca bundan sonrakini korur. Önce depoya kimin ulaşabildiğini kapat: NFS yalnızca üç düğüme açık olsun, yedek makinesine girişi sınırla. Yedekte uygulama verisinin kendisi vardır; içindeki sırları (API anahtarı, belirteç) çalınmış say.
+
+Yeni şifre yeni bir depo ister. Eskisi saklama süresi boyunca kalır, diskte yer ayır:
+
+1. Yedek makinesinde yeni dizini aç ve NFS ile eskisinin yanına ekle ("Silinemeyen ikinci yedek"teki gibi, boş bir adla, burada `repo-2`; Btrfs yoksa düz dizin). Üç düğümde de `/mnt/pgbackup-2`'ye bağla, `/etc/fstab`'a yaz.
+2. Yeni parolayı önce `.env` kopyasını **sakladığın yerde** üret: düğümler giderse yeni yedeği yalnızca o açar. Eski kopya da orada kalır, eski depoyu yalnızca o açar:
+
+   ```bash
+   cp -p .env ".env.eski-depo-$(date +%Y%m%dT%H%M%S)"
+   sed -i -f - .env <<< "s/^BACKUP_CIPHER_PASS=.*/BACKUP_CIPHER_PASS=$(openssl rand -hex 32)/"
+   sed -i 's|^BACKUP_DIR=.*|BACKUP_DIR=/mnt/pgbackup-2|' .env
+   satirlar='^(BACKUP_DIR|BACKUP_CIPHER_PASS)='
+   ```
+
+   Aynı kabukta, "Parolaları değiştirmek" 1. adımının `satirlar=` satırından sonrasını çalıştır; dört özet yine aynı olmalı.
+3. Primary'de yeni depoyu hazırla. Çalışan servisler hâlâ eskisini kullanır:
+
+   ```bash
+   docker compose run --rm --no-deps -T backup pgbackrest stanza-create
+   ```
+4. Sırayla, primary en son: `scripts/update-node.sh --no-build`. Bu arada WAL kaybolmaz: yeni depoya geçen replika gönderilmemiş WAL'ı saklar.
+5. Yeni primary bir iki dakikada kendiliğinden tam yedek alır. Üç düğümde `docker compose exec backup cluster.py backup-check` 0 dönmeli, birinde `docker compose exec drill drill.py now` yedeği açabilmeli.
+6. Yedek makinesinde snapshot biriminin yolunu `repo-2` yap, `systemctl daemon-reload`, `systemctl start pgbackup-snapshot`.
+
+Yeni depo bu yedekle başlar. **Daha eski bir ana** dönmek için eski depo ile eski parola gerekir: "Geri yükleme"de üç düğümün `.env`'sine `.env.eski-depo-…`'daki ikisini yaz. Geri yüklenen küme yeni yedeklerini de **çalınmış parolayla** o depoya yazar: ardından bu bölümü bir depo daha açarak yinele. Eski depoya gerek kalmayınca (yaklaşık 4 hafta) onu, `snapshots` içindeki eski kopyalarını ve onun `.env.eski-depo-…` dosyasını sil.
 
 ## Bağlanmak
 
@@ -294,7 +390,14 @@ Yeni kurulumda parola ve rol kendiliğinden gelir. Daha önce kurulmuş kümede:
 3. Her düğümde `COMPOSE_PROFILES=haproxy,pgbouncer` yap.
 4. Sırayla, primary en son: `scripts/update-node.sh`; `compose.yaml`'daki imaj etiketi değişmediyse `scripts/update-node.sh --no-build`. PgBouncer bir dakikada sağlıklı olmazsa betik durur.
 
-**Parolayı değiştirmek.** Üç düğümün `.env`'sinde `PGBOUNCER_PASSWORD`'ü değiştir, yukarıdaki 2. adımı çalıştır, sonra üç düğümde `docker compose up -d --no-deps pgbouncer`. Rol betiğini hep 2. adımdaki gibi çalıştır: `-e` olmadan `db` container'ının taşıdığı eski parolayı geri getirir.
+**Parolayı değiştirmek.** Yeni parolayı `.env` kopyasını **sakladığın yerde** üret; yalnızca düğümlerde değişirse kopyadan yeniden kurulan küme eskisini geri getirir:
+
+```bash
+sed -i -f - .env <<< "s/^PGBOUNCER_PASSWORD=.*/PGBOUNCER_PASSWORD=$(openssl rand -hex 32)/"
+satirlar='^PGBOUNCER_PASSWORD='
+```
+
+Aynı kabukta [Parolaları değiştirmek](#parolaları-değiştirmek) 1. adımının `satirlar=` satırından sonrasını çalıştır (dört özet aynı olmalı), sonra yukarıdaki 2. adımı, en son üç düğümde `docker compose up -d --no-deps pgbouncer`. Rol betiğini hep 2. adımdaki gibi çalıştır: `-e` olmadan `db` container'ının taşıdığı eski parolayı geri getirir.
 
 ## Ayar değiştirmek
 
@@ -651,15 +754,15 @@ systemctl start pgbackup-snapshot && ls /srv/pgbackup/snapshots     # ilk yedekt
 
 #### Depo silindiyse
 
-1. Yedek makinesinde `systemctl stop pgbackup-snapshot.timer`. Düğümler ele geçirildiyse onları ağdan ayır; yenilerini kurarken `.env`'deki parolaları değiştir, `BACKUP_CIPHER_PASS` **aynı** kalsın, yoksa yedek açılmaz.
-2. Silmeden önceki bir snapshot'tan yazılabilir yeni depo çıkar. Anında olur ve snapshot'ı değiştirmez:
+1. Yedek makinesinde `systemctl stop pgbackup-snapshot.timer`. Düğümler ele geçirildiyse onları ağdan ayır; yenilerini kurarken `.env`'deki parolaları değiştir (geri yükleme onları kendiliğinden uygular), `BACKUP_CIPHER_PASS` **aynı** kalsın, yoksa yedek açılmaz; onu sonra [değiştir](#yedek-şifresini-değiştirmek).
+2. Silmeden önceki bir snapshot'tan yazılabilir yeni depo çıkar. Anında olur ve snapshot'ı değiştirmez. `repo-geri` zaten varsa başka bir ad seç, yoksa kopya onun içine düşer:
 
    ```bash
-   btrfs subvolume snapshot /srv/pgbackup/snapshots/repo-20261231T180000Z /srv/pgbackup/repo-2
+   btrfs subvolume snapshot /srv/pgbackup/snapshots/repo-20261231T180000Z /srv/pgbackup/repo-geri
    ```
-3. NFS ile eski depo yerine `repo-2`'yi aç, düğümlerde `BACKUP_DIR`'e onu bağla.
+3. NFS ile eski depo yerine `repo-geri`'yi aç, düğümlerde `BACKUP_DIR`'e onu bağla.
 4. [Geri yükleme](#geri-yükleme) adımları, "üç düğüm de gitti" gibi, `RESTORE_TO=latest` ile. **Veritabanı sağlamsa** geri yükleme gerekmez: düğümleri yeniden başlat ("Yedek diski bağlı değil", ikinci madde) ve hemen tam yedek al; snapshot ile o yedek arasındaki ana dönülemez.
-5. Birimdeki yolu `repo-2` yap, `systemctl daemon-reload`, zamanlayıcıyı yeniden başlat.
+5. Birimdeki yolu `repo-geri` yap, `systemctl daemon-reload`, zamanlayıcıyı yeniden başlat.
 
 Lab'da depo bir düğümden tamamen silindi, küme yalnızca snapshot ve `.env` ile 41 saniyede yeniden kuruldu (küçük veritabanı, NFS'siz).
 

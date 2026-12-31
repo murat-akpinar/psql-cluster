@@ -1,8 +1,10 @@
 """python3 image/test_cluster.py"""
+import base64
 import contextlib
 import copy
 import errno
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -1767,6 +1769,40 @@ def check_single_role_app(server):
     server.create_refused("early is a member of early_owner", "early")
 
 
+def has_password(stored, password):
+    """Whether pg_authid.rolpassword belongs to this password (RFC 5803)."""
+    kind, rounds, keys = stored.split("$")
+    iterations, salt = rounds.split(":")
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(salt), int(iterations))
+    client_key = hmac.digest(salted, b"Client Key", "sha256")
+    return kind == "SCRAM-SHA-256" and base64.b64decode(keys.split(":")[0]) == hashlib.sha256(client_key).digest()
+
+
+def check_change_passwords():
+    script = (pathlib.Path(__file__).resolve().parent.parent / "scripts/change-passwords.sql").read_text()
+    new = {"postgres": "new-super", "replicator": "new-replication", "rewind": "new-rewind"}
+    names = dict(zip(new, ("POSTGRES_PASSWORD", "REPLICATION_PASSWORD", "REWIND_PASSWORD")))
+    given = {name: f"\\setenv {name} {new[role]}\n" for role, name in names.items()}
+    with throwaway_postgres() as run:
+        server = CreateApp(run)
+
+        def stored():
+            rows = server.works("postgres", "postgres", f"SELECT rolname, rolpassword FROM pg_authid WHERE rolname IN {tuple(new)}")
+            return dict(row.split("|") for row in rows.splitlines())
+
+        server.works("postgres", "postgres", "ALTER ROLE postgres PASSWORD 'old'; CREATE ROLE replicator LOGIN REPLICATION PASSWORD 'old'; CREATE ROLE rewind LOGIN PASSWORD 'old'")
+        before = stored()
+        for name in given:
+            others = "".join(line for other, line in given.items() if other != name)
+            for missing in ("", f"\\setenv {name} ''\n"):
+                server.refused("is empty", "postgres", "postgres", others + missing + script)
+                assert stored() == before, f"without {name} some passwords were changed"
+        server.works("postgres", "postgres", "".join(given.values()) + script)
+        after = stored()
+        for role, password in new.items():
+            assert has_password(after[role], password) and not has_password(after[role], "old"), f"{role} did not get its new password"
+
+
 def check_create_app():
     with throwaway_postgres() as run:
         server = CreateApp(run)
@@ -1819,5 +1855,6 @@ check_drill_stopped_twice()
 check_drill_interrupted(signal.SIGTERM)
 check_drill_interrupted(signal.SIGINT)
 check_create_app()
+check_change_passwords()
 check_snapshot_backup()
 print("ok")
