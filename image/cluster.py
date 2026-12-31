@@ -33,11 +33,14 @@ HAPROXY_PRIMARY_PORT = "5000"
 POOL_DIR = "/run/pgbouncer"
 WAL_SEGMENT = 16 * 1024 * 1024
 SEGMENTS_PER_LOG = 2**32 // WAL_SEGMENT
+FIRST_SEGMENT = "000000010000000000000001"
 SEGMENT_FILE = re.compile(r"[0-9A-F]{24}(\.partial)?")
 # A finished segment in the archive. While pgBackRest writes it, the name ends in .pgbackrest.tmp.
 STORED_SEGMENT = re.compile(r"([0-9A-F]{24}(?:\.partial)?)-([0-9a-f]{40})(?:\.[a-z0-9]+)?")
 # pgBackRest: the archive already has this file with a different checksum.
 ARCHIVED_DIFFERENTLY = 45
+# pgBackRest: status of a repository that "info" could not read.
+REPOSITORY_ERROR = 99
 # Seconds a replica gives the primary to archive a new segment. There is no wait for older ones: after an outage
 # there are many, and PostgreSQL does not stop, nor Patroni rejoin a node, before each was tried.
 ARCHIVE_WAIT = 30
@@ -142,12 +145,18 @@ def api(path):
         return json.load(reply)
 
 
+def clean(text):
+    """Text of another program, safe to log."""
+    return "".join(c if c.isprintable() else " " for c in text)[:500].strip()
+
+
 def output(*command):
-    return subprocess.run(command, check=True, capture_output=True, text=True, timeout=60).stdout
+    # pgBackRest's error for a wrong cipher key quotes the garbage it decrypted: not valid UTF-8.
+    return subprocess.run(command, check=True, capture_output=True, text=True, errors="replace", timeout=60).stdout
 
 
 def backup_info():
-    return json.loads(output("pgbackrest", "--log-level-console=off", "--output=json", "info"))
+    return json.loads(output("pgbackrest", "--log-level-console=off", "--output=json", "info"), strict=False)
 
 
 def is_primary():
@@ -197,6 +206,33 @@ def report_gap(info, reported):
     return gap
 
 
+def archived_before():
+    """Whether this cluster ever had an archive. Until it does, archive_command fails and the primary keeps its first
+    segment. A node cloned before the first stanza never had that segment: true for it as well, the safe side."""
+    pg_wal = pathlib.Path(os.environ["PGBACKREST_PG1_PATH"], "pg_wal")
+    return not (pg_wal / FIRST_SEGMENT).exists() or (pg_wal / f"archive_status/{FIRST_SEGMENT}.done").exists()
+
+
+def unreadable(info):
+    """Why pgBackRest cannot read the repository, or None. It exits 0 and shows such a repository without a stanza."""
+    failed = [repo["status"]["message"] for stanza in info for repo in stanza.get("repo", [])
+              if repo["status"]["code"] == REPOSITORY_ERROR]
+    return failed[0] if failed else None
+
+
+def take_backup(kind, info):
+    if not any(stanza.get("db") for stanza in info):
+        cause = unreadable(info)
+        if cause:
+            raise ValueError(f"the repository cannot be read: {clean(cause)}")
+        if archived_before():
+            raise ValueError("the repository is empty but this cluster has archived WAL before: is BACKUP_DIR mounted? "
+                             "No backup is taken. If it is meant to be empty, run: pgbackrest stanza-create")
+        subprocess.run(["pgbackrest", "stanza-create"], check=True)
+    subprocess.run(["pgbackrest", "check"], check=True)
+    subprocess.run(["pgbackrest", f"--type={kind}", "backup"], check=True)
+
+
 def backup_loop():
     # Runs on every node; only the primary acts, so a failover needs no reconfiguration.
     reported = None
@@ -208,11 +244,9 @@ def backup_loop():
                 reported = report_gap(info, reported)
                 kind = due(info, time.time())
             if kind:
-                subprocess.run(["pgbackrest", "stanza-create"], check=True)
-                subprocess.run(["pgbackrest", "check"], check=True)
-                subprocess.run(["pgbackrest", f"--type={kind}", "backup"], check=True)
-        except (subprocess.SubprocessError, ValueError) as error:
-            detail = getattr(error, "stderr", None) or ""
+                take_backup(kind, info)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            detail = clean(getattr(error, "stderr", None) or "")
             print(f"backup: {error} {detail}".strip(), file=sys.stderr, flush=True)
         # Only a backup is worth a long wait after an error. On a new cluster PostgreSQL is not up yet,
         # and WAL archiving fails until the first turn that finds it creates the stanza.

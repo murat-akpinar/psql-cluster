@@ -13,7 +13,7 @@ x-service: &service
 
 x-node: &node
   <<: *service
-  image: psql-cluster:18.7-6
+  image: psql-cluster:18.7-7
   build: ./image
 
 x-pgbackrest: &pgbackrest
@@ -103,7 +103,8 @@ services:
       - pgdata:/var/lib/postgresql
       - pgsocket:/var/run/postgresql
       # Must exist: a missing mount point is an error, not a new empty directory on the local disk.
-      - {type: bind, source: "${BACKUP_DIR:?}", target: /backup, bind: {create_host_path: false}}
+      # rslave: a disk that was missing at the start shows up here once it is mounted. A remount needs a restart.
+      - {type: bind, source: "${BACKUP_DIR:?}", target: /backup, bind: {create_host_path: false, propagation: rslave}}
     tmpfs: ["/tmp", "/run/patroni:uid=999,gid=999,mode=0700"]
     healthcheck:
       test: [CMD, cluster.py, alive]

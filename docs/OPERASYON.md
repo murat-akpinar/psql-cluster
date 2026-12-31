@@ -29,7 +29,7 @@ for i in 1 2 3; do COMPOSE_ENV_FILES=.env,lab/common.env,lab/node$i.env docker c
 1. Bir makinede: `cp .env.example .env`, adresleri doldur, `scripts/init-secrets.sh`. `certs/` boş olmalı: betik var olan sertifikaları korur, lab'dan kalanlar üretimde çalışmaz.
 2. Projeyi üç makineye kopyala. Her birine yalnızca **kendi** `certs/nodeN` dizini ve `certs/ca.crt` gider; sahiplik korunmalı (`sudo tar -p`, uid 999).
 3. Her makinede `.env` içinde `NODE_NAME` ve `NODE_IP`'yi değiştir.
-4. `BACKUP_DIR`'i **başka bir makineden** bağla (NFS), uid 999 yazabilsin.
+4. `BACKUP_DIR`'i **başka bir makineden** bağla (NFS), uid 999 yazabilsin. Bağlanmadan önceki boş dizin root'un kalsın (`chmod 755`): disk bağlı değilken oraya kimse yazamaz.
 5. Üçünde de saat eşitlemesi (chrony) açık olsun, sonra `docker compose up -d --build`. İlk kurulumda PostgreSQL ancak **üç etcd de** açılınca başlar; o ana kadar `db` log'unda `waiting on etcd` yazar.
 6. `certs/ca.key`'i, `certs/ca.crt`'yi ve `.env` kopyasını küme dışında, güvenli bir yerde sakla. `BACKUP_CIPHER_PASS` kaybolursa yedekler **açılamaz**.
 
@@ -274,6 +274,35 @@ Betik; küme sağlıklı değilse, etcd'nin bir üyesi eksikse ya da son yedek 3
 docker compose exec backup pgbackrest info
 docker compose exec backup cluster.py backup-check
 ```
+
+### Yedek diski bağlı değil
+
+`backup` log'unda `the repository is empty but this cluster has archived WAL before`: `BACKUP_DIR` boş görünüyor, oysa küme daha önce arşive yazmış. Yeni depo açılmaz, yedek alınmaz, `backup-check` hata verir; WAL düğümlerde bekler.
+
+- **Konteyner başlarken disk bağlı değildi:** diski host'ta bağla, yeniden başlatma gerekmez. Bekleyen WAL bir iki dakikada, zamanı gelmiş yedek en geç 10 dakikada kendiliğinden gider.
+- **Disk konteyner çalışırken değişti, koptu ya da sökülüp yeniden bağlandı:** konteyner eski bağlantıda kalır. Her düğümde, replikalar önce, primary en son (önce devret): `docker compose restart db backup`.
+- **Depo gerçekten yeniyse** (eski disk bozuldu, yeri değişti): önce üç düğümü de yukarıdaki gibi yeniden başlat, sonra primary'de bir kez `docker compose exec backup pgbackrest stanza-create`. İlk tam yedek 10 dakika içinde başlar; ondan öncesine dönülemez.
+- Yeni kümede, ilk yedekten önce primary değişirse `the repository is empty` yine çıkabilir: diskin bağlı olduğunu gör, sonra aynı `stanza-create`.
+- `the repository cannot be read: …`: depo orada ama okunamıyor (izin, yanlış `BACKUP_CIPHER_PASS`); neden satırda yazar. `stanza-create` çalıştırma.
+- `18.7-7`'den önceki `compose.yaml` ile açılmış konteyner sonradan bağlanan diski görmez; `docker compose up -d` ile yeniden oluşturulmalı.
+- Docker `not a shared or slave mount` deyip başlamazsa: `sudo mount --make-rshared /` (systemd'li sistemde zaten böyledir).
+
+#### Bağlama noktasının altı boş olmalı
+
+Disk bağlı değilken yerel dizinde bu kümenin eski bir deposu kalmışsa denetim onu gerçek depo sanar. `18.7-6` ya da eskisinden geçerken ve `the repository is empty` hatasından sonra her host'ta bak. Yalnızca `/mnt/kok` ile başlayan yolu kullan: **`/mnt/pgbackup`'ın kendisi gerçek depodur.** Dizin ayrı bir bölümdeyse ilk `/` yerine o bölümü yaz.
+
+```bash
+sudo mkdir -p /mnt/kok && sudo mount --bind / /mnt/kok
+sudo ls -A /mnt/kok/mnt/pgbackup                              # boş olmalı
+# yalnızca boş değilse:
+sudo mkdir /mnt/kok/root/yerel-depo
+sudo mv /mnt/kok/mnt/pgbackup/{archive,backup} /mnt/kok/root/yerel-depo/
+# her durumda:
+sudo chown root:root /mnt/kok/mnt/pgbackup && sudo chmod 755 /mnt/kok/mnt/pgbackup
+sudo umount /mnt/kok
+```
+
+Taşınan depo `/root/yerel-depo`'da kalır ve kendiliğinden silinmez. İçinde disk bağlı değilken arşivlenen WAL'ın tek kopyası olabilir.
 
 ### WAL arşivi takıldı mı
 

@@ -111,7 +111,7 @@ Rules:
   - Acceptance: on a throwaway cluster the archive is made unwritable, more than 8 segments are written, the primary is switched over and the archive comes back → no gap in the segment numbers
   - Acceptance: a gap that cannot be filled any more is logged and `cluster.py backup-check` returns non-zero until a newer backup exists
 
-- [ ] An unmounted backup disk is noticed
+- [x] An unmounted backup disk is noticed
   - Why: the directory still exists when NFS is not mounted; `backup_loop` sees an empty repository, runs `stanza-create` and silently starts backing up to the local disk (`image/cluster.py`)
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high

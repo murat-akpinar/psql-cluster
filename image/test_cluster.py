@@ -184,37 +184,76 @@ def check_passwords_not_logged():
         assert not logged_passwords(file.read_text()), f"{file.name}: the password can reach PostgreSQL's log"
 
 
-def backup_loop_turn(psql, pgbackrest="exit 0"):
-    """One turn of the backup loop with fake tools: seconds until the next turn and the pgbackrest calls."""
+FIRST_SEGMENT = "000000010000000000000001"
+EMPTY_REPOSITORY = [{"backup": [], "db": [], "status": {"code": 1, "message": "missing stanza path"}}]
+NEW_CLUSTER = (FIRST_SEGMENT, f"archive_status/{FIRST_SEGMENT}.ready")
+
+
+def backup_loop_turn(psql, pgbackrest="exit 0", info=EMPTY_REPOSITORY, pg_wal=NEW_CLUSTER):
+    """One turn of the backup loop with fake tools: seconds until the next turn, the pgbackrest calls and the log."""
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
+        (root / "data/pg_wal/archive_status").mkdir(parents=True)
+        for name in pg_wal:
+            (root / "data/pg_wal" / name).touch()
         (root / "calls").touch()
+        # pgBackRest does not escape the bytes of a file that it decrypted with the wrong key.
+        (root / "info").write_bytes(json.dumps(info).replace("\\u001b", "\x1b").encode().replace(b"GARBAGE", b"\xa9"))
         executable(root / "psql", f"#!/bin/sh\n{psql}\n")
         executable(root / "pgbackrest", f"""#!/bin/sh
 echo "$*" >> {root}/calls
-case "$*" in *info) echo '[]' ;; *) {pgbackrest} ;; esac
+case "$*" in *info) cat {root}/info ;; *) {pgbackrest} ;; esac
 """)
         sleep = mock.Mock(side_effect=SystemExit)
-        with mock.patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"), \
+        env = {"PATH": f"{root}:{os.environ['PATH']}", "PGBACKREST_PG1_PATH": f"{root}/data"}
+        with mock.patch.dict(os.environ, env), \
                 mock.patch("cluster.time", mock.Mock(time=lambda: NOW, sleep=sleep)), \
-                contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stderr(io.StringIO()) as shown:
             try:
                 backup_loop()
             except SystemExit:
                 pass
-        return sleep.call_args.args[0], (root / "calls").read_text()
+        return sleep.call_args.args[0], (root / "calls").read_text(), shown.getvalue()
 
 
 def check_backup_loop():
-    pause, calls = backup_loop_turn("exit 2")
+    pause, calls, _ = backup_loop_turn("exit 2")
     assert pause == 60, f"looks again only after {pause} s when PostgreSQL is not up yet"
     assert "backup" not in calls
-    pause, calls = backup_loop_turn("echo t")
+    log = backup_loop_turn("printf 'a\\033[2J\\nb%0999d' 0 >&2; exit 2")[2]
+    assert "\x1b" not in log and len(log.splitlines()) == 1 and len(log) < 800, f"not cleaned: {log!r}"
+    pause, calls, _ = backup_loop_turn("echo t")
     assert pause == 60 and "backup" not in calls, "a replica took a backup"
-    pause, calls = backup_loop_turn("echo f")
+    pause, calls, _ = backup_loop_turn("echo f")
     assert calls.splitlines()[-1] == "--type=full backup", calls
-    pause, _ = backup_loop_turn("echo f", pgbackrest="exit 1")
+    pause, _, _ = backup_loop_turn("echo f", pgbackrest="exit 1")
     assert pause == 600, f"a failed backup is tried again after {pause} s"
+
+
+def check_unmounted_repository():
+    archived = (FIRST_SEGMENT, f"archive_status/{FIRST_SEGMENT}.done")
+    for pg_wal in (archived, ("0000000400000001000000A3",)):
+        pause, calls, log = backup_loop_turn("echo f", pg_wal=pg_wal)
+        assert "stanza-create" not in calls and "backup" not in calls, f"an empty directory became the archive: {calls}"
+        assert "BACKUP_DIR" in log and pause == 600, f"after {pause} s, logged: {log!r}"
+    # The first segment is still being written: there is no status file yet.
+    for pg_wal in (NEW_CLUSTER, (FIRST_SEGMENT,)):
+        assert "stanza-create" in backup_loop_turn("echo f", pg_wal=pg_wal)[1], "no first stanza on a new cluster"
+    # Recorded from pgBackRest 2.60.2 with a backup directory it may not read.
+    denied = [{"backup": [], "db": [], "status": {"code": 99, "message": "other"}, "repo": [{"key": 1, "status": {
+        "code": 99, "message": "[FileOpenError] unable to load info file:\nunable to open: [13] Permission denied\x1b[2JGARBAGE"}}]}]
+    for pg_wal in (archived, NEW_CLUSTER):
+        _, calls, log = backup_loop_turn("echo f", info=denied, pg_wal=pg_wal)
+        assert "[13] Permission denied" in log and "stanza-create" not in log + calls, f"the cause is hidden: {log!r}"
+        assert "\x1b" not in log and len(log.splitlines()) == 1, f"not cleaned: {log!r}"
+    half_made = [{"backup": [], "db": [], "status": {"code": 3, "message": "missing stanza data"}}]
+    assert "stanza-create" in backup_loop_turn("echo f", info=half_made)[1], "a stanza-create that was cut off"
+    assert "stanza-create" not in backup_loop_turn("echo f", info=half_made, pg_wal=archived)[1], \
+        "empty stanza directories left on the local disk became the archive"
+    mounted = [{"backup": [], "db": [{"id": 1}], "status": {"code": 2}}]
+    calls = backup_loop_turn("echo f", info=mounted, pg_wal=archived)[1]
+    assert calls.splitlines()[-1] == "--type=full backup", "no backup after the repository came back"
+    assert "stanza-create" not in calls, "the disk can be unmounted after the check, so an existing stanza is left alone"
 
 
 # Timeline 2 ended inside segment 0D, timeline 3 exactly where segment 10 begins.
@@ -416,7 +455,7 @@ def check_wal_gap():
     dead = wal(0x13, 0x14, "00000003") + wal(0x13, 0x20, "00000005")
     assert "2 WAL segments" in str(gap_run(gap + dead)[0]), "a timeline the cluster left hides the gap"
     with mock.patch("cluster.wal_gap", side_effect=PermissionError("pg_wal")):
-        pause, calls = backup_loop_turn("echo f")
+        pause, calls, _ = backup_loop_turn("echo f")
         assert calls.splitlines()[-1] == "--type=full backup", "a failed gap check stopped the backup"
     log = gap_run(gap, turns=3)[1]
     assert log.count("2 WAL segments") == 1, f"logged {log.count('WAL segments')} times in three turns: {log}"
@@ -503,6 +542,7 @@ def check_update_node():
 check_passwords_not_logged()
 check_init_secrets()
 check_backup_loop()
+check_unmounted_repository()
 check_archive_command()
 check_replica_archive()
 check_one_sender()
