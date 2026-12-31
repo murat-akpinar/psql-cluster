@@ -767,6 +767,55 @@ def check_update_node():
     assert update_node("--force")[0] == 2
 
 
+SERVER = "18.7-1.pgdg13+1"
+# Lists what is installed; what an extension brings along is there once apt-get was called with EXTENSIONS.
+FAKE_DPKG_QUERY = """#!/bin/sh
+printf '%s\\n' "postgresql-18=$PG_VERSION" patroni=4.1.6-1.pgdg13+1 libc6=2.41-12
+[ -z "$EXTENSIONS" ] || ! grep -qF -- "$EXTENSIONS" calls || printf '%s\\n' $EXTENSIONS $PULLED_IN
+"""
+
+
+def image_packages(extensions, pulled_in=""):
+    """Exit code, output and apt-get calls of the Dockerfile's RUN step. PATH has only fakes: nothing is installed."""
+    dockerfile = pathlib.Path(__file__).with_name("Dockerfile").read_text()
+    step = re.search(r"^RUN ((?:.*\\\n)*.*)$", dockerfile, re.M).group(1)
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        for name in ("apt-get", "apt-mark", "rm", "install"):
+            executable(root / name, f'#!/bin/sh\necho "{name} $*" >> calls\n')
+        executable(root / "dpkg-query", FAKE_DPKG_QUERY)
+        (root / "grep").symlink_to(shutil.which("grep"))
+        (root / "calls").touch()
+        run = subprocess.run(["/bin/sh", "-c", step], cwd=temp, capture_output=True, text=True, timeout=10,
+                             env={"PATH": temp, "PG_MAJOR": "18", "PG_VERSION": SERVER, "EXTENSIONS": extensions,
+                                  "PULLED_IN": pulled_in})
+        return run.returncode, run.stdout + run.stderr, (root / "calls").read_text()
+
+
+def check_extension_versions():
+    """Nodes are built on different days: only an exact version gives them the same package."""
+    vector, cron = "postgresql-18-pgvector=1.0.0-1.pgdg13+1", "postgresql-18-cron=1.6.8-2.pgdg13+1"
+    for pinned in ("", vector, f"{vector} {cron}", "postgresql-18-x=1:2.0~rc1-1"):
+        code, shown, calls = image_packages(pinned)
+        assert code == 0 and all(word in calls for word in pinned.split()), f"{pinned!r} is not installed: {shown}{calls}"
+    for loose in ("postgresql-18-pgvector", "postgresql-18-pgvector=", "postgresql-18-pgvector=1.0.0-*",
+                  "postgresql-18-pgvector/trixie-pgdg", "postgresql-18-pgvector = 1.0.0-1.pgdg13+1"):
+        for listed in (loose, f"{vector} {loose}", f"{loose} {vector}"):
+            code, shown, calls = image_packages(listed)
+            assert code != 0 and "apt-get" not in calls, f"{listed!r} was accepted, its version depends on the day"
+            assert loose.split()[0] in shown and "exact version" in shown, f"the message does not help: {shown!r}"
+    h3 = "postgresql-18-h3=4.2.3-6.pgdg13+1"
+    for brought in ("libh3-1=4.4.1-2.pgdg13+1", "postgresql-18-roaringbitmap=1.3.0-1.pgdg13+1"):
+        code, shown, _ = image_packages(h3, pulled_in=brought)
+        assert code != 0, f"{brought} came along without a fixed version and was accepted"
+        assert brought in shown and h3 not in shown and "patroni" not in shown, f"the message is not what to add: {shown!r}"
+        code, shown, _ = image_packages(f"{h3} {brought}")
+        assert code == 0, f"refused although all are pinned: {shown}"
+    assert image_packages(h3, pulled_in="libgmp10=2:6.3.0-3")[0] == 0, "a Debian library must not stop the build"
+    calls = image_packages(h3)[2]
+    assert re.search(f"install .*postgresql-18={re.escape(SERVER)} .*{re.escape(h3)}", calls), "an extension can upgrade the server"
+
+
 check_passwords_not_logged()
 check_init_secrets()
 check_backup_loop()
@@ -785,4 +834,5 @@ check_profiles()
 check_update_node()
 check_update_refused()
 check_update_from_disk()
+check_extension_versions()
 print("ok")

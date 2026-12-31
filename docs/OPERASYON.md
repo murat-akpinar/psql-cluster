@@ -618,8 +618,26 @@ etcd çoğunluğu yitirdiği için sağ kalan düğüm yazma kabul etmez. İkisi
 
 Örnek: pgvector.
 
-1. `image/Dockerfile`: `ARG EXTENSIONS="postgresql-18-pgvector"`; `compose.yaml`: etiketi artır.
-2. **Üç düğümde de** `scripts/update-node.sh`.
+1. Paketin tam sürümünü bul (ilk satır en yenisi):
+
+   ```bash
+   docker run --rm --user root postgres:18.7-trixie bash -c 'apt-get update -qq; apt-cache madison postgresql-18-pgvector'
+   ```
+
+   `image/Dockerfile`: `ARG EXTENSIONS="postgresql-18-pgvector=1.0.0-1.pgdg13+1"`, birden çoksa arada boşluk; `compose.yaml`: etiketi artır. Dockerfile üç düğümde de aynı olsun.
+
+   Sürümsüz ya da `*` ile yazılırsa derleme durur: düğümler başka günlerde derlenince aynı etiketle farklı sürüm alırdı. Eklenti PGDG'den başka paket de getiriyorsa (h3 → `libh3-1`; PostGIS → `postgresql-18-postgis-3-scripts`, GDAL, GEOS, PROJ) derleme onları yazıp durur; onları da listeye ekle. Yazılan sürüm apt'ın seçtiği **en yenisidir**: `-scripts` gibi eş paketlere ana paketin sürümünü ver, yoksa kitaplık ile SQL tarafı uyuşmaz ve derleme bunu görmez.
+
+   Eklenti daha yeni bir PostgreSQL istiyorsa derleme yine durur; önce minor güncellemeyi yap.
+2. **Üç düğümde de**, primary en son: `scripts/update-node.sh`.
+
+   PGDG eski sürümleri siler. Sonraki düğümde derleme `Version ... was not found` derse sürümü yalnızca orada değiştirme; imajı güncellenmiş düğümden taşı, sonra `scripts/update-node.sh --no-build`:
+
+   ```bash
+   docker save psql-cluster:<etiket> | ssh <düğüm> docker load
+   ```
+
+   Debian'ın kendi deposundan gelen kitaplıklar denetlenmez. PostGIS gibi çok kitaplık getirenlerde imajı bir kez derleyip üç düğüme böyle taşı.
 3. Yalnızca `shared_preload_libraries` isteyenlerde (pg_cron, pgAudit, TimescaleDB):
    `patronictl edit-config main --pg shared_preload_libraries=pg_stat_statements,pg_cron`, sonra yukarıdaki sırayla restart. Komut listeyi baştan yazar: önce `patronictl show-config main` ile bak, var olanları da yaz.
 4. Primary'de, ilgili veritabanında: `CREATE EXTENSION vector;`

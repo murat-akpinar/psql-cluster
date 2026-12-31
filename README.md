@@ -138,7 +138,7 @@ Memory settings by RAM and disk are in [operations](docs/OPERASYON.md).
 
 PGDG has about 200 packages for PostgreSQL 18 (pgvector, PostGIS, pg_cron…).
 
-1. Add the package to `EXTENSIONS` in `image/Dockerfile` and raise the image tag in `compose.yaml`.
+1. Add the package with its exact version to `EXTENSIONS` in `image/Dockerfile`, e.g. `postgresql-18-pgvector=1.0.0-1.pgdg13+1`, and raise the image tag in `compose.yaml`.
 2. Run `scripts/update-node.sh` on all three nodes, the primary last.
 3. Run `CREATE EXTENSION` on the primary. Some, such as pg_cron, must first be added to `shared_preload_libraries`.
 

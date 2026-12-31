@@ -152,7 +152,7 @@ Rules:
   - Acceptance: with an etcd member removed and not added again (`member list` shows two) the script stops too: `etcdctl endpoint health --cluster` asks only the listed members and returns 0 today, and restarting one of the two stops etcd
   - Acceptance: going back to the old tag works, also when PGDG no longer has the old package versions: `update-node.sh` always rebuilds, so the good image on disk is not used today
 
-- [ ] Adding an extension
+- [x] Adding an extension
   - Run: opus/high
   - Agents: test-runner
   - Acceptance: pgvector is installed; after a failover a query works on the new primary
