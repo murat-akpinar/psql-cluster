@@ -33,7 +33,7 @@ düğüm güncelleme. Seçmek zorunda kalırsa veri kaybetmek yerine yazmayı du
 - **Devralma:** Patroni senkron replikayı terfi ettirir; etcd tek primary olmasını sağlar.
 - **Yedek:** haftalık tam, günlük fark, sürekli WAL arşivi, AES-256, yaklaşık dört hafta geriye zamanda dönüş.
 - **Güncelleme:** `scripts/update-node.sh` tek düğümü günceller; küme o düğümü kaybetmeye hazır değilse başlamaz.
-- **Güvenlik:** her yerde TLS, etcd için istemci sertifikası, ağdan superuser girişi yok, root olmayan salt okunur container'lar.
+- **Güvenlik:** her yerde TLS, etcd için istemci sertifikası, `postgres` superuser'ı ağdan giremez, root olmayan salt okunur container'lar.
 
 ## Tek Linux makinede denemek
 

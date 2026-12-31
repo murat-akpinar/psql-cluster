@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Proves on the running cluster that TLS and the access rules refuse what they must. Run it on the primary's node.
+# Creates the role and database "access_check" and drops them at the end.
+set -euo pipefail
+
+ROLE=access_check
+CA=/certs/ca.crt
+failed=0
+
+# statement_timeout does not cover the wait for a synchronous standby at commit.
+query() { timeout 30 psql -X "$@"; }
+
+# Each refusal is matched by its reason: a node that is down also "refuses".
+expect() {
+  local name=$1 pattern=$2 actual=$3
+  if [[ $actual =~ $pattern ]]; then
+    echo "ok    $name"
+  else
+    echo "FAIL  $name: expected /$pattern/, got: $actual"
+    failed=1
+  fi
+}
+
+sql() { PGPASSWORD=$1 query "sslrootcert=$CA connect_timeout=5 $2" -Atqc "$3" 2>&1 || true; }
+
+admin() { query -U postgres -qc "$1"; }
+
+# Prints the HTTP status, or the connection error. The password is always sent, so the certificate can be tested alone.
+request() {
+  python3 -c '
+import base64, http.client, os, ssl, sys
+host, port, method, path, *cert = sys.argv[1:]
+context = ssl.create_default_context(cafile="/certs/ca.crt")
+if cert:
+    context.load_cert_chain(*cert)
+login = "{PATRONI_RESTAPI_USERNAME}:{PATRONI_RESTAPI_PASSWORD}".format_map(os.environ)
+try:
+    connection = http.client.HTTPSConnection(host, int(port), context=context, timeout=5)
+    connection.request(method, path, headers={"Authorization": "Basic " + base64.b64encode(login.encode()).decode()})
+    print(connection.getresponse().status)
+except OSError as error:
+    print(error)
+' "$@"
+}
+
+drop_role() { admin "DROP ROLE $ROLE"; }
+
+drop_all() {
+  admin "DROP DATABASE $ROLE WITH (FORCE)"
+  drop_role
+}
+
+check_node() {
+  local ip=$1 port user
+  local login="host=$ip dbname=$ROLE user=$ROLE"
+  local no_tls='no pg_hba.conf entry .*no encryption'
+  for port in 5432 5000 5001; do
+    expect "$ip:$port without TLS" "$no_tls" \
+      "$(sql "$password" "$login port=$port sslmode=disable" 'SELECT 1')"
+    expect "$ip:$port superuser" 'pg_hba.conf rejects connection .*user "postgres"' \
+      "$(sql "$PATRONI_SUPERUSER_PASSWORD" "host=$ip port=$port dbname=postgres user=postgres sslmode=verify-full" 'SELECT 1')"
+    expect "$ip:$port wrong password" 'password authentication failed' \
+      "$(sql wrong "$login port=$port sslmode=verify-full" 'SELECT 1')"
+    # A dummy password: the refusal comes before it is asked for, and a real one must not travel without TLS.
+    for user in "postgres dbname=postgres" "replicator replication=true"; do
+      expect "$ip:$port ${user%% *} without TLS" "$no_tls" \
+        "$(sql unused "host=$ip port=$port user=$user sslmode=disable" 'SELECT 1')"
+    done
+  done
+  expect "$ip:5000 write with verify-full" "^$ip\$" \
+    "$(sql "$password" "$login port=5000 sslmode=verify-full" "INSERT INTO written VALUES ('$ip') RETURNING node")"
+  for port in 2379 2380; do
+    expect "$ip:$port etcd without certificate" 'certificate required' "$(request "$ip" "$port" GET /version)"
+    expect "$ip:$port etcd with certificate" '^200$' \
+      "$(request "$ip" "$port" GET /version /certs/node/node.crt /certs/node/node.key)"
+  done
+  expect "$ip:8008 Patroni POST without certificate" '^403$' "$(request "$ip" 8008 POST /reload)"
+  expect "$ip:8008 Patroni POST with a wrong password" '^401$' \
+    "$(PATRONI_RESTAPI_PASSWORD=wrong request "$ip" 8008 POST /reload /certs/node/node.crt /certs/node/node.key)"
+}
+
+main() {
+  [ "$(cluster.py role)" = leader ] || { echo "This node is not the primary. Run it on the primary's node." >&2; exit 1; }
+  # Without a synchronous standby every write below would wait.
+  cluster.py healthy
+  password=$(openssl rand -hex 32)
+  # On standard input: an argument would show in the process list.
+  query -U postgres -q -v ON_ERROR_STOP=1 <<< "CREATE ROLE $ROLE LOGIN PASSWORD '$password'"
+  # In two steps: a database of this name that somebody else created must survive.
+  trap drop_role EXIT
+  admin "CREATE DATABASE $ROLE OWNER $ROLE"
+  trap drop_all EXIT
+  PGPASSWORD=$password query "host=$NODE_IP dbname=$ROLE user=$ROLE sslmode=verify-full sslrootcert=$CA" \
+    -qc 'CREATE TABLE written (node text)'
+  local ip
+  for ip in "$NODE1_IP" "$NODE2_IP" "$NODE3_IP"; do check_node "$ip"; done
+  [ "$failed" -eq 0 ] || { echo "Access rules are NOT as expected." >&2; exit 1; }
+  echo "All access rules hold."
+}
+
+# On the host the script sends itself into the db container: the node key and the passwords are only readable there.
+if [ -n "${PATRONICTL_CONFIG_FILE:-}" ]; then
+  main
+else
+  cd "$(dirname "$0")/.."
+  exec docker compose exec -T db bash -s < scripts/check-access.sh
+fi

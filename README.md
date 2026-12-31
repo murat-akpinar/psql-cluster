@@ -33,7 +33,7 @@ and node-by-node updates. When it has to choose, it stops writes rather than los
 - **Failover:** Patroni promotes the synchronous replica; etcd makes sure there is one primary.
 - **Backups:** weekly full, daily differential, continuous WAL archive, AES-256, about four weeks of point-in-time recovery.
 - **Updates:** `scripts/update-node.sh` updates one node and refuses to start if the cluster can't spare it.
-- **Security:** TLS everywhere, client certificates for etcd, no superuser over the network, non-root read-only containers.
+- **Security:** TLS everywhere, client certificates for etcd, the `postgres` superuser is refused over the network, non-root read-only containers.
 
 ## Try it on one Linux machine
 

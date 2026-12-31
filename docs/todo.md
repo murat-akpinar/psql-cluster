@@ -17,7 +17,8 @@ Rules:
   - Acceptance: üç düğümde `docker compose exec db cluster.py healthy` → 0
   - Acceptance: `patronictl list main`: 1 Leader, 1 Sync Standby, 1 Replica
 
-- [ ] TLS ve erişim kuralları gerçekten reddediyor
+- [x] TLS ve erişim kuralları gerçekten reddediyor
+  - Produces: `scripts/check-access.sh` (primary düğümde çalışır; kurallardan biri gevşekse 1 döner)
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: TLS'siz bağlantı, ağdan superuser, sertifikasız etcd ve sertifikasız Patroni POST reddedilir

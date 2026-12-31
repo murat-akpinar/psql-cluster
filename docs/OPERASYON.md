@@ -1,6 +1,6 @@
 # Operasyon
 
-> Buradaki adımların **hiçbiri henüz çalıştırılmadı**. Her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab" ve "Erişim kurallarını denemek" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -34,7 +34,7 @@ for i in 1 2 3; do COMPOSE_ENV_FILES=.env,lab/common.env,lab/node$i.env docker c
 
 ## Bağlanmak
 
-Uygulama kullanıcısı aç (superuser ağdan giremez):
+Uygulama kullanıcısı aç (`postgres` ağdan giremez):
 
 ```bash
 docker compose exec db psql -U postgres     # primary düğümde
@@ -46,6 +46,21 @@ CREATE DATABASE uygulama OWNER uygulama;
 ```
 
 İstemci: `host=node1,node2,node3 port=5000 dbname=uygulama user=uygulama sslmode=verify-full sslrootcert=ca.crt`. Birden çok host desteklemeyen sürücüler için üç HAProxy'nin önüne DNS ya da sanal IP gerekir (henüz yok).
+
+**Başka superuser açma.** `pg_hba.conf` superuser'ı yalnızca adından tanır: ağdan reddedilen tek rol `postgres`'tir, `CREATE ROLE … SUPERUSER` ile açılan bir rol ağdan girebilir.
+
+## Erişim kurallarını denemek
+
+Primary düğümde; kurulumdan ve erişim ayarı değiştikten sonra:
+
+```bash
+scripts/check-access.sh
+```
+
+Üç düğümde TLS'siz bağlantının, ağdan `postgres`'in, sertifikasız etcd'nin ve sertifikasız Patroni POST'un reddedildiğini, üç HAProxy'den `sslmode=verify-full` ile yazılabildiğini dener. `access_check` adlı geçici bir rol ve veritabanı açar, sonunda siler. Lab'da başına `COMPOSE_ENV_FILES=…` gelir.
+
+- Denemeler düğüm adresinden çıkar; yalnızca ayrı bir `CLIENT_CIDR` için gevşetilmiş bir satırı göremez.
+- Yarıda öldürülürse rol ve veritabanı kalabilir, sonraki çalıştırma "already exists" deyip durur. İçinde yalnızca `written` tablosu olduğunu gördükten sonra primary'de `DROP DATABASE access_check;` ve `DROP ROLE access_check;`.
 
 ## Ayar değiştirmek
 

@@ -7,6 +7,10 @@
 - PgBouncer kararı ve kutucuğu
 - Lisans ribbonu ve güncel durum
 
+### Features
+
+- Erişim kurallarını deneyen betik
+
 ### Fixes
 
 - Sır betiği CA'yı korur, lab'da üç düğüm açılır
