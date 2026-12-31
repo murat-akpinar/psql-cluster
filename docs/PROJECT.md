@@ -11,11 +11,11 @@ Type: service, scripts
 - Minor güncelleme — works when: üç düğüm sırayla güncellenir, onaylanmış yazmalar kaybolmaz
 - Yedek ve geri yükleme — works when: yedekten seçilen bir ana dönülür ve veriler o andaki gibidir
 - Eklenti ekleme — works when: `CREATE EXTENSION` primary'de çalışır, terfi eden replikada da kullanılır
+- Bağlantı havuzu (kapatılabilir) — works when: 6432 portundan 500 istemci bağlanır, PostgreSQL'de bağlantı sınırı aşılmaz; profil kapalıyken küme aynı çalışır
 
 ## Out of v1 (deliberately not done)
 - Major sürüm yükseltme — kesinti ve ayrı prova ister
 - Sanal IP (keepalived) — istemci üç adres verebiliyorsa gerekmez
-- PgBouncer — bağlantı sayısı sorun olursa
 - Watchdog — makineye özel; üretim öncesi değerlendirilir
 
 ## Trust and threats
@@ -29,6 +29,7 @@ Type: service, scripts
 | db | veritabanı, devralma | PostgreSQL 18.7, Patroni 4.1.6 |
 | etcd | lider kilidi | etcd 3.6.18 |
 | haproxy | istemciyi doğru düğüme yollar | HAProxy 3.4.11 |
+| pgbouncer | bağlantı havuzu, isteğe bağlı (planlandı) | PgBouncer 1.26.2 |
 | backup | yedek zamanlama | pgBackRest 2.60.2, Python |
 
 ## Decisions
@@ -36,3 +37,4 @@ Type: service, scripts
 - 002-veri-kaybi.md — strict senkron replikasyon; replika yoksa yazma durur
 - 003-surumler.md — sabit sürümler, tek imaj
 - 004-yedek.md — pgBackRest, ayrı makinede depo
+- 005-pgbouncer.md — her düğümde PgBouncer, `.env`'den kapatılır

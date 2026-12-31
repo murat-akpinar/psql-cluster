@@ -40,6 +40,18 @@ Rules:
   - Acceptance: `COLLATE "tr-x-icu"` ile sıralama ç, ğ, ı, ö, ş, ü için doğru; varsayılan C.UTF-8'in bunu yapmadığı ve ne zaman gerektiği `docs/OPERASYON.md`'de
   - Acceptance: RAM ve diske göre `shared_buffers`, `effective_cache_size`, `max_wal_size`, `random_page_cost` için kısa bir tablo `docs/OPERASYON.md`'de
 
+- [ ] PgBouncer eklenir, `.env`'den kapatılabilir
+  - Uses: `docs/decisions/005-pgbouncer.md`; HAProxy 5000 portu
+  - Produces: `pgbouncer` compose profili, `NODE_IP:6432`
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: `COMPOSE_PROFILES=pgbouncer` iken üç düğümde servis sağlıklı; boşken başlamaz ve `cluster.py healthy` yine 0 döner
+  - Acceptance: 6432'ye 500 istemci bağlanıp sorgu çalıştırır; üç havuzun toplamı `max_connections` altında kalır
+  - Acceptance: TLS'siz bağlantı, yanlış parola ve superuser 6432'den reddedilir; `sslmode=verify-full` ile yazılır
+  - Acceptance: yeni açılan rol, PgBouncer ayarı değişmeden bağlanır
+  - Acceptance: primary kapatılınca 6432'deki istemciler yeniden deneyince yeni primary'ye yazar
+  - Acceptance: `.env.example`, `scripts/init-secrets.sh`, README'ler ve `docs/OPERASYON.md` (hangi iş 5000'e, hangisi 6432'ye) güncel
+
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
