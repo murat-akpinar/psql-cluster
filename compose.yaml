@@ -13,7 +13,7 @@ x-service: &service
 
 x-node: &node
   <<: *service
-  image: psql-cluster:18.7-7
+  image: psql-cluster:18.7-8
   build: ./image
 
 x-pgbackrest: &pgbackrest
@@ -26,6 +26,8 @@ x-pgbackrest: &pgbackrest
   PGBACKREST_REPO1_CIPHER_PASS: ${BACKUP_CIPHER_PASS:?}
   # Four weekly full backups: point-in-time recovery reaches about four weeks back.
   PGBACKREST_REPO1_RETENTION_FULL: "4"
+  # Damaged backups would count too: cluster.py removes the old ones.
+  PGBACKREST_EXPIRE_AUTO: "n"
   PGBACKREST_COMPRESS_TYPE: zst
   PGBACKREST_START_FAST: "y"
   # Lets pgBackRest accept archive_mode=always; cluster.py makes sure that one node sends each segment (decisions/010).

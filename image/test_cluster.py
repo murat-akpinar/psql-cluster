@@ -51,10 +51,18 @@ assert due([{"backup": [backup("full", 2)]}], NOW) == "diff"
 assert due([{"backup": [backup("full", 2), backup("diff", 0.5)]}], NOW) is None
 assert due([{"backup": [backup("full", 8), backup("diff", 0.5)]}], NOW) == "full"
 
+assert due([{"backup": [backup("full", 8), backup("full", 0.5, error=True)]}], NOW) is None
+assert due([{"backup": [backup("full", 5), backup("full", 1, error=True)]}], NOW) == "full", \
+    "a damaged full backup counts as taken"
+assert due([{"backup": [backup("full", 5), backup("diff", 1, error=True)]}], NOW) == "diff"
+
 assert not backup_is_fresh([], NOW)
 assert backup_is_fresh([{"backup": [backup("full", 1)]}], NOW)
 assert not backup_is_fresh([{"backup": [backup("full", 2)]}], NOW)
 assert not backup_is_fresh([{"backup": [backup("full", 1, error=True)]}], NOW)
+# pgBackRest 2.60.2 marks a diff that still refers to a damaged file of its full backup, but not one that replaced it.
+assert not backup_is_fresh([{"backup": [backup("full", 2, error=True), backup("diff", 1, error=True)]}], NOW)
+assert backup_is_fresh([{"backup": [backup("full", 2, error=True), backup("diff", 1)]}], NOW)
 
 assert pool_target("", "haproxy,pgbouncer", "10.0.0.11") == ("10.0.0.11", "5000")
 assert pool_target("db.example.com:5432", "haproxy,pgbouncer", "10.0.0.11") == ("db.example.com", "5432")
@@ -189,8 +197,8 @@ EMPTY_REPOSITORY = [{"backup": [], "db": [], "status": {"code": 1, "message": "m
 NEW_CLUSTER = (FIRST_SEGMENT, f"archive_status/{FIRST_SEGMENT}.ready")
 
 
-def backup_loop_turn(psql, pgbackrest="exit 0", info=EMPTY_REPOSITORY, pg_wal=NEW_CLUSTER):
-    """One turn of the backup loop with fake tools: seconds until the next turn, the pgbackrest calls and the log."""
+def backup_loop_turn(psql, pgbackrest="exit 0", info=EMPTY_REPOSITORY, pg_wal=NEW_CLUSTER, turns=1):
+    """Turns of the backup loop with fake tools: seconds until the next turn, the pgbackrest calls and the log."""
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         (root / "data/pg_wal/archive_status").mkdir(parents=True)
@@ -204,8 +212,10 @@ def backup_loop_turn(psql, pgbackrest="exit 0", info=EMPTY_REPOSITORY, pg_wal=NE
 echo "$*" >> {root}/calls
 case "$*" in *info) cat {root}/info ;; *) {pgbackrest} ;; esac
 """)
-        sleep = mock.Mock(side_effect=SystemExit)
-        env = {"PATH": f"{root}:{os.environ['PATH']}", "PGBACKREST_PG1_PATH": f"{root}/data"}
+        sleep = mock.Mock(side_effect=[None] * (turns - 1) + [SystemExit])
+        env = {"PATH": f"{root}:{os.environ['PATH']}", "PGBACKREST_PG1_PATH": f"{root}/data",
+               "PGBACKREST_REPO1_RETENTION_FULL": "4",
+               "PGBACKREST_REPO1_PATH": f"{root}/repo", "PGBACKREST_STANZA": "main"}
         with mock.patch.dict(os.environ, env), \
                 mock.patch("cluster.time", mock.Mock(time=lambda: NOW, sleep=sleep)), \
                 contextlib.redirect_stderr(io.StringIO()) as shown:
@@ -228,6 +238,53 @@ def check_backup_loop():
     assert calls.splitlines()[-1] == "--type=full backup", calls
     pause, _, _ = backup_loop_turn("echo f", pgbackrest="exit 1")
     assert pause == 600, f"a failed backup is tried again after {pause} s"
+
+
+def repository(*taken):
+    """What pgbackrest info shows, from (label, age in days, damaged)."""
+    kinds = {"F": "full", "D": "diff"}
+    return [{"db": [{"id": 1}], "backup": [
+        {**backup(kinds[label[-1]], age, damaged), "label": label, "archive": {"start": FIRST_SEGMENT}}
+        for label, age, damaged in taken]}]
+
+
+def expired(*taken, pgbackrest="exit 0"):
+    """What the loop removes before it takes the next backup from a repository with these ones."""
+    calls = backup_loop_turn("echo f", pgbackrest, repository(*taken))[1].splitlines()
+    assert calls[-1].endswith(" backup"), f"no backup after the removal: {calls}"
+    return [call for call in calls if call.endswith("expire")]
+
+
+def check_damaged_full():
+    clean = [("1F", 29, False), ("2F", 22, False), ("3F", 15, False), ("4F", 8, False)]
+    remove = "--set={} --repo1-retention-full=9999999 expire".format
+    assert expired(*clean, ("5F", 1, False)) == ["expire"]
+    assert expired(*clean, ("5F", 1, True)) == [], "a damaged full backup pushed out a clean one"
+    assert expired(*clean, ("5F", 2, True), ("6F", 1, True)) == [remove("5F")], "damaged ones fill the disk"
+    assert expired(*clean, ("5F", 3, True), ("6F", 2, True), ("7F", 1, False)) == [remove("5F"), remove("6F"), "expire"]
+    assert expired(*clean, ("5F", 3, True), ("5F_1D", 2, True), ("6F", 1, True)) == [remove("5F")]
+    assert expired(*clean, ("5F", 3, True), ("5F_1D", 2, False), ("6F", 1, True)) == [], "a good diff was removed"
+    assert expired(*clean, ("5F", 3, True), ("5F_1D", 2, False), ("6F", 1, False)) == \
+        ["--repo1-retention-full=5 expire"], "a damaged full backup kept for its diff pushed out a clean one"
+    assert expired(("1F", 3, True), ("2F", 2, True), ("3F", 1, True)) == [remove("2F")], \
+        "without a clean backup the oldest one is the only way back to the days before the newest"
+    failing = 'case "$*" in *expire) exit 1 ;; esac'
+    assert expired(*clean, ("5F", 2, True), ("6F", 1, False), pgbackrest=failing) == [remove("5F")], \
+        "the retention counted a damaged backup that could not be removed"
+    compose = pathlib.Path(__file__).parents[1].joinpath("compose.yaml").read_text()
+    assert 'PGBACKREST_EXPIRE_AUTO: "n"' in compose, "pgBackRest removes clean backups by itself"
+
+
+def check_expire_after_backup():
+    """A full disk makes "check" fail, so the removal must not wait for it; and it comes soon after each backup."""
+    full_disk = 'case "$*" in check) exit 1 ;; esac'
+    calls = backup_loop_turn("echo f", full_disk, repository(("1F", 8, False)))[1].splitlines()
+    assert "expire" in calls, f"a full repository cannot free itself: {calls}"
+    calls = backup_loop_turn("echo f", info=repository(("1F", 8, False)), turns=2)[1].splitlines()
+    taken = calls.index("--type=full backup")
+    assert "expire" in calls[taken:], f"the old backup stays until the next one is due: {calls}"
+    calls = backup_loop_turn("echo f", info=repository(("1F", 0.5, False)), turns=3)[1].splitlines()
+    assert calls.count("expire") == 1, f"expire runs in every turn: {calls}"
 
 
 def check_unmounted_repository():
@@ -411,7 +468,7 @@ def wal(first, last, timeline="00000004"):
 
 def gap_run(archived, waiting=(), sent=(), start=wal(0x11, 0x11)[0], turns=0, primary=True):
     """Output and exit code of backup-check, or the log of `turns` turns of the backup loop."""
-    info = [{"backup": [{**backup("full", 0.5), "archive": {"start": start, "stop": start}}]}]
+    info = [{"backup": [{**backup("full", 0.5), "label": "1F", "archive": {"start": start, "stop": start}}]}]
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         status = root / "data/pg_wal/archive_status"
@@ -542,6 +599,8 @@ def check_update_node():
 check_passwords_not_logged()
 check_init_secrets()
 check_backup_loop()
+check_damaged_full()
+check_expire_after_backup()
 check_unmounted_repository()
 check_archive_command()
 check_replica_archive()

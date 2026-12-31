@@ -75,21 +75,43 @@ def backups(info):
     return [b for stanza in info for b in stanza.get("backup", [])]
 
 
+def newest(taken):
+    return max(taken, key=lambda b: b["timestamp"]["stop"], default=None)
+
+
+def full_backups(info):
+    # pgBackRest lists them by label, so by time.
+    return [b for b in backups(info) if b["type"] == "full"]
+
+
 def due(info, now):
     """Type of the backup to take now, or None."""
     taken = backups(info)
-    full = [b["timestamp"]["stop"] for b in taken if b["type"] == "full"]
-    if not full or now - max(full) >= FULL_EVERY:
+    full = newest(full_backups(info))
+    # The next diff would build on a damaged full backup, so that one is replaced after a day.
+    if not full or now - full["timestamp"]["stop"] >= (DAY if full.get("error") else FULL_EVERY):
         return "full"
     if now - max(b["timestamp"]["stop"] for b in taken) >= DAY:
         return "diff"
     return None
 
 
+def good_backups(info):
+    # "error" marks page checksum failures found while copying: not a backup to rely on. A diff has it too while it
+    # still refers to a damaged file of its full backup.
+    return [b for b in backups(info) if not b.get("error")]
+
+
 def last_good_backup(info):
-    # "error" marks page checksum failures found while copying: not a backup to rely on.
-    good = [b for b in backups(info) if not b.get("error")]
-    return max(good, key=lambda b: b["timestamp"]["stop"], default=None)
+    return newest(good_backups(info))
+
+
+def replaced(info):
+    """Damaged full backups that are not needed: a newer full one exists and no good diff builds on them. The oldest
+    full backup is left to the retention: it is the only way back to the time before the next one."""
+    # A clean full backup is in here too: it needs itself.
+    needed = {b["label"].split("_")[0] for b in good_backups(info)}
+    return [b["label"] for b in full_backups(info)[1:-1] if b["label"] not in needed]
 
 
 def backup_is_fresh(info, now):
@@ -220,6 +242,23 @@ def unreadable(info):
     return failed[0] if failed else None
 
 
+def expire(info):
+    """Remove old backups. pgBackRest does not do it itself (expire-auto is off): it counts damaged full backups toward
+    the retention, so a few in a row would push out every clean one. Here those that are not needed go first, and the
+    retention waits until the newest full one is clean. A failure must not stop the next backup."""
+    # Without its own retention, removing one backup would also remove WAL that the clean ones need.
+    remove = replaced(info)
+    commands = [[f"--set={label}", "--repo1-retention-full=9999999"] for label in remove]
+    fulls = full_backups(info)
+    if fulls and not fulls[-1].get("error"):
+        kept = sum(bool(b.get("error")) for b in fulls) - len(remove)
+        commands.append([f"--repo1-retention-full={int(os.environ['PGBACKREST_REPO1_RETENTION_FULL']) + kept}"]
+                        if kept else [])
+    for options in commands:
+        if subprocess.run(["pgbackrest", *options, "expire"]).returncode:
+            return
+
+
 def take_backup(kind, info):
     if not any(stanza.get("db") for stanza in info):
         cause = unreadable(info)
@@ -236,18 +275,24 @@ def take_backup(kind, info):
 def backup_loop():
     # Runs on every node; only the primary acts, so a failover needs no reconfiguration.
     reported = None
+    # Not part of take_backup: a full disk makes that fail, and removing old backups is the cure.
+    expire_next = True
     while True:
         kind = None
         try:
             if is_primary():
                 info = backup_info()
                 reported = report_gap(info, reported)
+                if expire_next:
+                    expire(info)
+                    expire_next = False
                 kind = due(info, time.time())
             if kind:
                 take_backup(kind, info)
         except (OSError, subprocess.SubprocessError, ValueError) as error:
             detail = clean(getattr(error, "stderr", None) or "")
             print(f"backup: {error} {detail}".strip(), file=sys.stderr, flush=True)
+        expire_next = expire_next or bool(kind)
         # Only a backup is worth a long wait after an error. On a new cluster PostgreSQL is not up yet,
         # and WAL archiving fails until the first turn that finds it creates the stanza.
         time.sleep(600 if kind else 60)

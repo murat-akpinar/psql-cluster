@@ -119,7 +119,7 @@ Rules:
   - Acceptance: when the right repository is back, backups and WAL archiving continue without manual work
   - Acceptance: creating the first stanza on a new cluster still works
 
-- [ ] A damaged full backup is replaced without losing the good ones
+- [x] A damaged full backup is replaced without losing the good ones
   - Why: `due` in `image/cluster.py` counts a full backup with page checksum errors as taken, so the next one comes a week later and the diffs in between build on it. Retrying daily is not enough: damaged fulls may count toward `PGBACKREST_REPO1_RETENTION_FULL` (4) and expire the clean ones within days
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high

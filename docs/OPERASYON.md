@@ -263,7 +263,7 @@ Betik; küme sağlıklı değilse, etcd'nin bir üyesi eksikse ya da son yedek 3
 
 ## Yedek
 
-`backup` servisi her düğümde çalışır, yalnızca primary olan yedek alır: haftada bir tam, günde bir fark; WAL en geç 60 saniyede bir arşive gider. Saklama 4 tam yedek (yaklaşık 4 hafta).
+`backup` servisi her düğümde çalışır, yalnızca primary olan yedek alır: haftada bir tam, günde bir fark; WAL en geç 60 saniyede bir arşive gider. Saklama 4 tam yedek (yaklaşık 4 hafta). Diskte en az 6 tam yedek ve aradaki WAL için yer olsun: bozuk sayfa sürerken 4 temiz yedeğin yanında 2 bozuk durur ve WAL silinmez.
 
 - Yeni kümede ilk tam yedek, PostgreSQL açıldıktan sonra 1-2 dakika içinde başlar. O ana kadar `db` log'unda görülen `archive command failed` ve `unable to find a valid repository` beklenir; bekleyen WAL sonra arşive gider.
 - Primary değişince sıradaki yedeği yeni primary alır, ayar gerekmez.
@@ -274,6 +274,24 @@ Betik; küme sağlıklı değilse, etcd'nin bir üyesi eksikse ya da son yedek 3
 docker compose exec backup pgbackrest info
 docker compose exec backup cluster.py backup-check
 ```
+
+### Yedek bozuk sayfa içeriyor
+
+`pgbackrest info` çıktısında `error(s) detected during backup`, `backup` log'unda `invalid page checksum found in file … at page …`: primary'nin diskinde bozuk bir sayfa var ve yedeğe de girdi. Böyle bir yedek geçerli sayılmaz.
+
+- Bozuk tam yedek ertesi gün yeniden alınır. Eski temiz tam yedekler ve WAL'ları bu sürede silinmez; bozuk tam yedekler ise yenisi alınınca silinir (en eski yedek olan ya da üzerinde temiz fark yedeği duran kalır).
+- Son temiz yedek 30 saati geçince `backup-check` hata verir ve `update-node.sh` durur.
+- Bozuk tam yedeğe dayanan fark yedeği de bozuk sayılabilir; pgBackRest bunu log'a yazmaz, yalnızca `info` gösterir.
+- Eski yedekleri `backup` servisi, yedek denemesinden 10 dakika sonra siler; son tam yedek bozukken hiçbir temiz yedek silinmez. Bu sürede `pgbackrest expire`'ı elle çalıştırma: bozukları da sayar ve temiz tam yedekleri siler.
+
+Yeniden denemek sayfayı onarmaz. Hangi tablo olduğunu, log'daki yolun son iki sayısıyla (`base/<veritabanı>/<dosya>`) bul:
+
+```bash
+docker compose exec db psql -U postgres -Atc "SELECT datname FROM pg_database WHERE oid = <veritabanı>"
+docker compose exec db psql -U postgres -d <ad> -Atc "SELECT pg_filenode_relation(0, <dosya>)"
+```
+
+Replikaların kendi kopyası çoğunlukla sağlamdır: primary'yi bir replikaya devret, sonra yeni primary'de `docker compose exec backup pgbackrest --type=full backup`. `info` bu yedekte hata göstermiyorsa bozukluk yalnızca eski primary'nin diskindedir; o düğümün diskini denetle ve verisini yeniden kur.
 
 ### Yedek diski bağlı değil
 

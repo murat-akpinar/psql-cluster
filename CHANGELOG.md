@@ -27,6 +27,7 @@
 - Keep archiving when a stale WAL segment is left after a failover
 - Lose no WAL when the primary changes while archiving is behind
 - Refuse an empty backup repository on a cluster that has archived before
+- Keep the clean backups when full backups are damaged
 
 ### Maintenance
 
