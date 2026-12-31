@@ -14,5 +14,6 @@
 ### Maintenance
 
 - Project skeleton
+- Yerel geliştirme dosyaları git takibinden çıkar
 
 

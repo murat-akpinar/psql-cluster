@@ -3,9 +3,10 @@ tmp/
 .env.local
 *.log
 
-# personal, not shared
+# local only, not shared
+CLAUDE.md
 CLAUDE.local.md
-.claude/settings.local.json
+.claude/
 
 # review marker of the current box (check-commit.sh)
 .reviewed
