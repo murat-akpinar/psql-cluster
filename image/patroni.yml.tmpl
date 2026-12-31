@@ -88,7 +88,7 @@ postgresql:
     ssl_ca_file: /certs/ca.crt
     ssl_cert_file: /certs/node/node.crt
     ssl_key_file: /certs/node/node.key
-    archive_command: pgbackrest archive-push "%p"
+    archive_command: pgbackrest archive-push "%p" || cluster.py archive-failed "%p" $$?
   recovery_conf:
     restore_command: pgbackrest archive-get %f "%p"
   # First match wins. No plain "host" line: connections without TLS are refused.

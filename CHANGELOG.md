@@ -24,6 +24,7 @@
 - Sır betiği CA'yı korur, lab'da üç düğüm açılır
 - Close the gaps found in the phase 1 review
 - Start the first backup within two minutes on a new cluster
+- Keep archiving when a stale WAL segment is left after a failover
 
 ### Maintenance
 

@@ -7,10 +7,12 @@
   sync-standby  name of the synchronous standby
   backup-loop   take backups while this node is the primary
   backup-check  exit 0 when the last good backup is recent
+  archive-failed  called by archive_command with the WAL file and pgBackRest's exit code
   pgbouncer     write the PgBouncer settings and become PgBouncer
 """
 import json
 import os
+import pathlib
 import re
 import ssl
 import string
@@ -26,6 +28,9 @@ MAX_LAG = 16 * 1024 * 1024
 NODES = 3
 HAPROXY_PRIMARY_PORT = "5000"
 POOL_DIR = "/run/pgbouncer"
+WAL_SEGMENT = 16 * 1024 * 1024
+# pgBackRest: the archive already has this file with a different checksum.
+ARCHIVED_DIFFERENTLY = 45
 
 
 def problems(cluster):
@@ -71,6 +76,20 @@ def backup_is_fresh(info, now):
     # "error" marks page checksum failures found while copying: not a backup to rely on.
     good = [b["timestamp"]["stop"] for b in backups(info) if not b.get("error")]
     return bool(good) and now - max(good) < MAX_BACKUP_AGE
+
+
+def timeline_end(segment, history):
+    """Where the segment's timeline ended, if that was in or before this segment: its WAL is not in the history."""
+    match = re.fullmatch(r"([0-9A-F]{8})([0-9A-F]{8})([0-9A-F]{8})(\.partial)?", segment)
+    if not match:
+        return None
+    timeline, log, number = (int(part, 16) for part in match.groups()[:3])
+    for line in history.splitlines():
+        ended = re.match(r"(\d+)\t([0-9A-F]+)/([0-9A-F]+)\t", line)
+        if ended and int(ended[1]) == timeline:
+            position = (int(ended[2], 16) << 32) + int(ended[3], 16)
+            return f"{ended[2]}/{ended[3]}" if (log << 32) + number * WAL_SEGMENT + WAL_SEGMENT > position else None
+    return None
 
 
 def pool_target(target, profiles, node_ip):
@@ -124,6 +143,19 @@ def backup_loop():
         time.sleep(600 if kind else 60)
 
 
+def archive_failed(path, code):
+    """Exit code for archive_command. After a failover a replica can keep a stale copy of the segment in which the
+    old timeline ended; once it is the primary PostgreSQL archives that copy, and the refusal would block all newer WAL."""
+    wal = pathlib.Path(path)
+    histories = sorted(wal.parent.glob("*.history"))
+    end = timeline_end(wal.name, histories[-1].read_text()) if code == ARCHIVED_DIFFERENTLY and histories else None
+    if not end:
+        return code
+    print(f"archive: skipped {wal.name}, the archive keeps its own copy: this timeline ended at {end}, "
+          "and the next one has the WAL up to there", file=sys.stderr, flush=True)
+    return 0
+
+
 def write_private(name, text):
     with open(f"{POOL_DIR}/{name}", "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as file:
         file.write(text)
@@ -146,7 +178,7 @@ def run_pgbouncer():
     os.execvp("pgbouncer", ["pgbouncer", f"{POOL_DIR}/pgbouncer.ini"])
 
 
-def main(command):
+def main(command, *arguments):
     if command == "alive":
         api("/health")
     elif command == "healthy":
@@ -162,6 +194,9 @@ def main(command):
     elif command == "backup-check":
         if not backup_is_fresh(backup_info(), time.time()):
             sys.exit("no good backup in the last 30 hours")
+    elif command == "archive-failed":
+        path, code = arguments
+        sys.exit(archive_failed(path, int(code)))
     elif command == "pgbouncer":
         run_pgbouncer()
     else:
@@ -169,4 +204,4 @@ def main(command):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "")
+    main(*sys.argv[1:] or [""])

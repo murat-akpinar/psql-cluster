@@ -91,7 +91,7 @@ Rules:
   - Acceptance: after a failover the new primary takes the next backup
   - Acceptance: on a new cluster the first backup starts within 2 minutes after PostgreSQL is up (now `backup_loop` fails before the database is up and waits 10 minutes; WAL archiving fails during that time too)
 
-- [ ] WAL archiving does not get stuck after a failover
+- [x] WAL archiving does not get stuck after a failover
   - Why: seen in the lab on 2026-12-31. After several failovers node1 held `.ready` files for old timelines (`000000040000000000000014`, `000000050000000000000014`); from its next restart as primary, `archive-push` failed on the first one with error 045 (already in the archive with a different checksum) and nothing newer was archived. Until it is fixed there is no point-in-time recovery for new data and `pg_wal` grows
   - Uses: `scripts/check-failover.sh`; the lab is left in this state, `pg_stat_archiver` on node1 shows it
   - Seen later: the lab's archive has no `0000000A000000000000001D`, `1E` and `1F` (written 07:06-07:23 UTC, while node1's archiving was stuck), and no node has them any more; the segments after them are there. So the stuck WAL was lost, not only late: nothing after 07:06 can be restored in the lab until a new backup. `pgbackrest verify` still says `ok`; only listing the segment numbers (`pgbackrest repo-ls --recurse archive/main/18-1`) shows the gap
@@ -102,6 +102,14 @@ Rules:
   - Acceptance: a segment of the current timeline that differs from the archive is still an error; no WAL is dropped silently
   - Acceptance: how the three segments were lost is explained, and after the same failovers the archive has no gap in the segment numbers
   - Acceptance: `docs/OPERASYON.md` says how to notice a stuck archive and what to do
+
+- [ ] A handover while archiving is behind loses no WAL
+  - Why: this is how the lab lost `1D` to `1F`. After a clean switchover the old primary becomes a replica and its checkpoints remove segments still marked `.ready` once they are older than `wal_keep_size` (128MB); Patroni archives them only before a `pg_rewind`. The new primary has the same segments marked `.done`, so nobody sends them. Stale segments no longer block the archiver, but an unreachable `BACKUP_DIR` followed by a switchover still leaves a gap
+  - Uses: `backup_loop` and `archive_failed` in `image/cluster.py`
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: on a throwaway cluster the archive is made unwritable, more than 8 segments are written, the primary is switched over and the archive comes back → no gap in the segment numbers
+  - Acceptance: a gap that cannot be filled any more is logged and `cluster.py backup-check` returns non-zero until a newer backup exists
 
 - [ ] An unmounted backup disk is noticed
   - Why: the directory still exists when NFS is not mounted; `backup_loop` sees an empty repository, runs `stanza-create` and silently starts backing up to the local disk (`image/cluster.py`)

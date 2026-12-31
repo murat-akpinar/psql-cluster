@@ -6,6 +6,7 @@ import os
 import pathlib
 import re
 import shutil
+import string
 import subprocess
 import sys
 import tempfile
@@ -213,6 +214,43 @@ def check_backup_loop():
     assert pause == 600, f"a failed backup is tried again after {pause} s"
 
 
+# Timeline 2 ended inside segment 0D, timeline 3 exactly where segment 10 begins.
+HISTORY = "1\t0/801C330\tno recovery target specified\n\n2\t0/D0000A0\tno recovery target specified\n\n" \
+          "3\t1/10000000\tno recovery target specified\n"
+
+
+def archive(segment, pgbackrest_exit, history=HISTORY):
+    """Exit code and messages of the archive_command in patroni.yml.tmpl with a fake pgbackrest."""
+    here = pathlib.Path(__file__).resolve().parent
+    line = re.search("^    archive_command: (.*)$", (here / "patroni.yml.tmpl").read_text(), re.M).group(1)
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        (root / "pg_wal").mkdir()
+        (root / "pg_wal/00000002.history").write_text("1\t0/801C330\tno recovery target specified\n")
+        if history:
+            (root / "pg_wal/00000004.history").write_text(history)
+        executable(root / "pgbackrest", f"#!/bin/sh\nexit {pgbackrest_exit}\n")
+        executable(root / "cluster.py", f'#!/bin/sh\nexec {sys.executable} {here / "cluster.py"} "$@"\n')
+        command = string.Template(line).substitute().replace("%p", f"pg_wal/{segment}")
+        run = subprocess.run(["sh", "-c", command], cwd=root, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"},
+                             capture_output=True, text=True, timeout=10)
+        return run.returncode, run.stderr
+
+
+def check_archive_command():
+    assert archive("000000040000000100000011", 0) == (0, "")
+    for ended in ("00000002000000000000000D", "00000002000000000000000E", "00000002000000000000000D.partial",
+                  "000000030000000100000010"):
+        code, shown = archive(ended, 45)
+        assert code == 0, f"{ended} is not in the cluster's history, but stops archiving with {code}: {shown}"
+        assert ended in shown, f"{ended} was skipped without a word"
+    for needed in ("00000002000000000000000C", "00000003000000010000000F", "000000040000000100000011",
+                   "000000050000000100000011", "00000004.history"):
+        assert archive(needed, 45)[0] == 45, f"{needed} differs from the archive and that was hidden"
+    assert archive("00000002000000000000000D", 82)[0] == 82, "a failure other than a different copy was hidden"
+    assert archive("000000010000000000000001", 45, history="")[0] == 45, "a segment of the history was skipped"
+
+
 def enabled_services(**env):
     source = pathlib.Path(__file__).resolve().parent.parent
     inherited = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
@@ -293,6 +331,7 @@ def check_update_node():
 check_passwords_not_logged()
 check_init_secrets()
 check_backup_loop()
+check_archive_command()
 check_profiles()
 check_update_node()
 print("ok")

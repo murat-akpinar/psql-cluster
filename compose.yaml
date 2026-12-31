@@ -13,7 +13,7 @@ x-service: &service
 
 x-node: &node
   <<: *service
-  image: psql-cluster:18.7-4
+  image: psql-cluster:18.7-5
   build: ./image
 
 x-pgbackrest: &pgbackrest

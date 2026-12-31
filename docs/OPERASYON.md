@@ -275,6 +275,24 @@ docker compose exec backup pgbackrest info
 docker compose exec backup cluster.py backup-check
 ```
 
+### WAL arşivi takıldı mı
+
+Primary'de bak:
+
+```bash
+docker compose exec db psql -U postgres -xc "SELECT last_archived_wal, last_archived_time, last_failed_wal, last_failed_time FROM pg_stat_archiver"
+docker compose exec db psql -U postgres -Atc "SELECT count(*) FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready'"
+docker compose logs --since 10m db | grep -E 'ERROR: \[|archive: skipped'
+```
+
+`last_failed_time`, `last_archived_time`'dan yeniyse ve bekleyen (`.ready`) sayısı artıyorsa arşiv takılmıştır: o andan sonrasına geri dönülemez ve `pg_wal` büyür.
+
+- **`archive: skipped …` satırı:** sorun değil. Failover'dan sonra bir düğümde, eski zaman çizgisinin bittiği segmentin bayat kopyası kalabilir. Arşivde aynı adla başka bir kopya varsa bu kopya gönderilmez; o noktaya kadarki WAL yeni zaman çizgisinin segmentinde vardır.
+- **`[045]` hatası, ardından `skipped` yok:** kümenin geçmişinde gereken bir segment arşivdekinden farklı. Dosyayı ya da `.ready` kaydını silme; iki ayrı küme aynı `BACKUP_DIR`'e yazıyor olabilir, önce onu denetle.
+- **Başka hata:** çoğunlukla `BACKUP_DIR` bağlı değil, dolu ya da yazılamıyor. Giderilince bekleyen WAL kendiliğinden gider.
+- **Arşiv takılıyken primary'yi devretme ve durdurma.** Replika olan düğüm bekleyen segmentleri silebilir, yeni primary de onları göndermez; arşivde kalıcı boşluk oluşur.
+- **Boşluk oluştuysa** `pgbackrest verify` ve `info` bunu göstermez; segment numaralarına bakılır: `docker compose exec backup pgbackrest repo-ls --recurse archive/main/18-1`. Boşluktan sonrasına dönebilmek için hemen yeni bir tam yedek al: `docker compose exec backup pgbackrest --type=full backup`.
+
 ## Geri yükleme (taslak)
 
 - **Bozulan tek replika:** `patronictl reinit main nodeN`. O düğümün verisini siler; adı iki kez kontrol et.
