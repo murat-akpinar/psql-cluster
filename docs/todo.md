@@ -135,7 +135,7 @@ Rules:
   - Acceptance: with all three nodes gone, the cluster is rebuilt from only the repository and `.env`
   - Acceptance: the exact steps are in `docs/OPERASYON.md`
 
-- [ ] A permanently dead machine is replaced
+- [x] A permanently dead machine is replaced
   - Why: `ETCD_CLUSTER_STATE` is in the compose file but not in `.env.example` or the docs; a node that returns with an empty disk cannot join etcd by itself
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
@@ -149,6 +149,7 @@ Rules:
   - Agents: test-runner
   - Acceptance: during continuous writes all three nodes are updated with `update-node.sh`, no acknowledged row is lost
   - Acceptance: with one replica down the script stops without touching anything
+  - Acceptance: with an etcd member removed and not added again (`member list` shows two) the script stops too: `etcdctl endpoint health --cluster` asks only the listed members and returns 0 today, and restarting one of the two stops etcd
   - Acceptance: going back to the old tag works, also when PGDG no longer has the old package versions: `update-node.sh` always rebuilds, so the good image on disk is not used today
 
 - [ ] Adding an extension

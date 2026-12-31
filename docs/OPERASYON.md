@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "Yedek", "Geri yükleme" (tek replika dışında) ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında) ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -358,6 +358,7 @@ Sonra "Ayar değiştirmek" bölümündeki sırayla restart. Üç düğümde de `
 
 - **Bozulan tek replika:** `patronictl reinit main nodeN`. O düğümün verisini siler; adı iki kez kontrol et.
 - **Yanlış silme, yanlış güncelleme:** bütün küme geçmişteki bir ana döner → aşağıdaki adımlar.
+- **Bir ya da iki makine geri dönmeyecek:** "Ölen makineyi değiştirmek".
 - **Üç düğüm de gitti:** aynı adımlar, `RESTORE_TO=latest` ile.
 
 Geri yüklenen küme **yeni volume'larla** açılır; eskileri silinmez. Bunu yeni bir `COMPOSE_PROJECT_NAME` sağlar. Diskte ikinci bir kopya kadar yer olmalı.
@@ -472,6 +473,121 @@ RESTORE_TIMELINE=2 RESTORE_BACKUP=20261231-112104F_20261231-112147D RESTORE_TO=l
 | `backup timeline … is not in the history of target timeline …` | en yeni yedek başka çizgide: `RESTORE_TIMELINE`, gerekirse `RESTORE_BACKUP` ver |
 
 **`RESTORE_TO` unutulduysa** boş, yeni bir küme açılır; `backup-check` hata verir. Lab'da depo zarar görmedi. Üç düğümde `docker compose down`, yeni bir proje adı, baştan.
+
+## Ölen makineyi değiştirmek
+
+Makine ya da diski **bir daha dönmeyecekse**. Dönecekse hiçbir şey yapma, açılınca kendiliğinden katılır.
+
+- Yeni makine ölenin adını ve **aynı IP adresini** alır; adresler sertifikalarda ve üç `.env`'de yazılıdır.
+- **Eski makineyi bir daha ağa bağlama**, diskini sil. İki eski makine birlikte açılır ve yeni kümeyi göremezse kendi aralarında ayrı bir küme kurup yazma kabul edebilir. Diskte veri, sertifika anahtarı ve `.env` durur; silinemiyorsa fiziksel olarak imha et, garantiye gönderme.
+
+### Yeni makineyi hazırla
+
+1. Proje, saklanan `.env` (`NODE_NAME` ve `NODE_IP` bu düğümün), `certs/ca.crt` ve `certs/nodeN`: "Üretim: üç makine" bölümündeki gibi, sahiplik uid 999.
+2. `certs/nodeN`'in kopyası yoksa: `ca.key`'in saklandığı yerde, projenin içinde `.env`, `certs/ca.crt` ve `certs/ca.key` varken `scripts/init-secrets.sh`. Eksik sertifikaları aynı CA ile üretir; yalnızca `nodeN`'i taşı.
+3. `BACKUP_DIR`'i bağla. Henüz `docker compose up` çalıştırma.
+
+### Bir makine öldü
+
+Küme bu sırada çalışır ve yazma sürer. Örnekte ölen node3.
+
+1. Sağlam bir düğümde ölenin kimliğini bul (ilk sütun), çıkar, yeniden ekle:
+
+   ```bash
+   docker compose exec etcd etcdctl member list
+   docker compose exec etcd etcdctl member remove <kimlik>
+   docker compose exec etcd etcdctl member add node3 --peer-urls=https://<node3 IP>:2380
+   ```
+
+   **Çıkarmayı atlama:** atlanırsa etcd yine açılır ve sağlıklı görünür, ama verisini unutmuş bir üye eski kimliğiyle oy kullanır.
+2. Yeni makinede, değişkeni yalnızca bu komuta vererek (`.env`'ye yazma):
+
+   ```bash
+   ETCD_CLUSTER_STATE=existing docker compose up -d
+   ```
+
+   Verisini yedekten, yoksa primary'den kendisi kopyalar.
+3. Denetle. `member list` üç satır ve üçünde de `started` göstermeli; `healthy` ve `endpoint health` eksik üyeyi **görmez**. `healthy` üç düğümde de 0 dönmeli:
+
+   ```bash
+   docker compose exec etcd etcdctl member list
+   docker compose exec db cluster.py healthy
+   ```
+
+Lab koşullarında, küçük veriyle, sürekli yazarken primary öldürüldü: yeni düğüm 13 saniyede sağlıklıydı, onaylanan 1778 satırın hepsi duruyordu.
+
+### Katılma yarıda kaldıysa
+
+Yeni makinenin etcd'si bir kez açıldıysa diskinde eski üye kimliği kalır; üye yeniden eklenince `data-dir used by this member must be removed` deyip kapanır, değişkenler de okunmaz. Yeniden denemeden önce **yalnızca yeni makinede** etcd verisini sil:
+
+```bash
+docker compose rm -sf etcd
+docker volume ls -q | grep '_etcd$'     # bu makinenin etcd volume'unun adı
+docker volume rm <o ad>
+```
+
+Bir makine öldüyse sonra 1. adımdan (çıkar, ekle) yinele. Sağlam bir düğümde çalıştırma.
+
+### İki makine öldü
+
+etcd çoğunluğu yitirdiği için sağ kalan düğüm yazma kabul etmez. İkisinden biri geri gelebilecekse **onu bekle**: çoğunluk döner, aşağıdakilere gerek kalmaz. Örnekte sağ kalan node1.
+
+**Önce ikisinin de kapalı olduğunu makinelerin başında gör** (konsol, iLO, hipervizör, güç kablosu); kendiliğinden de açılmasınlar. node1'den ping yetmez: node1'in ağı kopmuşsa da görüntü aynıdır, öteki ikisi çalışmayı sürdürür. O durumda 2. adım ikinci bir küme kurar ve veriler ayrışır. Emin değilsen burada dur.
+
+1. **Hangi satırlar tehlikede?** Sağ kalan düğümde:
+
+   ```bash
+   docker compose exec etcd etcdctl get --consistency=s /service/main/sync --print-value-only
+   ```
+
+   | node1 | Kayıp |
+   |---|---|
+   | `leader` ya da `sync_standby`, **ve** ötekiler ölene kadar açık ve onlara bağlıydı | yok: onaylanan her satır bu düğümde |
+   | öteki her durum | son anda onaylanmış, bu düğüme ulaşmamış ve arşive girmemiş satırlar |
+
+   Bu kayıt node1'in kendi kopyasıdır, **eski olabilir**: node1 daha önce koptuysa ya da kapandıysa öteki ikisi onsuz yazmayı sürdürmüş, kayıt değişmemiştir. Ötekilerin ölüm saatinden önce kopma ya da yeniden başlama var mı, son işlem ne zaman, bak:
+
+   ```bash
+   docker compose logs etcd db | grep -E 'lost leader|lost TCP streaming|starting as' | tail -50
+   docker compose exec db psql -U postgres -Atc "SELECT pg_last_xact_replay_timestamp()"
+   ```
+
+   Ötekilerin ölüm saatinde kopma satırları **görünmeli**. Görünmüyorsa, daha önce kapanmamış bir kopma varsa, log o saate kadar gitmiyorsa, son işlem ölüm saatinden belirgin eskiyse ya da kayıt `sync_standby` derken sorgu boş dönüyorsa ikinci durumdasın. Yakın bir saat tek başına yetmez: kopuk düğüm de WAL'ı arşivden alır. (Eski primary'de sorgu boş döner; yalnızca log'a bak.) Kaybı kabul etmiyorsan 2. adıma **geçme**: kayıt eskiyse Patroni node1'i sormadan terfi ettirir.
+
+   İkinci durumda replikasyon yetişiyorduysa kayıp çoğunlukla çok küçüktür; bağlantı kopuksa arşivin gerisine, yani son 60 saniye kadarına çıkabilir. Arşiv de takılıysa daha fazladır. Denemede alım 4 saniye durdurulunca o 4 saniyenin 266 satırı kayboldu. Ölen iki makinenin birinin diski okunabiliyorsa önce onu kurtarmayı dene.
+2. etcd'yi tek üyeli yap. **Öteki iki makine kapalı değilse çalıştırma.** Geri alınamaz; ayarları ve yukarıdaki kaydı korur:
+
+   ```bash
+   docker compose stop db backup etcd
+   docker compose run -d --name etcd-tek -e ETCD_FORCE_NEW_CLUSTER=true etcd
+   docker exec etcd-tek etcdctl endpoint health     # "is healthy" diyene kadar yinele
+   docker exec etcd-tek etcdctl member list         # yalnızca node1
+   docker stop etcd-tek && docker rm etcd-tek
+   docker compose up -d
+   ```
+3. `patronictl list main`: ölen düğümler yarım dakika kadar daha görünür. Sonra node1 `Leader` olur; kendiliğinden olması kayıp olmadığını **kanıtlamaz**, ölçü 1. adımdır. Olmuyor ve `Replica` kalıyorsa 1. adımdaki ikinci durumdasın; Patroni satır kaybedebileceği için kendiliğinden terfi ettirmez. Elindeki son işlemin zamanına bak, kaybı kabul ediyorsan terfi ettir:
+
+   ```bash
+   docker compose exec db psql -U postgres -Atc "SELECT pg_last_xact_replay_timestamp()"
+   docker compose exec db patronictl failover main --candidate node1
+   ```
+
+   Okuma artık çalışır. Yazma, ikinci düğüm katılana kadar **bekler** (`docs/decisions/002-veri-kaybi.md`).
+4. node1'de ikinci makineyi ekle:
+
+   ```bash
+   docker compose exec etcd etcdctl member add node2 --peer-urls=https://<node2 IP>:2380
+   ```
+
+   Çıktıdaki `ETCD_INITIAL_CLUSTER` değerini node2'de aynen ver; verilmezse etcd `member count is unequal` deyip açılmaz:
+
+   ```bash
+   ETCD_CLUSTER_STATE=existing ETCD_INITIAL_CLUSTER='<çıktıdaki değer>' docker compose up -d
+   ```
+
+   Eklemeyle node2'nin açılması arasında etcd çoğunluğu yoktur, arayı uzatma. node2 açılamıyorsa önce node2'de "Katılma yarıda kaldıysa", sonra 2. adımdan yinele.
+5. `member list` node2'yi `started` gösterince ve `patronictl list main` node2'yi `Sync Standby`, `streaming` gösterince yazma sürer. Üçüncü makine için "Bir makine öldü" bölümündeki 1. adımın yalnızca `member add` satırını, sonra 2. ve 3. adımı uygula. Erken eklersen etcd `not enough started members` der; yeniden dene.
+6. Yeni yedeği gör: `docker compose exec backup cluster.py backup-check` → 0.
 
 ## Eklenti kurmak
 

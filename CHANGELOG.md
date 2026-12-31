@@ -19,6 +19,7 @@
 - Let HAProxy be turned off from .env
 - Add PgBouncer, which can be turned off from .env
 - Restore the cluster to a chosen moment or from the repository alone
+- Replace dead machines, also when only one is left
 
 ### Fixes
 

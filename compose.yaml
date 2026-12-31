@@ -49,7 +49,7 @@ services:
       - --advertise-client-urls=https://${NODE_IP}:2379
       - --listen-peer-urls=https://${NODE_IP}:2380
       - --initial-advertise-peer-urls=https://${NODE_IP}:2380
-      - --initial-cluster=node1=https://${NODE1_IP:?}:2380,node2=https://${NODE2_IP:?}:2380,node3=https://${NODE3_IP:?}:2380
+      - --initial-cluster=${ETCD_INITIAL_CLUSTER:-node1=https://${NODE1_IP:?}:2380,node2=https://${NODE2_IP:?}:2380,node3=https://${NODE3_IP:?}:2380}
       - --initial-cluster-token=psql-cluster
       - --initial-cluster-state=${ETCD_CLUSTER_STATE:-new}
       - --auto-compaction-retention=1h
