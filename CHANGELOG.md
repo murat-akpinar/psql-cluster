@@ -29,4 +29,8 @@
 - Project skeleton
 - Yerel geliştirme dosyaları git takibinden çıkar
 
+### Tests
+
+- Fail when a password can reach PostgreSQL's log
+
 

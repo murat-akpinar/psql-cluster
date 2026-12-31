@@ -142,6 +142,41 @@ def check_init_secrets():
         assert not (certs / "node3").exists(), "empty certificate directory left behind"
 
 
+NOT_LOGGED = {"log_statement": "none", "log_min_error_statement": "panic", "log_min_duration_statement": "-1",
+              "log_min_duration_sample": "-1", "log_transaction_sample_rate": "0"}
+
+
+# ponytail: reads line by line, so a statement split over lines is missed; join them if one appears.
+def logged_passwords(text):
+    """Lines that send a role's password while a setting of the server could still write the statement to its log."""
+    settings, found = "", []
+    shared = re.search("^NO_STATEMENT_LOG='(.*)'$", text, re.M)
+    for line in text.splitlines():
+        if line.startswith("SET "):
+            settings += line
+        if re.match(r"\s*(#|--)", line) or not re.search(r"\b(ROLE|USER)\b.*\bPASSWORD\b", line, re.I):
+            continue
+        active = settings + (shared.group(1) if shared and "$NO_STATEMENT_LOG" in line else "")
+        if not all(re.search(rf"\b{name} ?= ?'?{value}\b", active) for name, value in NOT_LOGGED.items()):
+            found.append(line.strip())
+    return found
+
+
+def check_passwords_not_logged():
+    source = pathlib.Path(__file__).resolve().parent.parent
+    statement = "ALTER ROLE app PASSWORD 'x'"
+    options = " ".join(f"-c {name}={value}" for name, value in NOT_LOGGED.items())
+    guarded = f"NO_STATEMENT_LOG='{options}'\nPGOPTIONS=$NO_STATEMENT_LOG psql -c \"{statement}\""
+    assert logged_passwords(guarded) == []
+    assert logged_passwords(guarded.replace("PGOPTIONS=$NO_STATEMENT_LOG ", ""))
+    for name, value in NOT_LOGGED.items():
+        assert logged_passwords(guarded.replace(f"-c {name}={value}", "")), f"{name} is not required"
+    files = [f for f in (*source.glob("scripts/*"), *source.glob("image/*"))
+             if f.is_file() and f != pathlib.Path(__file__).resolve()]
+    for file in files:
+        assert not logged_passwords(file.read_text()), f"{file.name}: the password can reach PostgreSQL's log"
+
+
 def enabled_services(**env):
     source = pathlib.Path(__file__).resolve().parent.parent
     inherited = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
@@ -219,6 +254,7 @@ def check_update_node():
     assert update_node("--force")[0] == 2
 
 
+check_passwords_not_logged()
 check_init_secrets()
 check_profiles()
 check_update_node()
