@@ -39,6 +39,7 @@
 - Lose no WAL when the primary changes while archiving is behind
 - Refuse an empty backup repository on a cluster that has archived before
 - Keep the clean backups when full backups are damaged
+- Let the database start after a reboot that follows a certificate renewal
 
 ### Maintenance
 

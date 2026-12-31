@@ -52,12 +52,14 @@ Düğüm sertifikaları 825 gün geçerlidir ve üçününki aynı gün biter; `
 
    ```bash
    sudo install -o 999 -g 999 -m 600 /root/new-certs/nodeN/node.key /root/new-certs/nodeN/node.crt certs/nodeN/
-   docker compose kill -s HUP db               # yeniden başlatmaz; en geç 10 saniyede yenisini sunar
-   docker compose kill -s HUP pgbouncer        # PgBouncer açıksa
+   docker compose exec db kill -HUP 1          # yeniden başlatmaz; en geç 10 saniyede yenisini sunar
+   docker compose exec pgbouncer kill -HUP 1   # PgBouncer açıksa
    sudo rm -r /root/new-certs
    ```
 
    Dizini `mv` ile **değiştirme**, dosyaları içine kopyala: container eski dizine bağlı kalır.
+
+   `docker compose kill -s HUP` **kullanma**: Docker bunu "elle durduruldu" sayar ve makine yeniden başlayınca o container açılmaz. Kullandıysan o düğümde `docker compose restart db pgbouncer`; makine yeniden başladıysa `docker compose up -d`.
 4. `monitor` üç düğümde de `certificates: resolved` yollamalı. Uyarı 5432, 8008 ve 6432 yeni sertifikayı **sunana** kadar sürer; gelmiyorsa satır hangi servisin eskide kaldığını yazar. Sonra `certs/eski`'yi sil.
 
 etcd dosyayı her bağlantıda yeniden okur, bir şey istemez. PostgreSQL, Patroni ve PgBouncer `HUP` ile geçer; denemede lider değişmedi, 5432 ve 6432'deki açık oturumlar kopmadı.
