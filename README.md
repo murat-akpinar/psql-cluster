@@ -48,6 +48,7 @@ HAProxy and PgBouncer run on every node, so any node's address works. Both can b
 | **Failover** | Patroni promotes the synchronous replica; etcd makes sure there is one primary. 26-34 seconds in the lab. |
 | **Backups** | Weekly full, daily differential, continuous WAL archive, AES-256, kept for about four weeks. |
 | **Restore drill** | Once a month a replica restores the last backup into a volume of its own, starts it and runs `pg_amcheck`. An alert comes when it fails or is overdue. |
+| **Backups a node can't delete** | The machine that holds the repository takes read-only snapshots of it (`scripts/snapshot-backup.sh`, Btrfs). A taken-over node can empty the repository, not the snapshots. |
 | **Alerts** | A failing archive, an old backup, a filling disk, a missing node, replication lag and more reach your phone through [ntfy](https://ntfy.sh). Set `NTFY_URL` in `.env`: [operations](docs/OPERASYON.md). |
 | **Updates** | `scripts/update-node.sh` updates one node and refuses to start if the cluster can't spare it. `--no-build` goes back to the old image. |
 | **Major upgrade check** | `scripts/update/check-upgrade.sh` lists what would stop or follow a PostgreSQL 14 to 18 `pg_upgrade`. Read-only. |

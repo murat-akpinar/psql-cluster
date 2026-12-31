@@ -50,3 +50,4 @@ Type: service, scripts
 - 011-izleme.md — her düğümde `monitor` servisi; uyarı ntfy'ye, nabız dışarıdaki bir servise
 - 012-uygulama-erisimi.md — uygulama başına sahip ve kullanıcı rolü; veritabanları herkese kapalı; HAProxy boşta 24 saat bekler
 - 013-tatbikat.md — `drill` servisi ayda bir son yedeği asenkron replikada geri yükler ve denetler
+- 014-silinemeyen-yedek.md — yedek diskinin makinesi depodan düğümlerin silemediği snapshot alır

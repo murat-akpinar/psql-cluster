@@ -29,7 +29,7 @@ for i in 1 2 3; do COMPOSE_ENV_FILES=.env,lab/common.env,lab/node$i.env docker c
 1. Bir makinede: `cp .env.example .env`, adresleri doldur, `scripts/init-secrets.sh`. `certs/` boş olmalı: betik var olan sertifikaları korur, lab'dan kalanlar üretimde çalışmaz.
 2. Projeyi üç makineye kopyala. Her birine yalnızca **kendi** `certs/nodeN` dizini ve `certs/ca.crt` gider; sahiplik korunmalı (`sudo tar -p`, uid 999).
 3. Her makinede `.env` içinde `NODE_NAME` ve `NODE_IP`'yi değiştir.
-4. `BACKUP_DIR`'i **başka bir makineden** bağla (NFS), uid 999 yazabilsin. Bağlanmadan önceki boş dizin root'un kalsın (`chmod 755`): disk bağlı değilken oraya kimse yazamaz.
+4. `BACKUP_DIR`'i **başka bir makineden** bağla (NFS), uid 999 yazabilsin. Bağlanmadan önceki boş dizin root'un kalsın (`chmod 755`): disk bağlı değilken oraya kimse yazamaz. Aynı makinede [silinemeyen snapshot'ları](#silinemeyen-ikinci-yedek) kur.
 5. Üçünde de saat eşitlemesi (chrony) açık olsun, sonra `docker compose up -d --build`. İlk kurulumda PostgreSQL ancak **üç etcd de** açılınca başlar; o ana kadar `db` log'unda `waiting on etcd` yazar.
 6. `certs/ca.key`'i, `certs/ca.crt`'yi ve `.env` kopyasını küme dışında, güvenli bir yerde sakla. `BACKUP_CIPHER_PASS` kaybolursa yedekler **açılamaz**.
 
@@ -465,6 +465,79 @@ docker compose logs drill
 | `WAL is missing: the replay ended at …` | arşivde boşluk var, ondan sonrasına dönülemez: hemen yeni tam yedek al, yinele |
 | `no room` | diskte yer aç |
 
+### Silinemeyen ikinci yedek
+
+Düğümler depoyu silebilir. Buna karşı **yedek diskinin makinesi** deponun salt okunur snapshot'ını 6 saatte bir alır, son 240'ını (60 gün) saklar (`docs/decisions/014-silinemeyen-yedek.md`). Snapshot aynı disktedir: diskin kaybına karşı korumaz. Depo için ayırdığın yerin üç katını ayır.
+
+Şunlar sağlanmazsa koruma yoktur:
+
+- Düğümlere yalnızca depo dizini açılır; üst dizin ve snapshot'lar açılmaz. NFS'te `root_squash` açık kalır (varsayılan), `no_root_squash` yazma.
+- `/srv/pgbackup` **ayrı bir dosya sistemidir** (kendi diski ya da bölümü) ve içinde yalnızca depo ile snapshot'lar durur. NFS paylaşılan dizini değil dosya sistemini korur: aynı Btrfs'teki `/home` ya da `/` da düğümlere açılmış sayılır.
+- Düğümlerde yedek makinesine giren SSH anahtarı ya da parola bulunmaz.
+
+**ZFS ya da NAS (TrueNAS, Synology):** cihazın kendi zamanlanmış snapshot'ını aynı aralık ve saklama süresiyle aç; yukarıdaki koşullar aynıdır. Denenmedi.
+
+**Btrfs:** yedek makinesinde, root olarak. Depo ayrı bir subvolume olmalı; var olan düz dizin sonradan snapshot'lanamaz.
+
+```bash
+btrfs subvolume create /srv/pgbackup/repo        # NFS ile yalnızca bu açılır
+chown 999:999 /srv/pgbackup/repo && chmod 750 /srv/pgbackup/repo
+mkdir -m 700 /srv/pgbackup/snapshots
+install -m 755 scripts/snapshot-backup.sh /usr/local/sbin/pgbackup-snapshot
+```
+
+`/etc/exports`, yalnızca üç düğümün adresiyle, sonra `exportfs -ra`:
+
+```
+/srv/pgbackup/repo 10.0.0.11(rw,sync,root_squash,no_subtree_check) 10.0.0.12(rw,sync,root_squash,no_subtree_check) 10.0.0.13(rw,sync,root_squash,no_subtree_check)
+```
+
+Snapshot'lar durursa haber gelsin diye `/etc/pgbackup-snapshot.env` dosyasına (`chmod 600`) `HEARTBEAT_URL=https://…` yaz: düğümlerinkinden ayrı bir adres, bekleme süresi 7 saat. Sonra iki birim:
+
+```ini
+# /etc/systemd/system/pgbackup-snapshot.service
+[Unit]
+Description=Read-only snapshot of the PostgreSQL backup repository
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/pgbackup-snapshot.env
+ExecStart=/usr/local/sbin/pgbackup-snapshot /srv/pgbackup/repo /srv/pgbackup/snapshots
+```
+
+```ini
+# /etc/systemd/system/pgbackup-snapshot.timer
+[Unit]
+Description=Snapshot of the PostgreSQL backup repository every 6 hours
+[Timer]
+OnCalendar=00/6:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+systemctl daemon-reload && systemctl enable --now pgbackup-snapshot.timer
+systemctl start pgbackup-snapshot && ls /srv/pgbackup/snapshots     # ilk yedekten sonra
+```
+
+`There is no finished backup in …` ilk yedekten önce beklenir. Sonradan çıkıyorsa depo boşaltılmıştır: hiçbir snapshot silinmez, aşağıya bak.
+
+`… is not the newest … check the clock`: makinenin saati geride ya da bir snapshot'ın adı gelecekten; hiçbiri silinmez ve nabız durur. Saati düzelt; adı gelecekte kalanı `mv` ile başka bir ada (`elle-…`) geçir, o artık kendiliğinden silinmez.
+
+#### Depo silindiyse
+
+1. Yedek makinesinde `systemctl stop pgbackup-snapshot.timer`. Düğümler ele geçirildiyse onları ağdan ayır; yenilerini kurarken `.env`'deki parolaları değiştir, `BACKUP_CIPHER_PASS` **aynı** kalsın, yoksa yedek açılmaz.
+2. Silmeden önceki bir snapshot'tan yazılabilir yeni depo çıkar. Anında olur ve snapshot'ı değiştirmez:
+
+   ```bash
+   btrfs subvolume snapshot /srv/pgbackup/snapshots/repo-20261231T180000Z /srv/pgbackup/repo-2
+   ```
+3. NFS ile eski depo yerine `repo-2`'yi aç, düğümlerde `BACKUP_DIR`'e onu bağla.
+4. [Geri yükleme](#geri-yükleme) adımları, "üç düğüm de gitti" gibi, `RESTORE_TO=latest` ile. **Veritabanı sağlamsa** geri yükleme gerekmez: düğümleri yeniden başlat ("Yedek diski bağlı değil", ikinci madde) ve hemen tam yedek al; snapshot ile o yedek arasındaki ana dönülemez.
+5. Birimdeki yolu `repo-2` yap, `systemctl daemon-reload`, zamanlayıcıyı yeniden başlat.
+
+Lab'da depo bir düğümden tamamen silindi, küme yalnızca snapshot ve `.env` ile 41 saniyede yeniden kuruldu (küçük veritabanı, NFS'siz).
+
 ### Yedek bozuk sayfa içeriyor
 
 `pgbackrest info` çıktısında `error(s) detected during backup`, `backup` log'unda `invalid page checksum found in file … at page …`: primary'nin diskinde bozuk bir sayfa var ve yedeğe de girdi. Böyle bir yedek geçerli sayılmaz.
@@ -550,6 +623,7 @@ Sonra "Ayar değiştirmek" bölümündeki sırayla restart. Üç düğümde de `
 - **Yanlış silme, yanlış güncelleme:** bütün küme geçmişteki bir ana döner → aşağıdaki adımlar.
 - **Bir ya da iki makine geri dönmeyecek:** "Ölen makineyi değiştirmek".
 - **Üç düğüm de gitti:** aynı adımlar, `RESTORE_TO=latest` ile.
+- **Depo da silindi ya da bozuldu:** önce [snapshot'tan yeni depo](#depo-silindiyse), sonra aynı adımlar.
 
 Geri yüklenen küme **yeni volume'larla** açılır; eskileri silinmez. Bunu yeni bir `COMPOSE_PROJECT_NAME` sağlar. Diskte ikinci bir kopya kadar yer olmalı.
 

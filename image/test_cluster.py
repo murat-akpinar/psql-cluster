@@ -180,6 +180,79 @@ def check_init_secrets():
         assert not (certs / "node3").exists(), "empty certificate directory left behind"
 
 
+def check_snapshot_backup():
+    """scripts/snapshot-backup.sh with a btrfs that copies, moves nothing and deletes only what it is told to."""
+    script = pathlib.Path(__file__).resolve().parent.parent / "scripts/snapshot-backup.sh"
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        repository, store = root / "repo", root / "snapshots"
+        manifest = repository / "backup/main/20261201-000000F/backup.manifest"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text("good")
+        # pgbackrest stanza-create writes this file before there is any backup.
+        (repository / "backup/main/backup.info").touch()
+        store.mkdir(mode=0o700)
+        executable(root / "btrfs", """#!/bin/sh
+[ -z "$BTRFS_FAILS" ] || exit 1
+case "$1 $2" in
+  "subvolume snapshot") [ "$3" = -r ] && cp -a "$4" "$5" ;;
+  "subvolume delete") rm -r "$3" ;;
+  *) exit 1 ;;
+esac
+""")
+        executable(root / "curl", f'#!/bin/sh\nfor last; do :; done\necho "$last" >> {root}/pings\n')
+
+        def snapshot(*arguments, **env):
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "HEARTBEAT_URL": "https://ping.example/1", **env}
+            return subprocess.run([script, *arguments], env=env, capture_output=True, text=True, timeout=30)
+
+        def names():
+            return sorted(f.name for f in store.iterdir())
+
+        def pings():
+            return len((root / "pings").read_text().split()) if (root / "pings").exists() else 0
+
+        old = [f"repo-2026120{day}T000000Z" for day in range(1, 5)]
+        for name in (*old, "by-hand", "repo-20261201T000000Z.keep"):
+            (store / name).mkdir()
+
+        done = snapshot(repository, store, "3")
+        assert done.returncode == 0, done.stderr
+        taken = [n for n in names() if re.fullmatch(r"repo-\d{8}T\d{6}Z", n)]
+        assert len(taken) == 3 and taken[:2] == old[2:], f"not the newest three: {taken}"
+        assert (store / taken[2] / "backup/main/20261201-000000F/backup.manifest").read_text() == "good"
+        assert {"by-hand", "repo-20261201T000000Z.keep"} <= set(names()), "deleted something it did not make"
+        assert pings() == 1
+
+        def nothing_done(done, message):
+            assert done.returncode != 0 and message in done.stderr, f"{message!r} expected: {done.stderr}"
+            assert names() == before and pings() == 1, f"{message}: snapshots or heartbeat changed"
+
+        before = names()
+        nothing_done(snapshot(repository, store, "1", BTRFS_FAILS="1"), "")
+        for wrong in ("0", "-1", "x", ""):
+            nothing_done(snapshot(repository, store, wrong), "Usage")
+        nothing_done(snapshot(repository), "Usage")
+        nothing_done(snapshot(repository, root / "missing", "1"), "missing")
+        (repository / "snapshots").mkdir(mode=0o700)
+        nothing_done(snapshot(repository, repository / "snapshots", "1"), "inside the repository")
+        store.chmod(0o755)
+        nothing_done(snapshot(repository, store, "1"), "chmod 700")
+        store.chmod(0o700)
+        manifest.unlink()
+        nothing_done(snapshot(repository, store, "1"), "no finished backup in")
+
+        manifest.write_text("good")
+        # Taken within the same second, the next one would get the same name.
+        shutil.rmtree(store / taken[2])
+        before = names()
+        (store / "repo-20990101T000000Z").mkdir()
+        late = snapshot(repository, store, "1")
+        assert late.returncode != 0 and "check the clock" in late.stderr, "a clock that is behind went unnoticed"
+        assert set(before) < set(names()) and len(names()) == len(before) + 2, "a snapshot was deleted by a wrong clock"
+        assert pings() == 1, "heartbeat sent although the clock is wrong"
+
+
 NOT_LOGGED = {"log_statement": "none", "log_min_error_statement": "panic", "log_min_duration_statement": "-1",
               "log_min_duration_sample": "-1", "log_transaction_sample_rate": "0"}
 
@@ -1422,7 +1495,9 @@ def check_drill_turns():
 
 def drill_process(drilled):
     """A drill by hand as a process of its own: its command and environment."""
-    code = "import sys, pathlib, drill; drill.HOME = pathlib.Path(sys.argv[1]); drill.main('now')"
+    # An empty disk: the result must not depend on how full this machine is.
+    code = ("import sys, pathlib, shutil, drill; drill.HOME = pathlib.Path(sys.argv[1]); "
+            "shutil.disk_usage = lambda path: shutil._ntuple_diskusage(2**40, 0, 2**40); drill.main('now')")
     env = {**os.environ, "PATH": f"{drilled.root}/bin:{os.environ['PATH']}", "NODE_NAME": "node3", "NODE_IP": "127.0.0.1",
            "PYTHONPATH": str(pathlib.Path(__file__).resolve().parent), "PYTHONDONTWRITEBYTECODE": "1",
            "PGBACKREST_REPO1_PATH": f"{drilled.root}/repo", "PGBACKREST_STANZA": "main"}
@@ -1651,4 +1726,5 @@ check_drill_stopped_twice()
 check_drill_interrupted(signal.SIGTERM)
 check_drill_interrupted(signal.SIGINT)
 check_create_app()
+check_snapshot_backup()
 print("ok")

@@ -224,7 +224,7 @@ Rules:
   - Acceptance: when a file in the repository is corrupted, `pgbackrest verify` or the drill catches it
   - Acceptance: it runs monthly; an alert comes when the last successful drill is older than 40 days
 
-- [ ] Decision on a second backup that cannot be deleted
+- [x] Decision on a second backup that cannot be deleted
   - Why: 004 says that whoever takes over a node can delete the backup too
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
@@ -237,6 +237,7 @@ Rules:
   - Acceptance: a primary whose network cable is pulled stops writing and a new one is promoted
   - Acceptance: the certificate renewal steps are tested and written down; the watchdog decision is made
   - Acceptance: the certificate alert of `image/monitor.py` stays until the services present the new certificate (5432, 8008), not only until the file is new
+  - Acceptance: the repository is a Btrfs subvolume shared over NFS (`docs/OPERASYON.md`, Silinemeyen ikinci yedek); `/srv/pgbackup` is a filesystem of its own; root on a node cannot delete or change a snapshot, the timer takes one, and a missed heartbeat raises the alarm
 
 - [ ] Stability under load
   - Why: etcd and PostgreSQL share a disk; a slowing disk can start a needless failover
