@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "Ayar değiştirmek", "Log ve sorgu istatistikleri" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "Ayar değiştirmek", "Log ve sorgu istatistikleri" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -10,8 +10,8 @@ Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 |---|---|---|
 | 5000 | HAProxy → primary (okuma/yazma) | istemciler |
 | 5001 | HAProxy → replikalar (yalnızca okuma, biraz geriden gelebilir) | istemciler |
-| 5432 | PostgreSQL | düğümler |
-| 8008 | Patroni REST | düğümler |
+| 5432 | PostgreSQL | düğümler; HAProxy kapalıysa load balancer ya da istemciler |
+| 8008 | Patroni REST | düğümler; HAProxy kapalıysa load balancer |
 | 2379, 2380 | etcd | düğümler |
 
 Host ağı kullanıldığı için bunları host'un güvenlik duvarı (ufw, firewalld) süzer.
@@ -57,7 +57,7 @@ Primary düğümde; kurulumdan ve erişim ayarı değiştikten sonra:
 scripts/check-access.sh
 ```
 
-Üç düğümde TLS'siz bağlantının, ağdan `postgres`'in, sertifikasız etcd'nin ve sertifikasız Patroni POST'un reddedildiğini, üç HAProxy'den `sslmode=verify-full` ile yazılabildiğini dener. `access_check` adlı geçici bir rol ve veritabanı açar, sonunda siler. Lab'da başına `COMPOSE_ENV_FILES=…` gelir.
+Üç düğümde TLS'siz bağlantının, ağdan `postgres`'in, sertifikasız etcd'nin ve sertifikasız Patroni POST'un reddedildiğini, üç HAProxy'den ve doğrudan 5432'den `sslmode=verify-full` ile yazılabildiğini, `8008/primary` ve `8008/replica`'nın doğru düğümde 200 döndüğünü dener. HAProxy `COMPOSE_PROFILES`'ta yoksa 5000 ve 5001'in kurallarını atladığını yazar, yalnızca kapalı olduklarına bakar. `access_check` adlı geçici bir rol ve veritabanı açar, sonunda siler. Lab'da başına `COMPOSE_ENV_FILES=…` gelir.
 
 - Denemeler düğüm adresinden çıkar; yalnızca ayrı bir `CLIENT_CIDR` için gevşetilmiş bir satırı göremez.
 - Yarıda öldürülürse rol ve veritabanı kalabilir, sonraki çalıştırma "already exists" deyip durur. İçinde yalnızca `written` tablosu olduğunu gördükten sonra primary'de `DROP DATABASE access_check;` ve `DROP ROLE access_check;`.
@@ -70,11 +70,57 @@ Yalnızca lab'da (`pg1`, `pg2`, `pg3`); primary'yi öldürür, replikaları durd
 scripts/check-failover.sh   # 1-1,5 dakika
 ```
 
-HAProxy üzerinden sürekli yazarken üç şeyi dener: primary öldürülünce onaylanan her satır yeni primary'de mi, eski primary `pg_rewind` ile replika olarak dönüyor mu, iki replika da kapalıyken yazma bekleyip biri dönünce sürüyor mu. `failover_check` adlı geçici bir rol ve veritabanı açar, sonunda siler.
+HAProxy açık olmalı; üzerinden sürekli yazarken üç şeyi dener: primary öldürülünce onaylanan her satır yeni primary'de mi, eski primary `pg_rewind` ile replika olarak dönüyor mu, iki replika da kapalıyken yazma bekleyip biri dönünce sürüyor mu. `failover_check` adlı geçici bir rol ve veritabanı açar, sonunda siler.
 
 - Devralma lab'da 26-34 saniye sürdü; bu sürede yazma durur. Süreyi `ttl: 30` belirler: ölen primary'nin kilidi en geç 30 saniyede düşer.
 - Öldürülen konteyner kendiliğinden kalkmaz (`docker kill` elle durdurma sayılır): `docker start pgN-db-1`.
 - Ctrl-C ve hata sonrası düğümleri kendisi açar, rolü ve veritabanını siler. `kill -9` ile öldürülürse kalabilirler: üç düğümde `docker start pgN-db-1`; veritabanında yalnızca `written` ve `acked` tabloları olduğunu gördükten sonra primary'de `DROP DATABASE failover_check;` ve `DROP ROLE failover_check;`.
+
+## HAProxy'yi açıp kapatmak
+
+`.env`'deki `COMPOSE_PROFILES` belirler, varsayılan `haproxy`. Satır üç düğümde aynı olmalı. Küme HAProxy'ye bağlı değildir, veritabanı yeniden başlamaz.
+
+**Kapatmak.** Önce istemcileri load balancer'a ya da aşağıdaki doğrudan bağlantıya geçir: 5000 ve 5001'deki açık bağlantılar kopar. Sonra her düğümde `.env`'de `COMPOSE_PROFILES=` yap ve:
+
+```bash
+docker compose rm -sf haproxy
+```
+
+`docker compose up -d` ve `down`, listeden çıkarılan ama çalışan HAProxy'yi durdurmaz; bu komut atlanırsa eski sürümüyle çalışmaya devam eder.
+
+**Açmak.** Her düğümde `COMPOSE_PROFILES=haproxy` yap ve `docker compose up -d haproxy`. Servis adı olmadan çalıştırılırsa, imaj ya da ayar değişmişse veritabanı da yeniden başlar.
+
+**Eski `.env`.** `COMPOSE_PROFILES` satırı yoksa HAProxy kapalı sayılır: yeni kurulumda başlamaz, çalışıyorsa `scripts/update-node.sh` durup bunu söyler. `compose.yaml`'ın bu sürümünü alınca her düğümde bir kez:
+
+```bash
+grep -q '^COMPOSE_PROFILES=' .env || printf '\nCOMPOSE_PROFILES=haproxy\n' >> .env
+```
+
+### HAProxy yerine load balancer
+
+| Ayar | Değer |
+|---|---|
+| Hedef | üç düğümün `5432`'si, TCP geçişi; TLS load balancer'da açılmaz |
+| Sağlık kontrolü (yazma) | HTTPS `GET /primary`, port `8008`, beklenen 200 |
+| Sağlık kontrolü (okuma) | HTTPS `GET /replica?lag=16MB`, port `8008`, beklenen 200 |
+| Kontrol sertifikası | `certs/ca.crt` ile doğrulanır; istemci sertifikası ve parola gerekmez |
+| Sıklık | 3 saniyede bir, 2 hatada düşür, 2 başarıda geri al |
+| Düğüm düşünce | açık bağlantılarını kes |
+| Boşta bekleme süresi | 30 dakika |
+
+- **Yalnızca portun açık olduğuna bakan kontrol yetmez:** replikaların da 5432'si açıktır, yazmalar oraya gider.
+- Load balancer'ın düğümlere bağlandığı adres `CLIENT_CIDR` içinde olmalı; aralığı gerekenden geniş tutma. Güvenlik duvarında `5432` ve `8008` düğümlere açık kalır, ek olarak yalnızca o adrese açılır; düğümlere kapanırsa replikasyon ve yazmalar durur.
+- **İstemcileri load balancer süzmeli:** düğümler istemcinin değil load balancer'ın adresini görür; `CLIENT_CIDR` ve düğümün güvenlik duvarı arkasındaki istemciyi ayırt edemez. Veritabanı portuna kimlerin bağlanabileceğini load balancer'da sınırla.
+- İstemcinin yazdığı her ad sertifikada olmalı: ilk kurulumdan önce `CERT_EXTRA_SAN=DNS:db.example.com,DNS:node1,DNS:node2,DNS:node3`. Tek bir `DNS:` adı eklenince `node1` gibi adlar da listede yoksa reddedilir; IP adresleri hep vardır. `scripts/init-secrets.sh` var olan sertifikaya ad eklemez.
+- Tablo `haproxy/haproxy.cfg`'deki değerlerdir; başka bir load balancer'la denenmedi.
+
+### Load balancer da yoksa
+
+libpq kullanan istemci primary'yi kendisi bulur; adresi `CLIENT_CIDR` içinde olmalı:
+
+```
+host=node1,node2,node3 port=5432 target_session_attrs=read-write dbname=uygulama user=uygulama sslmode=verify-full sslrootcert=ca.crt
+```
 
 ## Ayar değiştirmek
 

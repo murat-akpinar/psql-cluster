@@ -125,6 +125,7 @@ services:
 
   haproxy:
     <<: *service
+    profiles: [haproxy]
     image: haproxy:3.4.11-alpine
     environment:
       NODE_IP: ${NODE_IP}

@@ -96,5 +96,24 @@ def check_init_secrets():
         assert not (certs / "node3").exists(), "empty certificate directory left behind"
 
 
+def enabled_services(**env):
+    source = pathlib.Path(__file__).resolve().parent.parent
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
+    # Compose stops on the empty secrets of .env.example, and with --no-interpolate it ignores the profiles.
+    secrets = dict.fromkeys(("POSTGRES_PASSWORD", "REPLICATION_PASSWORD", "REWIND_PASSWORD",
+                             "PATRONI_API_PASSWORD", "BACKUP_CIPHER_PASS"), "unused")
+    command = ["docker", "compose", "--env-file", ".env.example", "config", "--services"]
+    return set(subprocess.run(command, cwd=source, env={**inherited, **secrets, **env}, check=True,
+                              capture_output=True, text=True, timeout=30).stdout.split())
+
+
+def check_profiles():
+    always = {"etcd", "db", "backup"}
+    assert enabled_services() == always | {"haproxy"}, "HAProxy must be on with .env.example"
+    off = enabled_services(COMPOSE_PROFILES="")
+    assert off == always, f"without the haproxy profile: {sorted(off)}"
+
+
 check_init_secrets()
+check_profiles()
 print("ok")

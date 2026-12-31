@@ -51,10 +51,10 @@ drop_all() {
 }
 
 check_node() {
-  local ip=$1 port user
+  local ip=$1 port user primary=503 replica=200
   local login="host=$ip dbname=$ROLE user=$ROLE"
   local no_tls='no pg_hba.conf entry .*no encryption'
-  for port in 5432 5000 5001; do
+  for port in "${client_ports[@]}"; do
     expect "$ip:$port without TLS" "$no_tls" \
       "$(sql "$password" "$login port=$port sslmode=disable" 'SELECT 1')"
     expect "$ip:$port superuser" 'pg_hba.conf rejects connection .*user "postgres"' \
@@ -67,8 +67,21 @@ check_node() {
         "$(sql unused "host=$ip port=$port user=$user sslmode=disable" 'SELECT 1')"
     done
   done
-  expect "$ip:5000 write with verify-full" "^$ip\$" \
-    "$(sql "$password" "$login port=5000 sslmode=verify-full" "INSERT INTO written VALUES ('$ip') RETURNING node")"
+  if [ "$WITH_HAPROXY" = on ]; then
+    expect "$ip:5000 write with verify-full" "^$ip\$" \
+      "$(sql "$password" "$login port=5000 sslmode=verify-full" "INSERT INTO written VALUES ('$ip') RETURNING node")"
+  else
+    # Compose leaves a running HAProxy alone when its profile is removed, and it would hide client addresses from pg_hba.
+    # A firewall between the nodes may drop or reject instead of refusing.
+    for port in 5000 5001; do
+      expect "$ip:$port closed (if not: docker compose rm -sf haproxy)" 'Connection refused|timeout expired|No route to host' \
+        "$(sql unused "host=$ip port=$port dbname=postgres user=postgres sslmode=verify-full" 'SELECT 1')"
+    done
+  fi
+  # A load balancer in place of HAProxy finds the primary by these two.
+  if [ "$ip" = "$NODE_IP" ]; then primary=200 replica=503; fi
+  expect "$ip:8008/primary" "^$primary\$" "$(request "$ip" 8008 GET /primary)"
+  expect "$ip:8008/replica" "^$replica\$" "$(request "$ip" 8008 GET /replica)"
   for port in 2379 2380; do
     expect "$ip:$port etcd without certificate" 'certificate required' "$(request "$ip" "$port" GET /version)"
     expect "$ip:$port etcd with certificate" '^200$' \
@@ -92,6 +105,15 @@ main() {
   trap drop_all EXIT
   PGPASSWORD=$password query "host=$NODE_IP dbname=$ROLE user=$ROLE sslmode=verify-full sslrootcert=$CA" \
     -qc 'CREATE TABLE written (node text)'
+  client_ports=(5432)
+  if [ "$WITH_HAPROXY" = on ]; then
+    client_ports+=(5000 5001)
+  else
+    echo "skip  access rules on 5000 and 5001: haproxy is not in COMPOSE_PROFILES"
+  fi
+  expect "5432 write with target_session_attrs" '^direct$' \
+    "$(sql "$password" "host=$NODE1_IP,$NODE2_IP,$NODE3_IP port=5432 dbname=$ROLE user=$ROLE target_session_attrs=read-write sslmode=verify-full" \
+      "INSERT INTO written VALUES ('direct') RETURNING node")"
   local ip
   for ip in "$NODE1_IP" "$NODE2_IP" "$NODE3_IP"; do check_node "$ip"; done
   [ "$failed" -eq 0 ] || { echo "Access rules are NOT as expected." >&2; exit 1; }
@@ -103,5 +125,9 @@ if [ -n "${PATRONICTL_CONFIG_FILE:-}" ]; then
   main
 else
   cd "$(dirname "$0")/.."
-  exec docker compose exec -T db bash -s < scripts/check-access.sh
+  # From the settings, not from an open port: an HAProxy that should run but is down must fail the check.
+  services=$(docker compose config --services)
+  haproxy=off
+  if grep -qx haproxy <<< "$services"; then haproxy=on; fi
+  exec docker compose exec -T -e WITH_HAPROXY="$haproxy" db bash -s < scripts/check-access.sh
 fi

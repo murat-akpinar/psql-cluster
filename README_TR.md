@@ -39,7 +39,8 @@ flowchart TD
     N1 -->|yedek + WAL| B[("pgBackRest deposu<br/>başka bir makinede")]
 ```
 
-HAProxy her düğümde çalışır; hangi düğümün adresi verilirse verilsin bağlanılır.
+HAProxy her düğümde çalışır; hangi düğümün adresi verilirse verilsin bağlanılır. Load balancer'ınız varsa
+[kapatılabilir](#servisler).
 
 | | |
 |---|---|
@@ -83,25 +84,32 @@ host=node1,node2,node3 port=5000 dbname=app user=app sslmode=verify-full sslroot
 | Servis | Bugün | Kapatılabilir mi |
 |---|---|---|
 | PostgreSQL + Patroni, etcd, yedek | açık | hayır, küme bunlara dayanır |
-| HAProxy | hep açık | **planlandı**: load balancer'ı zaten olanlar için |
+| HAProxy | varsayılan açık | evet, load balancer'ı zaten olanlar için |
 | PgBouncer | henüz yok | **planlandı**: varsayılan açık gelecek |
 
 > [!NOTE]
-> Aşağıdaki anahtar **henüz çalışmıyor**; ikisi de [docs/todo.md](docs/todo.md)'deki sıradaki işler.
+> PgBouncer **henüz çalışmıyor**; [docs/todo.md](docs/todo.md)'deki sıradaki iş.
 
-Her düğümün `.env` dosyasında tek satır olacak, `docker compose up -d` ile uygulanacak:
+`.env` dosyasında tek satır, her düğümde aynı:
 
 ```bash
-COMPOSE_PROFILES=haproxy,pgbouncer   # ikisi de açık (varsayılan)
-COMPOSE_PROFILES=haproxy             # bağlantı havuzu yok
-COMPOSE_PROFILES=pgbouncer           # kendi load balancer'ınız; PgBouncer'ın hedefi .env'de verilir
-COMPOSE_PROFILES=                    # ikisi de kapalı
+COMPOSE_PROFILES=haproxy   # açık (varsayılan)
+COMPOSE_PROFILES=          # kapalı
 ```
+
+Sonra her düğümde:
+
+```bash
+docker compose up -d haproxy    # açtıktan sonra
+docker compose rm -sf haproxy   # kapattıktan sonra; tek başına "up -d" onu çalışır bırakır
+```
+
+Bu anahtardan önceki bir `.env`'de satır yoktur, bu da kapalı demektir: `COMPOSE_PROFILES=haproxy` ekleyin.
 
 - **HAProxy kapalıyken** load balancer'ınız yalnızca portun açık olduğuna değil, `https://<düğüm>:8008/primary`
   adresine bakmalı; yoksa yazmalar replikaya gider. Load balancer da yoksa libpq istemcileri üç düğümü `5432`
-  portuyla ve `target_session_attrs=read-write` ile yazar.
-- **PgBouncer açıkken** havuz transaction düzeyindedir. Migration, `pg_dump`, `LISTEN/NOTIFY`, oturum düzeyinde
+  portuyla ve `target_session_attrs=read-write` ile yazar. Load balancer ayarları: [operasyon](docs/OPERASYON.md).
+- **PgBouncer açıkken** (planlandı) havuz transaction düzeyindedir. Migration, `pg_dump`, `LISTEN/NOTIFY`, oturum düzeyinde
   `SET` ve advisory lock `5000` portunda kalır.
 
 ### PostgreSQL ayarları

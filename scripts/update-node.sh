@@ -16,9 +16,16 @@ wait_healthy() {
   exit 1
 }
 
+services=$(docker compose config --services)
+running=$(docker compose ps -q haproxy)
+if [ -n "$running" ] && ! grep -qx haproxy <<< "$services"; then
+  echo "HAProxy is running but haproxy is not in COMPOSE_PROFILES, so it would not be updated. Add it in .env, or remove the container: docker compose rm -sf haproxy" >&2
+  exit 1
+fi
+
 echo "1/5 build"
 docker compose build --pull
-docker compose pull haproxy
+docker compose pull --ignore-buildable
 
 echo "2/5 checks: cluster, etcd, backup"
 in_db cluster.py healthy

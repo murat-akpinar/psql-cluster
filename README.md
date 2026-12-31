@@ -39,7 +39,7 @@ flowchart TD
     N1 -->|backup + WAL| B[("pgBackRest repository<br/>on another machine")]
 ```
 
-HAProxy runs on every node, so any node's address works.
+HAProxy runs on every node, so any node's address works. It can be [turned off](#services) if you have a load balancer.
 
 | | |
 |---|---|
@@ -83,25 +83,32 @@ host=node1,node2,node3 port=5000 dbname=app user=app sslmode=verify-full sslroot
 | Service | Today | Can be turned off |
 |---|---|---|
 | PostgreSQL + Patroni, etcd, backup | on | no, the cluster depends on them |
-| HAProxy | always on | **planned**: for sites that already have a load balancer |
+| HAProxy | on by default | yes, for sites that already have a load balancer |
 | PgBouncer | not included yet | **planned**: on by default |
 
 > [!NOTE]
-> The switch below **does not work yet**; both are the next tasks in [docs/todo.md](docs/todo.md).
+> PgBouncer **does not work yet**; it is the next task in [docs/todo.md](docs/todo.md).
 
-It will be one line in each node's `.env`, applied with `docker compose up -d`:
+One line in `.env`, the same on every node:
 
 ```bash
-COMPOSE_PROFILES=haproxy,pgbouncer   # both on (default)
-COMPOSE_PROFILES=haproxy             # no connection pool
-COMPOSE_PROFILES=pgbouncer           # own load balancer; PgBouncer's target is set in .env
-COMPOSE_PROFILES=                    # neither
+COMPOSE_PROFILES=haproxy   # on (default)
+COMPOSE_PROFILES=          # off
 ```
+
+Then, on each node:
+
+```bash
+docker compose up -d haproxy    # after turning it on
+docker compose rm -sf haproxy   # after turning it off; "up -d" alone leaves it running
+```
+
+An `.env` from before this switch has no such line, which means off: add `COMPOSE_PROFILES=haproxy` to it.
 
 - **Without HAProxy**, your load balancer must check `https://<node>:8008/primary`, not just an open port, or
   writes reach a replica. With no load balancer, libpq clients list all three nodes on port `5432` with
-  `target_session_attrs=read-write`.
-- **With PgBouncer**, pooling is per transaction. Migrations, `pg_dump`, `LISTEN/NOTIFY`, session-level `SET`
+  `target_session_attrs=read-write`. Load balancer settings: [operations](docs/OPERASYON.md).
+- **With PgBouncer** (planned), pooling is per transaction. Migrations, `pg_dump`, `LISTEN/NOTIFY`, session-level `SET`
   and advisory locks stay on port `5000`.
 
 ### PostgreSQL settings

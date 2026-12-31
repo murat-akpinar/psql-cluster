@@ -148,6 +148,8 @@ case "${1:-}" in
   --yes) assume_yes=yes ;;
   *) echo "Usage: $0 [--yes]" >&2; exit 2 ;;
 esac
+services=$(node 1 config --services)
+grep -qx haproxy <<< "$services" || fail "this check writes through HAProxy: add haproxy to COMPOSE_PROFILES"
 for n in 1 2 3; do healthy "$n"; done
 find_leader || fail "no leader"
 confirm "Kill the primary (pg$leader) and stop both replicas of the lab cluster pg1, pg2, pg3? Writes stop meanwhile." ||

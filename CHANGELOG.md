@@ -16,6 +16,7 @@
 - Erişim kurallarını deneyen betik
 - Add a lab script that proves failover loses no data
 - Log slow queries and load pg_stat_statements from the first setup
+- Let HAProxy be turned off from .env
 
 ### Fixes
 

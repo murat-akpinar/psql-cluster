@@ -42,7 +42,7 @@ Rules:
   - Acceptance: sorting with `COLLATE "tr-x-icu"` is correct for ç, ğ, ı, ö, ş, ü; `docs/OPERASYON.md` says that the default C.UTF-8 does not do this, and when it is needed
   - Acceptance: a short table of `shared_buffers`, `effective_cache_size`, `max_wal_size`, `random_page_cost` by RAM and disk is in `docs/OPERASYON.md`
 
-- [ ] HAProxy can be turned off from `.env`
+- [x] HAProxy can be turned off from `.env`
   - Uses: `docs/decisions/006-haproxy-istege-bagli.md`; `scripts/check-access.sh`, `scripts/update-node.sh`
   - Produces: the `haproxy` compose profile, `COMPOSE_PROFILES` in `.env.example`
   - Run: opus/high
