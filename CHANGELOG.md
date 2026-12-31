@@ -10,6 +10,7 @@
 - Translate the task list to English
 - Bring the major upgrade rehearsal into v1 scope
 - Redesign the READMEs and explain what can be turned on and off
+- Record the load test and keep etcd on the disk of PostgreSQL
 
 ### Features
 

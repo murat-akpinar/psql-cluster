@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab", "Bağlanmak", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "İzleme ve uyarı", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında), "Güncelleme" ve "Türkçe sıralama" bölümleri lab'da; "Üretim: üç makine", "Sertifikaları yenilemek" ve "Silinemeyen ikinci yedek" (Btrfs) üç düğüm ve bir yedek makinesinden oluşan sanal makinelerde (Debian 13) çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Bağlanmak", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "İzleme ve uyarı", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında), "Güncelleme" ve "Türkçe sıralama" bölümleri lab'da; "Üretim: üç makine", "Sertifikaları yenilemek", "Yük altında ölçüm" ve "Silinemeyen ikinci yedek" (Btrfs) üç düğüm ve bir yedek makinesinden oluşan sanal makinelerde (Debian 13) çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -272,9 +272,42 @@ Kurulum `shared_buffers: 256MB` ile gelir; bu lab içindir. İlk veri girmeden �
 patronictl edit-config main --pg shared_buffers=4GB --pg effective_cache_size=12GB --pg max_wal_size=8GB --pg random_page_cost=1.1
 ```
 
-- Bunlar başlangıç değeridir, bu kümede yük altında ölçülmedi. Yalnızca `shared_buffers` restart ister.
+- Bunlar başlangıç değeridir; bu kümede denenmedi, [yük altındaki ölçüm](#yük-altında-ölçüm) kurulumla gelen ayarlarla yapıldı. Yalnızca `shared_buffers` restart ister.
 - Ayar üç düğüme birden gider: RAM'i en az olan makineye göre seç.
 - `max_wal_size` kadar disk boş kalmalı. Log'da sık sık `checkpoint starting: wal` görünüyorsa artır.
+
+### Yük altında ölçüm
+
+2027-01-01, üç sanal makine (2 çekirdek, 1,5 GB RAM), kurulumla gelen ayarlar, 3,7 GB `pgbench` verisi, 16 istemci, 5000 portundan. Bütün makineler tek bir NVMe'yi ve başka işlerle dolu bir bilgisayarı (12 çekirdekte yük 15-50) paylaşıyordu: sayılar bu donanımın **alt sınırıdır**, kendi makinende yeniden ölç.
+
+**Bir saat, aynı anda 10 dakikada bir tam yedek:**
+
+| Ölçülen | Sonuç |
+|---|---|
+| Lider | değişmedi, senkron replika da aynı kaldı |
+| İşlem | 942.440, hata yok; ortalama 262 TPS (dakikalık en az 80, en çok 613) |
+| Gecikme | p50 33 ms, p95 184 ms, p99 359 ms, en uzun 4,8 s (işlemlerin beşte biri örneklendi) |
+| WAL arşivi | en çok 2 segment bekledi, en uzunu 7 saniye |
+| Tam yedek (3,7 GB) | 6 yedek, 39-122 saniye |
+| Replika gecikmesi | anlık en çok 81 MB, kendiliğinden kapandı |
+
+**Senkron replikasyonun bedeli:** aynı yük, sırayla `synchronous_commit=on` ve yalnızca o oturumda `local`:
+
+| İstemci | Senkron | Yalnızca yerel | Fark |
+|---|---|---|---|
+| 16 (9 çift tur) | 264 TPS, p95 113-341 ms | 304 TPS, p95 105-235 ms | yaklaşık %13 |
+| 1 (6 çift tur) | 44 TPS, p95 36-164 ms | 68 TPS, p95 16-112 ms | yaklaşık üçte bir |
+
+Turlar arasındaki oynama farkın kendisinden büyüktü (16 istemcide yerel onay 182-488 TPS verdi, bazı turlarda senkron öndeydi): farkı kesin değer değil, büyüklük mertebesi say. Uygulamada `local` kullanma: onaylanan satır devralmada kaybolabilir (`docs/decisions/002`).
+
+etcd'nin aynı diskte kalma kararı ve disk ölçümü: `docs/decisions/016-etcd-diski.md`. **Dönen diskte ya da ağ diskinde kuracaksan** veri girmeden önce dene; `deneme` adlı veritabanını ve rolünü [Bağlanmak](#bağlanmak) bölümündeki gibi aç, ölçekte 1 birim yaklaşık 15 MB'tır, toplamı RAM'in iki katını geçsin:
+
+```bash
+pgbench -i -s 250 "$DB"                              # DB: 5000 portuna giden bağlantı metni, deneme_owner ile
+pgbench -n -c 16 -j 4 -T 3600 -P 60 "$DB"
+docker compose exec backup pgbackrest --type=full backup    # bu sırada, primary'de
+patronictl history main                              # deneme sırasında yeni satır çıkmamalı
+```
 
 ### Önceden kurulmuş kümeye eklemek
 

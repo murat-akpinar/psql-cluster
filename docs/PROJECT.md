@@ -52,3 +52,4 @@ Type: service, scripts
 - 013-tatbikat.md — `drill` servisi ayda bir son yedeği asenkron replikada geri yükler ve denetler
 - 014-silinemeyen-yedek.md — yedek diskinin makinesi depodan düğümlerin silemediği snapshot alır
 - 015-watchdog.md — watchdog yok; donan ya da ağı kopan primary üç sanal makinede denendi
+- 016-etcd-diski.md — etcd PostgreSQL ile aynı diskte; bir saatlik yükte lider değişmedi

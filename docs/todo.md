@@ -239,13 +239,20 @@ Rules:
   - Acceptance: the certificate alert of `image/monitor.py` stays until the services present the new certificate (5432, 8008), not only until the file is new
   - Acceptance: the repository is a Btrfs subvolume shared over NFS (`docs/OPERASYON.md`, Silinemeyen ikinci yedek); `/srv/pgbackup` is a filesystem of its own; root on a node cannot delete or change a snapshot, the timer takes one, and a missed heartbeat raises the alarm
 
-- [ ] Stability under load
+- [x] Stability under load
   - Uses: the VMs in `~/POC/psql-cluster` (`tofu apply` starts them; the project is in `/opt/psql-cluster` on each node; shut the nodes down before `psql-backup`, a node waits for its NFS mount)
   - Why: etcd and PostgreSQL share a disk; a slowing disk can start a needless failover
   - Run: opus/high
   - Agents: test-runner
   - Acceptance: on the VMs, one hour of `pgbench` with data larger than RAM and a full backup at the same time → the leader does not change and WAL archiving does not fall behind
   - Acceptance: TPS and p95 latency are written down together with the cost of synchronous replication; whether etcd needs its own disk is decided
+
+- [ ] The certificate check of `monitor` leaves no errors in the log of `db`
+  - Why: it closes the TLS connection without a request, so once a minute Patroni logs a traceback (`no attribute 'requestline'`) and PostgreSQL an `SSL error: unexpected eof` on every node; real errors get lost in it (seen in the load test, 2027-01-01)
+  - Uses: `image/monitor.py` (`served_certificates`)
+  - Run: sonnet/medium
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: in the lab, five minutes of the `db` log have neither line; the alert for a service that still presents the old certificate works as before
 
 - [ ] The CA can be replaced
   - Why: `docs/OPERASYON.md` renews only the node certificates; a stolen `ca.key` opens etcd, and a new CA today means every node and client at once
