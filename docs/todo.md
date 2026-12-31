@@ -32,7 +32,7 @@ Rules:
   - Acceptance: writes wait while both replicas are down and continue when one is back
   - Acceptance: the old primary returns as a replica by `pg_rewind`
 
-- [ ] Settings to fix before the first data goes in
+- [x] Settings to fix before the first data goes in
   - Why: `bootstrap.dcs` and `initdb` are read only at the first setup; changing them later needs a restart or reloading the data
   - Run: opus/high
   - Agents: test-runner
@@ -90,6 +90,16 @@ Rules:
   - Acceptance: a new replica is built from the backup
   - Acceptance: after a failover the new primary takes the next backup
   - Acceptance: on a new cluster the first backup starts within 2 minutes after PostgreSQL is up (now `backup_loop` fails before the database is up and waits 10 minutes; WAL archiving fails during that time too)
+
+- [ ] WAL archiving does not get stuck after a failover
+  - Why: seen in the lab on 2026-12-31. After several failovers node1 held `.ready` files for old timelines (`000000040000000000000014`, `000000050000000000000014`); from its next restart as primary, `archive-push` failed on the first one with error 045 (already in the archive with a different checksum) and nothing newer was archived. Until it is fixed there is no point-in-time recovery for new data and `pg_wal` grows
+  - Uses: `scripts/check-failover.sh`; the lab is left in this state, `pg_stat_archiver` on node1 shows it
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: the cause is shown by a command that reproduces it, before anything is fixed; which copy of the segment is the right one is proven, not assumed
+  - Acceptance: after three failovers in a row and a restart of the primary, `pg_stat_archiver` shows new segments archived and no new failure
+  - Acceptance: a segment of the current timeline that differs from the archive is still an error; no WAL is dropped silently
+  - Acceptance: `docs/OPERASYON.md` says how to notice a stuck archive and what to do
 
 - [ ] An unmounted backup disk is noticed
   - Why: the directory still exists when NFS is not mounted; `backup_loop` sees an empty repository, runs `stanza-create` and silently starts backing up to the local disk (`image/cluster.py`)

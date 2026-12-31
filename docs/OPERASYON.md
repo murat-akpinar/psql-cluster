@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab", "Erişim kurallarını denemek" ve "Devralmayı denemek" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "Ayar değiştirmek", "Log ve sorgu istatistikleri" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -87,6 +87,71 @@ patronictl restart main --role replica --pending  # önce replikalar
 patronictl restart main --role primary --pending
 ```
 
+### Donanıma göre ayarlar
+
+Kurulum `shared_buffers: 256MB` ile gelir; bu lab içindir. İlk veri girmeden önce makineye göre ayarla:
+
+| RAM | `shared_buffers` (%25) | `effective_cache_size` (%75) | `max_wal_size` |
+|---|---|---|---|
+| 4 GB | 1GB | 3GB | 2GB |
+| 16 GB | 4GB | 12GB | 8GB |
+| 64 GB | 16GB | 48GB | 16GB |
+
+| Disk | `random_page_cost` |
+|---|---|
+| SSD, NVMe | 1.1 |
+| Dönen disk | 4 (varsayılan) |
+
+```bash
+patronictl edit-config main --pg shared_buffers=4GB --pg effective_cache_size=12GB --pg max_wal_size=8GB --pg random_page_cost=1.1
+```
+
+- Bunlar başlangıç değeridir, bu kümede yük altında ölçülmedi. Yalnızca `shared_buffers` restart ister.
+- Ayar üç düğüme birden gider: RAM'i en az olan makineye göre seç.
+- `max_wal_size` kadar disk boş kalmalı. Log'da sık sık `checkpoint starting: wal` görünüyorsa artır.
+
+### Önceden kurulmuş kümeye eklemek
+
+`pg_stat_statements` ve log ayarları yeni kurulumda kendiliğinden gelir. Daha önce kurulmuş kümede bir kez:
+
+```bash
+patronictl edit-config main \
+  --pg shared_preload_libraries=pg_stat_statements --pg pg_stat_statements.track_utility=off \
+  --pg log_line_prefix="'%m [%p] %q%u@%d %a '" --pg log_min_duration_statement=1s --pg log_parameter_max_length=0 \
+  --pg log_autovacuum_min_duration=1min --pg idle_in_transaction_session_timeout=5min
+```
+
+`shared_preload_libraries` listesinde başka kütüphane varsa onu da yaz; komut listeyi baştan yazar. Sonra yukarıdaki sırayla restart ve primary'de `CREATE EXTENSION pg_stat_statements;`.
+
+## Log ve sorgu istatistikleri
+
+`docker compose logs db`. İstemci satırları `kullanıcı@veritabanı uygulama` taşır; uygulama adı bağlantıdaki `application_name`'dir.
+
+- 1 saniyeyi geçen sorgu ve 1 dakikayı geçen autovacuum yazılır. Bağlanan değerler (`$1`) yazılmaz, sorgunun içine gömülen değerler **yazılır**. Parolayı bu yüzden de `\password` ile ver.
+- 5 dakika boş bekleyen açık işlem kapatılır, istemci bağlantı hatası alır. Daha uzunu gereken rol için: `ALTER ROLE rapor SET idle_in_transaction_session_timeout = '30min';`
+
+En çok zaman alan sorgular; primary'de, `postgres` veritabanında, bütün veritabanları için:
+
+```sql
+SELECT calls, round(total_exec_time) AS ms, query FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10;
+```
+
+Her düğüm kendi sayacını tutar. `CREATE`, `ALTER`, `VACUUM`, `COPY` gibi komutlar sayılmaz: `CREATE ROLE … PASSWORD` parolayı görünümde açık bırakırdı.
+
+## Türkçe sıralama
+
+Varsayılan `C.UTF-8` karakter koduna göre sıralar: `zar` → `Çam` → `çam` → `ılık` → `şal`; büyük harfler küçüklerden önce gelir. Türkçe sıra için:
+
+```sql
+SELECT ad FROM kisi ORDER BY ad COLLATE "tr-x-icu";
+CREATE INDEX ON kisi (ad COLLATE "tr-x-icu");          -- bu sıralama sık yapılıyorsa
+CREATE TABLE sehir (ad text COLLATE "tr-x-icu");       -- ya da sütunun kendisinde
+```
+
+- **Gerekir:** kullanıcıya gösterilen sıralı listede, metinde `<`, `>`, `BETWEEN` ile aralık ararken, `upper`/`lower` Türkçe `i`/`İ`, `ı`/`I` çevirecekse.
+- **Gerekmez:** eşitlik aramasında, anahtar ve kod sütunlarında, sırası önemsiz listelerde. Varsayılan orada daha hızlıdır.
+- İmajın Debian sürümü değişirse ICU da değişebilir; PostgreSQL "collation version mismatch" uyarısı verir. O zaman bu sıralamayı kullanan indekslere `REINDEX`, sonra `ALTER COLLATION "tr-x-icu" REFRESH VERSION;`.
+
 ## Güncelleme (minor sürümler)
 
 1. Sürüm notlarını oku (`REINDEX` isteyebilir).
@@ -120,7 +185,7 @@ docker compose exec backup cluster.py backup-check
 1. `image/Dockerfile`: `ARG EXTENSIONS="postgresql-18-pgvector"`; `compose.yaml`: etiketi artır.
 2. **Üç düğümde de** `scripts/update-node.sh`.
 3. Yalnızca `shared_preload_libraries` isteyenlerde (pg_cron, pgAudit, TimescaleDB):
-   `patronictl edit-config main --pg shared_preload_libraries=pg_cron`, sonra yukarıdaki sırayla restart.
+   `patronictl edit-config main --pg shared_preload_libraries=pg_stat_statements,pg_cron`, sonra yukarıdaki sırayla restart. Komut listeyi baştan yazar: önce `patronictl show-config main` ile bak, var olanları da yaz.
 4. Primary'de, ilgili veritabanında: `CREATE EXTENSION vector;`
 
 Sıra önemli: 3. adım 2'den önce yapılırsa kütüphanesi olmayan düğümde PostgreSQL açılmaz.
