@@ -244,7 +244,8 @@ def repository(*taken):
     """What pgbackrest info shows, from (label, age in days, damaged)."""
     kinds = {"F": "full", "D": "diff"}
     return [{"db": [{"id": 1}], "backup": [
-        {**backup(kinds[label[-1]], age, damaged), "label": label, "archive": {"start": FIRST_SEGMENT}}
+        {**backup(kinds[label[-1]], age, damaged), "label": label, "lsn": {"stop": "0/1000100"},
+         "archive": {"start": FIRST_SEGMENT, "stop": FIRST_SEGMENT}}
         for label, age, damaged in taken]}]
 
 
@@ -468,7 +469,8 @@ def wal(first, last, timeline="00000004"):
 
 def gap_run(archived, waiting=(), sent=(), start=wal(0x11, 0x11)[0], turns=0, primary=True):
     """Output and exit code of backup-check, or the log of `turns` turns of the backup loop."""
-    info = [{"backup": [{**backup("full", 0.5), "label": "1F", "archive": {"start": start, "stop": start}}]}]
+    lsn = {"stop": f"{int(start[8:16], 16):X}/{int(start[16:], 16):02X}000100"}
+    info = [{"backup": [{**backup("full", 0.5), "label": "1F", "lsn": lsn, "archive": {"start": start, "stop": start}}]}]
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         status = root / "data/pg_wal/archive_status"
@@ -517,6 +519,132 @@ def check_wal_gap():
     log = gap_run(gap, turns=3)[1]
     assert log.count("2 WAL segments") == 1, f"logged {log.count('WAL segments')} times in three turns: {log}"
     assert gap_run(gap, turns=1, primary=False)[1] == "", "a replica logged it too"
+
+
+def restored_run(*taken, command="backup-check", calls=" backup"):
+    """Exit code of backup-check, or the calls of the loop that end so, in a cluster that went through HISTORY to timeline 4.
+    A backup is (type, age in days, timeline, end position, damaged)."""
+    info = [{"db": [{"id": 1}], "backup": []}]
+    for kind, age, timeline, position, damaged in taken:
+        log, offset = (int(part, 16) for part in position.split("/"))
+        segment = f"{timeline:08X}{log:08X}{offset >> 24:08X}"
+        info[0]["backup"].append({**backup(kind, age, damaged), "label": f"{age}{kind[0].upper()}",
+                                  "lsn": {"stop": position}, "archive": {"start": segment, "stop": segment}})
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        (root / "data/pg_wal/archive_status").mkdir(parents=True)
+        (root / "data/pg_wal/00000004.history").write_text(HISTORY)
+        for name in [f"0000000200000000{n:08X}" for n in range(0xA, 0xD)] + \
+                [f"0000000300000000{n:08X}" for n in range(0xD, 0x100)] + wal(0, 0xF, "00000003") + wal(0x10, 0x12):
+            add_wal(root / "repo/archive/main/18-1", name)
+        (root / "info").write_text(json.dumps(info))
+        (root / "calls").touch()
+        executable(root / "pgbackrest", f"""#!/bin/sh
+case "$*" in *info) cat {root}/info ;; *) echo "$*" >> {root}/calls ;; esac
+""")
+        executable(root / "psql", "#!/bin/sh\necho f\n")
+        env = {"PATH": f"{root}:{os.environ['PATH']}", "PGBACKREST_REPO1_PATH": f"{root}/repo",
+               "PGBACKREST_REPO1_RETENTION_FULL": "4",
+               "PGBACKREST_STANZA": "main", "PGBACKREST_PG1_PATH": f"{root}/data"}
+        clock = mock.Mock(time=lambda: NOW, sleep=mock.Mock(side_effect=SystemExit))
+        with mock.patch.dict(os.environ, env), mock.patch("cluster.time", clock), \
+                contextlib.redirect_stderr(io.StringIO()):
+            try:
+                main(command)
+                code = 0
+            except SystemExit as stop:
+                code = stop.code
+        if command == "backup-check":
+            return code
+        return [call for call in (root / "calls").read_text().splitlines() if call.endswith(calls)]
+
+
+def check_abandoned_timeline():
+    """HISTORY: timeline 2 was left at 0/D0000A0, timeline 3 at 1/10000000."""
+    ancestor = ("full", 0.6, 2, "0/B000100", False)
+    for name, left in {"after the switch, in the same segment": ("diff", 0.5, 2, "0/D0000B0", False),
+                       "in a later segment": ("diff", 0.5, 2, "0/E000100", False),
+                       "on a timeline that is not in the history": ("diff", 0.5, 1, "0/9000100", False),
+                       "on a newer timeline that was left": ("diff", 0.5, 5, "1/12000100", False)}.items():
+        assert "timeline" in str(restored_run(ancestor, left)), f"a backup {name} counted: {restored_run(ancestor, left)}"
+        assert restored_run(ancestor, left, command="backup-loop") == ["--type=diff backup"], f"none taken: {name}"
+    left = ("full", 0.5, 2, "0/E000100", False)
+    assert restored_run(("full", 8, 2, "0/B000100", False), left, command="backup-loop") == ["--type=full backup"], \
+        "the abandoned full backup counted as this week's"
+    assert restored_run(("full", 3, 2, "0/B000100", False), left, command="backup-loop") == ["--type=full backup"], \
+        "a diff would build on the abandoned full backup, which may be damaged"
+    weeks = [("full", 27, 2, "0/B000100", False), *(("full", age, 2, "0/E000100", False) for age in (20, 13, 6))]
+    assert restored_run(*weeks, ("full", 0.1, 4, "1/11000100", False), command="backup-loop", calls="expire") == \
+        ["--repo1-retention-full=7 expire"], "the abandoned backups pushed out the one the restore came from"
+    for valid in (("diff", 0.5, 2, "0/D0000A0", False), ("diff", 0.5, 3, "1/10000000", False),
+                  ("diff", 0.5, 4, "1/11000100", False)):
+        assert restored_run(ancestor, valid) == 0, f"{valid} is in the history: {restored_run(ancestor, valid)}"
+        assert restored_run(ancestor, valid, command="backup-loop") == [], f"backup for nothing after {valid}"
+    with mock.patch("cluster.timeline_history", side_effect=PermissionError("pg_wal")):
+        assert restored_run(("full", 8, 2, "0/B000100", False), command="backup-loop") == ["--type=full backup"], \
+            "an unreadable history file stopped the backups"
+        assert restored_run(("full", 8, 2, "0/B000100", False), command="backup-loop", calls="expire") == [], \
+            "backups were removed although it is not known which ones are abandoned"
+    old, new = ("full", 3, 2, "0/B000100", False), ("diff", 0.1, 4, "1/11000100", True)
+    assert restored_run(old, left, new) == "no good backup in the last 30 hours", \
+        "the abandoned backup counted because the new one is damaged"
+
+
+def restore(target, timeline="", label=""):
+    """The pgbackrest call of "cluster.py restore", or its message."""
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        executable(root / "pgbackrest", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+        run = subprocess.run([sys.executable, pathlib.Path(__file__).with_name("cluster.py"), "restore"], text=True,
+                             env={"PATH": f"{root}:{os.environ['PATH']}", "RESTORE_TO": target,
+                                  "RESTORE_TIMELINE": timeline, "RESTORE_BACKUP": label}, capture_output=True, timeout=10)
+        return run.stderr if run.returncode else run.stdout.splitlines()
+
+
+def check_restore():
+    moment = "2026-12-31 14:04:00+03"
+    to_moment = ["--type=time", f"--target={moment}", "--target-action=promote"]
+    assert restore("latest") == ["restore"], restore("latest")
+    assert restore(moment) == [*to_moment, "restore"], restore(moment)
+    assert restore(moment, "2") == [*to_moment, "--target-timeline=2", "restore"], restore(moment, "2")
+    # The newest backup is no use for going back to a timeline that was left before it.
+    for label in ("20261231-112104F", "20261231-112104F_20261231-112147D"):
+        assert restore("latest", "2", label) == ["--target-timeline=2", f"--set={label}", "restore"], \
+            restore("latest", "2", label)
+    for wrong in ("x", "20261231-112104F --delta", "../20261231-112104F"):
+        assert "RESTORE_BACKUP" in restore("latest", "2", wrong), f"accepted {wrong!r}"
+    # Without an offset PostgreSQL would take the container's time zone, UTC, and restore to another moment.
+    for wrong in ("", "2026-12-31 14:04:00", "yesterday", moment + " --set=x", moment + "\n"):
+        assert "RESTORE_TO" in restore(wrong), f"accepted {wrong!r}"
+    for wrong in ("x", "-1", "2 --set=x"):
+        assert "RESTORE_TIMELINE" in restore(moment, wrong), f"accepted {wrong!r}"
+
+
+def check_unfinished_restore():
+    """Patroni forgets the target when it is restarted during recovery, and would replay past it."""
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        (root / "data").mkdir()
+        executable(root / "patroni", "#!/bin/sh\necho started\n")
+        executable(root / "python3", "#!/bin/sh\n")
+        script = pathlib.Path(__file__).with_name("entrypoint.sh").read_text().replace("/etc/patroni/", f"{root}/")
+        (root / "patroni.yml.tmpl").touch()
+
+        def start(target=""):
+            return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10, env={
+                "PATH": f"{root}:{os.environ['PATH']}", "PGDATA": f"{root}/data", "RESTORE_TO": target,
+                "PATRONICTL_CONFIG_FILE": f"{root}/patroni.yml"})
+
+        moment = "2026-12-31 14:04:00+03"
+        assert "started" in start(moment).stdout, start(moment).stderr
+        (root / "data/recovery.signal").touch()
+        settings = root / "data/postgresql.auto.conf"
+        settings.write_text("restore_command = 'x'\n")
+        assert "started" in start(moment).stdout, "a replica that was being cloned"
+        settings.write_text(f"restore_command = 'x'\nrecovery_target_time = '{moment}'\n")
+        stopped = start()
+        assert stopped.returncode and "started" not in stopped.stdout, "an interrupted restore went on without its target"
+        assert "COMPOSE_PROJECT_NAME" in stopped.stderr, stopped.stderr
 
 
 def enabled_services(**env):
@@ -607,6 +735,9 @@ check_replica_archive()
 check_one_sender()
 check_send_failures()
 check_wal_gap()
+check_abandoned_timeline()
+check_restore()
+check_unfinished_restore()
 check_profiles()
 check_update_node()
 print("ok")

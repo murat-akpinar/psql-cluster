@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "Yedek" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "Yedek", "Geri yükleme" (tek replika dışında) ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -354,10 +354,124 @@ Sonra "Ayar değiştirmek" bölümündeki sırayla restart. Üç düğümde de `
 
 `18.7-5` ya da daha eskisine dönmeden **önce** aynı yolla `archive_mode=on` yap ve restart et; eski imaj `always` ile yedek alamaz.
 
-## Geri yükleme (taslak)
+## Geri yükleme
 
 - **Bozulan tek replika:** `patronictl reinit main nodeN`. O düğümün verisini siler; adı iki kez kontrol et.
-- **Zamanda geri dönüş:** bütün kümeyi durdurup geriye alır. Kesin adımlar geri yükleme kutucuğunda denenerek yazılacak. Mümkünse önce ayrı bir makineye geri yükleyip gereken tabloyu oradan almak daha güvenlidir.
+- **Yanlış silme, yanlış güncelleme:** bütün küme geçmişteki bir ana döner → aşağıdaki adımlar.
+- **Üç düğüm de gitti:** aynı adımlar, `RESTORE_TO=latest` ile.
+
+Geri yüklenen küme **yeni volume'larla** açılır; eskileri silinmez. Bunu yeni bir `COMPOSE_PROJECT_NAME` sağlar. Diskte ikinci bir kopya kadar yer olmalı.
+
+> **Çalışan kümenin `BACKUP_DIR`'ine ikinci bir küme bağlama, deneme için bile.** Yeni küme aynı arşive kendi zaman çizgisini yazar; çalışan kümenin replikaları yeniden başlayınca o çizgiye geçmeye çalışır ve açılmaz. Ayrı makinede denemek için deponun bir **kopyasını** (`sudo cp -a`) kullan.
+
+### Önce hazırlık
+
+**Üç düğüm de gittiyse** gerekenler: depo, saklanan `.env` ve bu proje.
+
+1. Projeyi ve `.env`'yi yerine koy; adresler değiştiyse düzelt, `BACKUP_DIR`'i bağla.
+2. `scripts/init-secrets.sh`: `.env`'deki sırlar kalır, sertifikalar yeniden üretilir. Dağıtımı "Üretim: üç makine" bölümündeki gibi yap. CA değiştiği için **istemcilere yeni `ca.crt`'yi ver**.
+3. Volume'lar zaten boş olduğundan `COMPOSE_PROJECT_NAME`'i değiştirmen gerekmez.
+
+**Geçmişteki bir ana dönüyorsan:**
+
+1. Uygulamaları durdur ve bugünkü durumu yaz: zaman çizgisi (`TL` sütunu), son yedeğin adı ve elle değiştirilmiş ayarlar. İlk ikisi vazgeçersen ya da ilk tahmin tutmazsa gerekir.
+
+   ```bash
+   docker compose exec db patronictl list main
+   docker compose exec backup pgbackrest info
+   docker compose exec -T db patronictl show-config main > ayarlar.yml
+   ```
+2. Arşivin tam olduğunu gör; vazgeçersen bugünkü duruma yalnızca arşivden dönülür. Primary'de `backup-check` 0, birkaç saniye sonra bekleyen dosya sayısı da 0 olmalı:
+
+   ```bash
+   docker compose exec backup cluster.py backup-check
+   docker compose exec db psql -U postgres -Atc "SELECT pg_switch_wal()"
+   docker compose exec db psql -U postgres -Atc "SELECT count(*) FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready'"
+   ```
+
+   Değilse önce arşivi düzelt ("WAL arşivi takıldı mı"). Düzelmiyorsa son yazmaların tek kopyası eski volume'lardadır: onları silme.
+3. Üç düğümü de durdur, primary en son. `-v` **kullanma**, eski volume'lar kalsın:
+
+   ```bash
+   docker compose down
+   ```
+4. Üç düğümün `.env`'sine aynı yeni adı yaz: `COMPOSE_PROJECT_NAME=psql-cluster-2`. Bu satır kalıcıdır. Eski volume'ların başındaki adı not et (`docker volume ls`). Lab'da ad `lab/nodeN.env`'den geldiği için komutun başına `COMPOSE_PROJECT_NAME=pg1-2` yazılır.
+
+### Sonra geri yükle
+
+1. İstemcileri 8. adım bitene kadar güvenlik duvarında kapalı tut (5000, 5001, 5432, 6432; düğümler arası açık kalır). node2 ve node3'te yalnızca etcd'yi aç. **`db`'yi açma**, yoksa geri yüklemek yerine boş bir küme kurabilir:
+
+   ```bash
+   docker compose up -d etcd
+   ```
+2. node1'de, `RESTORE_TO`'yu yalnızca bu komuta vererek (`.env`'ye yazma). `backup` servisini henüz açma: veri doğrulanmadan yedek alınmasın ve eski yedek silinmesin.
+
+   ```bash
+   RESTORE_TO='2026-12-31 14:04:00+03' docker compose up -d etcd db   # silmeden hemen önceki an
+   RESTORE_TO=latest docker compose up -d etcd db                     # arşivdeki son an
+   ```
+
+   Saat farkı (`+03`) zorunludur.
+3. node1'de `patronictl list main` → `Leader`, `running` olunca veriye bak. HAProxy ve PgBouncer henüz kapalıdır; yazmalar ikinci düğüm gelene kadar bekler.
+
+   ```bash
+   docker compose exec db psql -U postgres -d uygulama -c "SELECT count(*) FROM silinen_tablo"
+   ```
+
+   Yanlış ansa: "İlk tahmin tutmadıysa".
+4. Veri doğruysa yedek servisini aç ve yeni yedeği bekle. Eski yedekler bundan sonra yine süresi dolunca silinir; terk edilen tam yedekler 4'lük sayıya girmez, bu yüzden birkaç hafta 3-4 tam yedek kadar fazladan yer gerekir. `--no-recreate` olmazsa `RESTORE_TO` kalktığı için veritabanı yeniden başlar. Geri dönülen andan sonra alınmış yedekler bu kümenin işine yaramaz; varsa `backup-check` `the newest backup is on a timeline this cluster has left` der ve yeni yedek 1-2 dakikada kendiliğinden alınır (lab'da 54 saniye). `backup-check` 0 dönünce devam et:
+
+   ```bash
+   docker compose up -d --no-recreate backup
+   docker compose exec backup cluster.py backup-check
+   ```
+5. node2 ve node3'te `docker compose up -d`. Verilerini kendileri kopyalarlar.
+6. node1'de kalan servisleri aç:
+
+   ```bash
+   docker compose up -d --no-recreate
+   ```
+7. Üç düğümde de `docker compose exec db cluster.py healthy` → 0. Elle değiştirilmiş ayarlar yeni kümede yoktur, geri ver, sonra "Ayar değiştirmek" bölümündeki sırayla restart:
+
+   ```bash
+   docker compose exec -T db patronictl edit-config main --apply - --force < ayarlar.yml
+   ```
+8. Roller ve parolalar da o ana döner: sonradan değiştirilen parola eski haline gelir, silinen ya da kapatılan rol yeniden girebilir. `\du` ile bak; o andan sonraki parola değişikliklerini (`\password`), `DROP ROLE`, `NOLOGIN` ve `REVOKE` işlemlerini yinele. `.env`'deki parolalar kendiliğinden uygulanır.
+9. Uygulamaları aç. Eski volume'ları ancak yeni kümeden eminsen, adlarını tek tek yazarak sil.
+
+Lab'da veritabanı küçükken node1 7-9 saniyede, üç düğüm 31 saniyede hazırdı; süre veri boyutuyla uzar.
+
+**Ne kaybolur:** üç düğüm aniden giderse arşive girmemiş son 60 saniye kadar yazma, onaylanmış olsa da.
+
+### İlk tahmin tutmadıysa ya da vazgeçtiysen
+
+Her geri dönüş yeni bir zaman çizgisi açar, sonraki geri dönüş de kendiliğinden **en yeni çizgiyi** izler. Çizgi verilmezse hata çıkmadan yanlış veriye dönülür. Yukarıdaki adımları yeni bir adla (`psql-cluster-3`) yinele ve hazırlıkta yazdığın eski çizgiyi ver:
+
+```bash
+RESTORE_TIMELINE=2 RESTORE_TO='2026-12-31 14:06:00+03' docker compose up -d etcd db
+```
+
+Silmeden önceki son duruma, yani hiç geri dönülmemiş hale gelmek için o çizginin son yedeğini de ver:
+
+```bash
+RESTORE_TIMELINE=2 RESTORE_BACKUP=20261231-112104F_20261231-112147D RESTORE_TO=latest docker compose up -d etcd db
+```
+
+**Eski volume'ları yeniden açma:** arşivde yeni çizgiler olduğundan düğümler `start failed` durumunda kalır. Onlar yalnızca depo da bozulursa diye durur.
+
+### Açılmıyorsa
+
+`docker compose logs db`. Hatalı deneme kendiliğinden yinelenir ve düzelmez. Komutu aynı adla yeniden çalıştırma, süren denemeyi yarıda keser: üç düğümde `docker compose down`, yeni bir proje adı, doğru değerle baştan. Geri yükleme **sürerken** düğümü yeniden başlatma. Başarısız denemenin volume'u diskte bir kopya kadar yer tutar.
+
+| Log | Neden |
+|---|---|
+| `RESTORE_TO must be latest or a time with its offset` | saat farkı yok ya da biçim yanlış |
+| `recovery ended before configured recovery target was reached` | verilen an arşivdeki son işlemden sonra: `latest` kullan |
+| `The restore was interrupted` | geri yükleme bitmeden konteyner yeniden başladı; sürdürülürse seçilen an aşılırdı |
+| `system ID is invalid` | dosyalar kopyalanırken yarıda kaldı |
+| `backup timeline … is not in the history of target timeline …` | en yeni yedek başka çizgide: `RESTORE_TIMELINE`, gerekirse `RESTORE_BACKUP` ver |
+
+**`RESTORE_TO` unutulduysa** boş, yeni bir küme açılır; `backup-check` hata verir. Lab'da depo zarar görmedi. Üç düğümde `docker compose down`, yeni bir proje adı, baştan.
 
 ## Eklenti kurmak
 

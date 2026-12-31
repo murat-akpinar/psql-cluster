@@ -20,7 +20,7 @@ ve düğüm düğüm güncelleme.<br/>Seçmek zorunda kalırsa veri kaybetmek ye
 
 > [!WARNING]
 > **Erken aşama: içine veri koymayın.** Tek makinelik lab'da çalışıyor, üç gerçek makinede henüz denenmedi.
-> Geri yükleme denenmedi; WAL arşivleme birkaç devralmadan sonra takılabiliyor.
+> Geri yükleme yalnızca lab'da, az veriyle denendi; WAL arşivleme birkaç devralmadan sonra takılabiliyor.
 > İlerleme: [docs/todo.md](docs/todo.md).
 
 ## Nasıl çalışır

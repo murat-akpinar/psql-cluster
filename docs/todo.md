@@ -127,7 +127,7 @@ Rules:
   - Acceptance: a damaged full is retried within a day, and the last clean full with its WAL is still there after more damaged ones than the retention
   - Acceptance: `cluster.py backup-check` returns non-zero while the newest usable backup is too old, also when a diff builds on a damaged full
 
-- [ ] Restore is tested and written down
+- [x] Restore is tested and written down
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: a dropped table comes back by restoring to the moment before it was dropped

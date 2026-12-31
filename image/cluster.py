@@ -7,6 +7,7 @@
   sync-standby  name of the synchronous standby
   backup-loop   take backups while this node is the primary
   backup-check  exit 0 when the last good backup is recent and no WAL after it is lost
+  restore       fill the empty data directory of a new cluster from the repository, up to RESTORE_TO
   archive       archive_command: run the given command on a WAL file; on a replica wait until the primary has sent it
   pgbouncer     write the PgBouncer settings and become PgBouncer
 """
@@ -37,6 +38,9 @@ FIRST_SEGMENT = "000000010000000000000001"
 SEGMENT_FILE = re.compile(r"[0-9A-F]{24}(\.partial)?")
 # A finished segment in the archive. While pgBackRest writes it, the name ends in .pgbackrest.tmp.
 STORED_SEGMENT = re.compile(r"([0-9A-F]{24}(?:\.partial)?)-([0-9a-f]{40})(?:\.[a-z0-9]+)?")
+# The offset is required: without it PostgreSQL would take the container's time zone, UTC.
+MOMENT = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?[+-]\d\d(:\d\d)?")
+BACKUP_LABEL = re.compile(r"\d{8}-\d{6}F(_\d{8}-\d{6}[DI])?")
 # pgBackRest: the archive already has this file with a different checksum.
 ARCHIVED_DIFFERENTLY = 45
 # pgBackRest: status of a repository that "info" could not read.
@@ -119,18 +123,54 @@ def backup_is_fresh(info, now):
     return last is not None and now - last["timestamp"]["stop"] < MAX_BACKUP_AGE
 
 
+def wal_position(lsn):
+    log, offset = lsn.split("/")
+    return (int(log, 16) << 32) + int(offset, 16)
+
+
+def timeline_ends(history):
+    """Where the cluster left each earlier timeline, from the newest history file."""
+    lines = re.findall(r"^(\d+)\t([0-9A-F]+/[0-9A-F]+)\t", history, re.M)
+    return {int(timeline): lsn for timeline, lsn in lines}
+
+
+def on_our_timeline(info, history, timeline):
+    """info without the backups that end on a timeline after the cluster had left it: after a restore to an earlier
+    moment they are still there, and are the newest, but have no way to what this cluster wrote since."""
+    ends = timeline_ends(history)
+
+    def ours(backup):
+        taken_on = int(backup["archive"]["stop"][:8], 16)
+        return taken_on == timeline or (
+            taken_on in ends and wal_position(backup["lsn"]["stop"]) <= wal_position(ends[taken_on]))
+
+    return [{**stanza, "backup": [b for b in stanza.get("backup", []) if ours(b)]} for stanza in info]
+
+
+def restore_options(target, timeline, label):
+    """pgbackrest options for RESTORE_TO, RESTORE_TIMELINE and RESTORE_BACKUP."""
+    if timeline and not re.fullmatch(r"[0-9]+", timeline):
+        raise ValueError(f"RESTORE_TIMELINE must be a number, not {timeline!r}")
+    if label and not BACKUP_LABEL.fullmatch(label):
+        raise ValueError(f"RESTORE_BACKUP must be a backup's name from pgbackrest info, not {label!r}")
+    along = [f"--target-timeline={timeline}"] if timeline else []
+    along += [f"--set={label}"] if label else []
+    if target == "latest":
+        return along
+    if not MOMENT.fullmatch(target):
+        raise ValueError(f"RESTORE_TO must be latest or a time with its offset, like 2026-12-31 14:04:00+03, "
+                         f"not {target!r}")
+    return ["--type=time", f"--target={target}", "--target-action=promote", *along]
+
+
 def timeline_end(segment, history):
     """Where the segment's timeline ended, if that was in or before this segment: its WAL is not in the history."""
     match = re.fullmatch(r"([0-9A-F]{8})([0-9A-F]{8})([0-9A-F]{8})(\.partial)?", segment)
     if not match:
         return None
     timeline, log, number = (int(part, 16) for part in match.groups()[:3])
-    for line in history.splitlines():
-        ended = re.match(r"(\d+)\t([0-9A-F]+)/([0-9A-F]+)\t", line)
-        if ended and int(ended[1]) == timeline:
-            position = (int(ended[2], 16) << 32) + int(ended[3], 16)
-            return f"{ended[2]}/{ended[3]}" if (log << 32) + number * WAL_SEGMENT + WAL_SEGMENT > position else None
-    return None
+    end = timeline_ends(history).get(timeline)
+    return end if end and (log << 32) + number * WAL_SEGMENT + WAL_SEGMENT > wal_position(end) else None
 
 
 def segment_number(segment):
@@ -139,7 +179,7 @@ def segment_number(segment):
 
 def lost_wal(start, segments, history, timeline):
     """Numbers missing from the backup's first segment to the newest one, on the timelines the cluster went through."""
-    ours = {timeline} | {int(line.split("\t")[0]) for line in history.splitlines() if line[:1].isdigit()}
+    ours = {timeline} | set(timeline_ends(history))
     have = {segment_number(s) for s in segments if int(s[:8], 16) in ours and not timeline_end(s, history)}
     first = segment_number(start)
     # The backup itself needs its first segment, also when the archive has nothing newer.
@@ -195,6 +235,12 @@ def newest_history(pg_wal):
     return max(pg_wal.glob("*.history"), default=None)
 
 
+def timeline_history():
+    """Text of this node's newest history file, and its timeline."""
+    file = newest_history(pathlib.Path(os.environ["PGBACKREST_PG1_PATH"], "pg_wal"))
+    return (file.read_text(), int(file.stem, 16)) if file else ("", 1)
+
+
 def wal_gap(info):
     """What is lost for good after the last good backup, or None. WAL that this node will still send is not lost."""
     last = last_good_backup(info)
@@ -206,9 +252,7 @@ def wal_gap(info):
     # The names are read from the directory because "pgbackrest repo-ls" also looks into every file: slow over NFS.
     stored = [STORED_SEGMENT.fullmatch(f.name) for f in archive_folder().glob("*/*")]
     archived = [match[1] for match in stored if match and len(match[1]) == 24]
-    history = newest_history(pg_wal)
-    lost = lost_wal(last["archive"]["start"], archived + waiting, history.read_text() if history else "",
-                    int(history.stem, 16) if history else 1)
+    lost = lost_wal(last["archive"]["start"], archived + waiting, *timeline_history())
     if not lost:
         return None
     log, number = divmod(lost[0], SEGMENTS_PER_LOG)
@@ -242,16 +286,17 @@ def unreadable(info):
     return failed[0] if failed else None
 
 
-def expire(info):
+def expire(info, ours):
     """Remove old backups. pgBackRest does not do it itself (expire-auto is off): it counts damaged full backups toward
     the retention, so a few in a row would push out every clean one. Here those that are not needed go first, and the
-    retention waits until the newest full one is clean. A failure must not stop the next backup."""
+    retention waits until the newest full one is clean. Abandoned ones do not count either: they would push out the
+    backup that a restore came from. A failure must not stop the next backup."""
     # Without its own retention, removing one backup would also remove WAL that the clean ones need.
     remove = replaced(info)
     commands = [[f"--set={label}", "--repo1-retention-full=9999999"] for label in remove]
     fulls = full_backups(info)
     if fulls and not fulls[-1].get("error"):
-        kept = sum(bool(b.get("error")) for b in fulls) - len(remove)
+        kept = sum(bool(b.get("error")) or b not in backups(ours) for b in fulls) - len(remove)
         commands.append([f"--repo1-retention-full={int(os.environ['PGBACKREST_REPO1_RETENTION_FULL']) + kept}"]
                         if kept else [])
     for options in commands:
@@ -272,6 +317,47 @@ def take_backup(kind, info):
     subprocess.run(["pgbackrest", f"--type={kind}", "backup"], check=True)
 
 
+def next_backup(info, ours):
+    """Type of the backup to take now, or None; ours is info without the abandoned backups."""
+    kind = due(ours, time.time())
+    # pgBackRest restores the newest backup, so an abandoned one must not stay the newest.
+    if not kind and newest(backups(info)) not in backups(ours):
+        kind = "diff"
+    # A diff builds on the newest full backup, also on an abandoned one.
+    return "full" if kind and newest(full_backups(info)) not in backups(ours) else kind
+
+
+def without_abandoned(info):
+    """on_our_timeline for this node, None when its history cannot be read: that must not stop the backups."""
+    try:
+        return on_our_timeline(info, *timeline_history())
+    except (OSError, ValueError) as error:
+        print(f"backup: reading the timeline history failed: {error}", file=sys.stderr, flush=True)
+        return None
+
+
+def backup_problem():
+    """Why the cluster could not be restored to the present from its backups, or None."""
+    info = backup_info()
+    ours = on_our_timeline(info, *timeline_history())
+    if backups(info) and newest(backups(info)) not in backups(ours):
+        return "the newest backup is on a timeline this cluster has left: it is no use until a new one is taken"
+    if not backup_is_fresh(ours, time.time()):
+        return "no good backup in the last 30 hours"
+    return wal_gap(ours)
+
+
+def primary_turn(info, reported, expire_next):
+    """One look at the repository: the backup to take now, the gap that was logged and whether expire is still to run."""
+    ours = without_abandoned(info)
+    # Nothing is removed while it is not known which backups are abandoned.
+    if expire_next and ours is not None:
+        expire(info, ours)
+        expire_next = False
+    known = ours or info
+    return next_backup(info, known), report_gap(known, reported), expire_next
+
+
 def backup_loop():
     # Runs on every node; only the primary acts, so a failover needs no reconfiguration.
     reported = None
@@ -282,11 +368,7 @@ def backup_loop():
         try:
             if is_primary():
                 info = backup_info()
-                reported = report_gap(info, reported)
-                if expire_next:
-                    expire(info)
-                    expire_next = False
-                kind = due(info, time.time())
+                kind, reported, expire_next = primary_turn(info, reported, expire_next)
             if kind:
                 take_backup(kind, info)
         except (OSError, subprocess.SubprocessError, ValueError) as error:
@@ -389,6 +471,14 @@ def archive_failed(wal, code):
     return 0
 
 
+def run_restore():
+    try:
+        options = restore_options(*(os.environ.get(f"RESTORE_{name}", "") for name in ("TO", "TIMELINE", "BACKUP")))
+    except ValueError as error:
+        sys.exit(str(error))
+    os.execvp("pgbackrest", ["pgbackrest", *options, "restore"])
+
+
 def write_private(name, text):
     with open(f"{POOL_DIR}/{name}", "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as file:
         file.write(text)
@@ -425,12 +515,11 @@ def main(command, *arguments):
     elif command == "backup-loop":
         backup_loop()
     elif command == "backup-check":
-        info = backup_info()
-        if not backup_is_fresh(info, time.time()):
-            sys.exit("no good backup in the last 30 hours")
-        gap = wal_gap(info)
-        if gap:
-            sys.exit(gap)
+        problem = backup_problem()
+        if problem:
+            sys.exit(problem)
+    elif command == "restore":
+        run_restore()
     elif command == "archive":
         sys.exit(archive(arguments))
     elif command == "pgbouncer":

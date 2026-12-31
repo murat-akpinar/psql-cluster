@@ -24,8 +24,15 @@ ctl:
   certfile: /certs/node/node.crt
   keyfile: /certs/node/node.key
 
-# Written to etcd once, at the first bootstrap. Later changes: patronictl edit-config.
 bootstrap:
+  # "restore" when RESTORE_TO is set (compose.yaml), else empty: initdb. Read only while etcd knows no cluster.
+  method: ${BOOTSTRAP_METHOD}
+  restore:
+    command: cluster.py restore
+    no_params: true
+    # pgBackRest writes the recovery target.
+    keep_existing_recovery_conf: true
+  # Written to etcd once, at the first bootstrap. Later changes: patronictl edit-config.
   dcs:
     ttl: 30
     loop_wait: 10
@@ -64,8 +71,9 @@ bootstrap:
         log_autovacuum_min_duration: 1min
         # An open transaction holds its locks and keeps vacuum from cleaning up.
         idle_in_transaction_session_timeout: 5min
-  # Patroni appends the connection string. The view in "postgres" covers every database.
-  post_init: psql -X -v ON_ERROR_STOP=1 -q -c "CREATE EXTENSION pg_stat_statements" -v bootstrap=1 -f /etc/pgbouncer/pgbouncer-role.sql -d
+  # Runs after a restore too, so everything in it may already exist. Patroni appends the connection string.
+  # The view in "postgres" covers every database.
+  post_init: psql -X -v ON_ERROR_STOP=1 -q -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements" -v bootstrap=1 -f /etc/pgbouncer/pgbouncer-role.sql -d
   initdb:
     - encoding: UTF8
     - locale: C.UTF-8

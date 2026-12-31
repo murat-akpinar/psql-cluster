@@ -13,7 +13,7 @@ x-service: &service
 
 x-node: &node
   <<: *service
-  image: psql-cluster:18.7-8
+  image: psql-cluster:18.7-9
   build: ./image
 
 x-pgbackrest: &pgbackrest
@@ -99,6 +99,11 @@ services:
       PATRONI_RESTAPI_PASSWORD: ${PATRONI_API_PASSWORD:?}
       # Not required here: an .env from before PgBouncer still works while the pooler is off.
       PGBOUNCER_PASSWORD: ${PGBOUNCER_PASSWORD:-}
+      # Only for the first start of a cluster made from the repository: docs/OPERASYON.md.
+      BOOTSTRAP_METHOD: ${RESTORE_TO:+restore}
+      RESTORE_TO: ${RESTORE_TO:-}
+      RESTORE_TIMELINE: ${RESTORE_TIMELINE:-}
+      RESTORE_BACKUP: ${RESTORE_BACKUP:-}
     volumes: &db-volumes
       - *ca
       - *node-certs

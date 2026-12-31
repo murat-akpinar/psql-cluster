@@ -20,7 +20,7 @@ and node-by-node updates.<br/>When it has to choose, it stops writes rather than
 
 > [!WARNING]
 > **Early stage: don't put data in it.** It runs in the single-machine lab, not on three real machines yet.
-> Restore is not tested, and WAL archiving can get stuck after several failovers.
+> Restore is tested only in the lab, with little data, and WAL archiving can get stuck after several failovers.
 > Progress: [docs/todo.md](docs/todo.md).
 
 ## How it works

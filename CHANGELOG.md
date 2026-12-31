@@ -18,6 +18,7 @@
 - Log slow queries and load pg_stat_statements from the first setup
 - Let HAProxy be turned off from .env
 - Add PgBouncer, which can be turned off from .env
+- Restore the cluster to a chosen moment or from the repository alone
 
 ### Fixes
 
