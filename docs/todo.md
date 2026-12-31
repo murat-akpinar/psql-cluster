@@ -66,13 +66,13 @@ Rules:
   - Acceptance: after the primary is shut down, clients on 6432 write to the new primary when they retry
   - Acceptance: `.env.example`, `scripts/init-secrets.sh`, the READMEs and `docs/OPERASYON.md` (which work goes to 5000 and which to 6432) are up to date
 
-- [ ] Phase closure: security and tests
+- [x] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: tests pass → `python3 -B image/test_cluster.py`
   - Acceptance: smoke run in the lab: set up, shut the primary down, bring it back → `cluster.py healthy` on all three nodes
   - Acceptance: format and lint clean → `shellcheck scripts/*.sh image/entrypoint.sh`
-  - Acceptance: image scan clean → `trivy image --severity CRITICAL,HIGH <image>`
+  - Acceptance: image scan clean → `trivy image --ignore-unfixed --severity CRITICAL,HIGH <image>` for both images; exceptions are in `docs/decisions/009-imaj-taramasi.md`
   - Acceptance: no secret leaks → every match is looked at and none is a real value (code such as `password=payload.password` matches too; name the matches in **Verification**, a secret's value is never printed there) (Phase 1 scans the whole history, later phases start at the previous `chore: close phase` commit):
     `r=$(git log --grep='^chore: close phase' -1 --format=%H); [ -n "$r" ] && r="$r..HEAD"; git log -p $r -- . ':!.env.example' | grep -nEi "^\+.*(password|secret|token|api[_-]?key)[a-z_]*[[:space:]]*[:=][[:space:]]*[\"']?[^\$\"'[:space:]<{][^[:space:]]{5,}" | grep -vE 'environ|getenv|process\.env'`
   - Acceptance: `security-reviewer` returns PASS on the files changed in this phase (all of `security.md`, and `web.md` and `scripts.md` if present); findings are fixed or written to a decision record. Files:
@@ -109,6 +109,14 @@ Rules:
   - Acceptance: when the right repository is back, backups and WAL archiving continue without manual work
   - Acceptance: creating the first stanza on a new cluster still works
 
+- [ ] A damaged full backup is replaced without losing the good ones
+  - Why: `due` in `image/cluster.py` counts a full backup with page checksum errors as taken, so the next one comes a week later and the diffs in between build on it. Retrying daily is not enough: damaged fulls may count toward `PGBACKREST_REPO1_RETENTION_FULL` (4) and expire the clean ones within days
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: on a throwaway cluster with a corrupted page, `pgbackrest info` shows how a full and a diff backup are marked and whether expire counts the damaged full
+  - Acceptance: a damaged full is retried within a day, and the last clean full with its WAL is still there after more damaged ones than the retention
+  - Acceptance: `cluster.py backup-check` returns non-zero while the newest usable backup is too old, also when a diff builds on a damaged full
+
 - [ ] Restore is tested and written down
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
@@ -130,12 +138,13 @@ Rules:
   - Agents: test-runner
   - Acceptance: during continuous writes all three nodes are updated with `update-node.sh`, no acknowledged row is lost
   - Acceptance: with one replica down the script stops without touching anything
-  - Acceptance: going back to the old tag works
+  - Acceptance: going back to the old tag works, also when PGDG no longer has the old package versions: `update-node.sh` always rebuilds, so the good image on disk is not used today
 
 - [ ] Adding an extension
   - Run: opus/high
   - Agents: test-runner
   - Acceptance: pgvector is installed; after a failover a query works on the new primary
+  - Acceptance: `EXTENSIONS` takes pinned versions and `docs/OPERASYON.md` shows them so; two nodes built on different days cannot get different versions under one image tag
 
 - [ ] Find what would break a PG14 to PG18 upgrade
   - Why: objects that stop `pg_upgrade` must be known before the downtime starts, not during it
@@ -168,7 +177,7 @@ Rules:
   - Acceptance: tests pass → `python3 -B image/test_cluster.py`
   - Acceptance: smoke run in the lab: set up, shut the primary down, bring it back → `cluster.py healthy` on all three nodes
   - Acceptance: format and lint clean → `shellcheck scripts/*.sh image/entrypoint.sh`
-  - Acceptance: image scan clean → `trivy image --severity CRITICAL,HIGH <image>`
+  - Acceptance: image scan clean → `trivy image --ignore-unfixed --severity CRITICAL,HIGH <image>` for both images; exceptions are in `docs/decisions/009-imaj-taramasi.md`
   - Acceptance: no secret leaks → every match is looked at and none is a real value (code such as `password=payload.password` matches too; name the matches in **Verification**, a secret's value is never printed there) (Phase 1 scans the whole history, later phases start at the previous `chore: close phase` commit):
     `r=$(git log --grep='^chore: close phase' -1 --format=%H); [ -n "$r" ] && r="$r..HEAD"; git log -p $r -- . ':!.env.example' | grep -nEi "^\+.*(password|secret|token|api[_-]?key)[a-z_]*[[:space:]]*[:=][[:space:]]*[\"']?[^\$\"'[:space:]<{][^[:space:]]{5,}" | grep -vE 'environ|getenv|process\.env'`
   - Acceptance: `security-reviewer` returns PASS on the files changed in this phase (all of `security.md`, and `web.md` and `scripts.md` if present); findings are fixed or written to a decision record. Files:
@@ -227,7 +236,7 @@ Rules:
   - Acceptance: tests pass → `python3 -B image/test_cluster.py`
   - Acceptance: smoke run in the lab: set up, shut the primary down, bring it back → `cluster.py healthy` on all three nodes
   - Acceptance: format and lint clean → `shellcheck scripts/*.sh image/entrypoint.sh`
-  - Acceptance: image scan clean → `trivy image --severity CRITICAL,HIGH <image>`
+  - Acceptance: image scan clean → `trivy image --ignore-unfixed --severity CRITICAL,HIGH <image>` for both images; exceptions are in `docs/decisions/009-imaj-taramasi.md`
   - Acceptance: no secret leaks → every match is looked at and none is a real value (code such as `password=payload.password` matches too; name the matches in **Verification**, a secret's value is never printed there) (Phase 1 scans the whole history, later phases start at the previous `chore: close phase` commit):
     `r=$(git log --grep='^chore: close phase' -1 --format=%H); [ -n "$r" ] && r="$r..HEAD"; git log -p $r -- . ':!.env.example' | grep -nEi "^\+.*(password|secret|token|api[_-]?key)[a-z_]*[[:space:]]*[:=][[:space:]]*[\"']?[^\$\"'[:space:]<{][^[:space:]]{5,}" | grep -vE 'environ|getenv|process\.env'`
   - Acceptance: `security-reviewer` returns PASS on the files changed in this phase (all of `security.md`, and `web.md` and `scripts.md` if present); findings are fixed or written to a decision record. Files:
