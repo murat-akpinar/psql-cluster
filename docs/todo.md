@@ -209,7 +209,7 @@ Rules:
   - Acceptance: growing replication lag, a long-running transaction, getting close to the `max_connections` limit, transaction ID age (wraparound) and a checksum failure raise an alert
   - Acceptance: an alert comes at least 30 days before the certificates expire (all three nodes' expire on the same day)
 
-- [ ] How the application connects
+- [x] How the application connects
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: the owner of the tables and the application's role are separate; the application role cannot drop a table, connect to another database or go over its connection limit

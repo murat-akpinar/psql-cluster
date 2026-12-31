@@ -30,6 +30,8 @@ CREATE OR REPLACE FUNCTION pgbouncer.user_lookup(name text) RETURNS TABLE (usena
       AND rolpassword IS NOT NULL AND (rolvaliduntil IS NULL OR rolvaliduntil > now())
   $$;
 REVOKE ALL ON FUNCTION pgbouncer.user_lookup(text) FROM PUBLIC;
+-- scripts/create-app.sql takes this away from PUBLIC.
+GRANT CONNECT ON DATABASE postgres TO pgbouncer;
 GRANT USAGE ON SCHEMA pgbouncer TO pgbouncer;
 GRANT EXECUTE ON FUNCTION pgbouncer.user_lookup(text) TO pgbouncer;
 COMMIT;

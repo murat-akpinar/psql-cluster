@@ -25,6 +25,7 @@
 - Find what would stop a PostgreSQL 14 to 18 upgrade
 - Rehearse the PostgreSQL 14 to 16 to 18 upgrade and find indexes to rebuild
 - Tell a person when the cluster needs one
+- Give each application its own roles and let quiet connections live
 
 ### Fixes
 

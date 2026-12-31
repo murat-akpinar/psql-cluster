@@ -1230,6 +1230,145 @@ def check_backup_alerts():
     assert len(monitored([old] * 65)[0]) == 1
 
 
+@contextlib.contextmanager
+def throwaway_postgres():
+    """psql in a new server that ends with the block: run(role, database, sql, *options) gives exit code and output."""
+    name = f"create-app-test-{os.getpid()}"
+    subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "--network", "none", "--tmpfs", "/var/lib/postgresql",
+                    "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "postgres:18.7-trixie", "-c", "fsync=off"],
+                   check=True, capture_output=True, timeout=60)
+
+    def run(role, database, sql, *options):
+        done = subprocess.run(["docker", "exec", "-i", name, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", role, "-d", database, *options],
+                              input=sql, capture_output=True, text=True, timeout=30)
+        return done.returncode, done.stdout + done.stderr
+
+    try:
+        # The server of the image's first setup does not listen on TCP.
+        until = time.monotonic() + 60
+        while subprocess.run(["docker", "exec", name, "pg_isready", "-qh", "127.0.0.1"], timeout=10).returncode:
+            assert time.monotonic() < until, "the throwaway server did not start"
+            time.sleep(0.2)
+        yield run
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+
+
+class CreateApp:
+    """scripts/create-app.sql in the throwaway server, and what each role can do afterwards."""
+    source = pathlib.Path(__file__).resolve().parent.parent
+    script = (source / "scripts/create-app.sql").read_text()
+
+    def __init__(self, run):
+        self.run = run
+
+    def works(self, role, database, sql, *options):
+        code, shown = self.run(role, database, sql, *options)
+        assert code == 0, f"{role} in {database}: {sql[:60]}: {shown}"
+        return shown
+
+    def refused(self, reason, role, database, sql, *options):
+        code, shown = self.run(role, database, sql, *options)
+        assert code != 0 and reason in shown, f"{role} in {database}: {sql[:60]!r} {options} is not refused with {reason!r}: {shown}"
+
+    def create(self, app, *options):
+        return self.works("postgres", "postgres", self.script, "-v", f"app={app}", *options)
+
+    def create_refused(self, reason, app):
+        self.refused(reason, "postgres", "postgres", self.script, "-v", f"app={app}")
+
+
+def check_app_permissions(server):
+    server.works("shop_owner", "shop", "CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY, s serial, a text); CREATE SCHEMA more; CREATE TABLE more.t (a int)")
+    server.works("shop", "shop", "INSERT INTO t (a) VALUES ('x'); UPDATE t SET a = 'y'; INSERT INTO more.t VALUES (1); DELETE FROM more.t; CREATE TEMP TABLE own (a int)")
+    assert server.works("shop", "shop", "SELECT id, s, a FROM t") == "1|1|y\n"
+    server.refused("must be owner of table t", "shop", "shop", "DROP TABLE t")
+    server.refused("must be owner of table t", "shop", "shop", "ALTER TABLE t ADD b int")
+    server.refused("permission denied for schema public", "shop", "shop", "CREATE TABLE mine (a int)")
+    server.refused("permission denied", "shop", "shop", "SET ROLE shop_owner")
+    for database in ("postgres", "template1", "other"):
+        server.refused("permission denied for database", "shop", database, "SELECT 1")
+    server.refused("permission denied for database", "somebody", "shop", "SELECT 1")
+    server.works("rewind", "postgres", "SELECT 1")
+    # The role of PgBouncer may come later than the first application.
+    server.works("postgres", "postgres", "\\setenv PGBOUNCER_PASSWORD unused\n" + (server.source / "image/pgbouncer-role.sql").read_text())
+    server.works("pgbouncer", "postgres", "SELECT * FROM pgbouncer.user_lookup('shop')")
+
+
+def check_app_connection_limit(server):
+    with contextlib.ExitStack() as open_connections:
+        for _ in range(2):
+            sleeper = threading.Thread(target=server.run, args=("shop", "shop", "SELECT pg_sleep(25)"))
+            sleeper.start()
+            open_connections.callback(sleeper.join)
+        until = time.monotonic() + 10
+        while server.works("postgres", "postgres", "SELECT count(*) FROM pg_stat_activity WHERE usename = 'shop'") != "2\n":
+            assert time.monotonic() < until, "the two connections did not open"
+        server.refused("too many connections for role", "shop", "shop", "SELECT 1")
+        server.works("postgres", "postgres", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'shop'")
+
+
+def check_create_app_again(server):
+    state = """SELECT rolname, rolconnlimit FROM pg_roles ORDER BY 1; SELECT datname, datdba, datacl FROM pg_database ORDER BY 1;
+        SELECT oid::regclass, relacl FROM pg_class WHERE relname = 't' ORDER BY 1; SELECT defaclrole, defaclnamespace, defaclobjtype, defaclacl FROM pg_default_acl ORDER BY 1, 2, 3"""
+    before = server.works("postgres", "shop", state)
+    server.create("shop", "-v", "limit=2")
+    assert server.works("postgres", "shop", state) == before, "a second run changed something"
+    # The script is a superuser in a database whose owner decides what a name without a schema means.
+    server.works("shop_owner", "shop", """CREATE FUNCTION public.format(text, name, text) RETURNS text LANGUAGE plpgsql
+        AS $$ BEGIN RAISE EXCEPTION 'the planted function ran as %', current_user; END $$;
+        ALTER DATABASE shop SET search_path = public, pg_catalog""")
+    server.create("shop", "-v", "limit=2")
+
+
+def check_create_app_refuses(server):
+    for name, reason in {"postgres": "is not a plain role", "rewind": "belongs to the cluster", "template1": "belongs to the cluster",
+                         "x" * 58: "57", "": "57", "dbname=postgres": "57", "other_owner": "_owner", "old_one": "is owned by postgres"}.items():
+        server.create_refused(reason, name)
+    server.refused("-v app=", "postgres", "postgres", server.script)
+    server.works("postgres", "postgres", "CREATE ROLE strong LOGIN; GRANT pg_execute_server_program TO strong")
+    server.create_refused("strong is a member of pg_execute_server_program", "strong")
+    assert server.works("postgres", "postgres", "SELECT rolname FROM pg_roles WHERE rolname LIKE '%owner' ORDER BY 1") == \
+        "My-Shop_owner\nother_owner\npg_database_owner\nshop_owner\n", "a refused run left a role behind"
+
+
+def check_single_role_app(server):
+    """Made with the earlier steps of docs/OPERASYON.md: one role that owns everything."""
+    server.works("postgres", "postgres", "CREATE ROLE early LOGIN")
+    server.works("postgres", "postgres", "CREATE DATABASE early OWNER early")
+    server.works("early", "early", "CREATE TABLE t (id serial, a int); INSERT INTO t (a) VALUES (7)")
+    # An upgraded PostgreSQL 14 database has this owner and this right for everybody; the other rights were given by hand.
+    server.works("postgres", "early", "ALTER SCHEMA public OWNER TO postgres; GRANT CREATE ON SCHEMA public TO PUBLIC, early; CREATE ROLE report LOGIN; CREATE ROLE stream LOGIN REPLICATION")
+    server.create_refused("REASSIGN OWNED BY early TO early_owner", "early")
+    server.works("postgres", "early", "REASSIGN OWNED BY early TO early_owner; GRANT CREATE ON DATABASE early TO early; GRANT TRUNCATE ON t TO early; ALTER DEFAULT PRIVILEGES FOR ROLE early_owner GRANT ALL ON TABLES TO early")
+    shown = server.create("early")
+    for role in ("report", "stream"):
+        assert f"database early is now closed to {role}" in shown, f"{role} lost its access and is not named: {shown}"
+    server.works("early_owner", "early", "CREATE TABLE migrated (a int)")
+    server.refused("permission denied for schema public", "early", "early", "CREATE TABLE mine (a int)")
+    server.refused("permission denied for database", "early", "early", "CREATE SCHEMA mine")
+    for table in ("t", "migrated"):
+        server.refused(f"permission denied for table {table}", "early", "early", f"TRUNCATE {table}")
+    assert server.works("early", "early", "INSERT INTO t (a) VALUES (8); SELECT a FROM t ORDER BY 1") == "7\n8\n"
+    server.refused("must be owner of table t", "early", "early", "DROP TABLE t")
+    server.works("postgres", "postgres", "GRANT early_owner TO early")
+    server.create_refused("early is a member of early_owner", "early")
+
+
+def check_create_app():
+    with throwaway_postgres() as run:
+        server = CreateApp(run)
+        server.works("postgres", "postgres", "CREATE ROLE rewind LOGIN; CREATE ROLE somebody LOGIN; CREATE DATABASE old_one")
+        shown = server.create("shop", "-v", "limit=2")
+        assert "old_one" in shown, f"a database that is still open to everybody is not named: {shown}"
+        assert "database postgres is now closed to somebody" in shown and "shop is now closed" not in shown, shown
+        assert "now closed" not in server.create("other")
+        server.create("My-Shop")
+        for check in (check_app_permissions, check_app_connection_limit, check_create_app_again, check_create_app_refuses, check_single_role_app):
+            check(server)
+
+
+
 check_passwords_not_logged()
 check_init_secrets()
 check_no_core_dump()
@@ -1261,4 +1400,5 @@ check_node_alerts()
 check_alert_text()
 check_changing_problems()
 check_backup_alerts()
+check_create_app()
 print("ok")

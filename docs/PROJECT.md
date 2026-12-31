@@ -47,3 +47,4 @@ Type: service, scripts
 - 009-imaj-taramasi.md — düzeltmesi olmayan açıklar kapıyı durdurmaz, istisnalar burada
 - 010-wal-replikada-bekler.md — `archive_mode=always`; WAL arşive girene kadar üç düğümde de durur
 - 011-izleme.md — her düğümde `monitor` servisi; uyarı ntfy'ye, nabız dışarıdaki bir servise
+- 012-uygulama-erisimi.md — uygulama başına sahip ve kullanıcı rolü; veritabanları herkese kapalı; HAProxy boşta 24 saat bekler

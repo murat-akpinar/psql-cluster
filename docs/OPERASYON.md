@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "İzleme ve uyarı", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında), "Güncelleme" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Bağlanmak", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "İzleme ve uyarı", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında), "Güncelleme" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -35,20 +35,54 @@ for i in 1 2 3; do COMPOSE_ENV_FILES=.env,lab/common.env,lab/node$i.env docker c
 
 ## Bağlanmak
 
-Uygulama kullanıcısı aç (`postgres` ağdan giremez):
+Her uygulamaya bir veritabanı ve iki rol aç; adı `uygulama` ise primary düğümde:
 
 ```bash
-docker compose exec db psql -U postgres     # primary düğümde
-```
-```sql
-CREATE ROLE uygulama LOGIN;
-\password uygulama
-CREATE DATABASE uygulama OWNER uygulama;
+docker compose exec -T db psql -U postgres -X -v app=uygulama < scripts/create-app.sql
+# Parolaları sorar. Seçenekler, parolanın özetinin PostgreSQL log'una yazılmasını önler.
+docker compose exec -e PGOPTIONS='-c log_statement=none -c log_min_duration_statement=-1 -c log_min_duration_sample=-1 -c log_transaction_sample_rate=0 -c log_min_error_statement=panic' \
+  db psql -U postgres -c '\password uygulama' -c '\password uygulama_owner'
 ```
 
-İstemci: `host=node1,node2,node3 port=5000 dbname=uygulama user=uygulama sslmode=verify-full sslrootcert=ca.crt`. Birden çok host desteklemeyen sürücüler için üç HAProxy'nin önüne DNS ya da sanal IP gerekir (henüz yok). `node1` adları 2026-12-31'den önce üretilmiş sertifikalarda yoktur: orada devralmadan sonra adla bağlanan istemci reddedilir, IP adresiyle bağlan.
+Ad harf, rakam, `_` ve `-` içerir, en çok 57 karakterdir, `_owner` ile bitmez.
 
-30 dakika hiç veri akmayan bağlantıyı HAProxy keser. Uzun `CREATE INDEX` ya da tablo yeniden yazımını 5000'den değil, doğrudan primary'nin `5432`'sinden çalıştır.
+| Rol | Ne yapar | Ne yapamaz |
+|---|---|---|
+| `uygulama_owner` | tabloların sahibi; migration bununla, 5000'den çalışır | bu betikle açılmış başka bir veritabanına bağlanmak |
+| `uygulama` | satır okur, yazar, siler; uygulama bununla bağlanır | tablo açmak, değiştirmek, silmek, boşaltmak (`TRUNCATE`); bu betikle açılmış başka bir veritabanına bağlanmak; bağlantı sınırını aşmak |
+
+- Sahibin sonradan açtığı tablo, sequence ve şemalarda `uygulama` yetkisini kendiliğinden alır. Tabloyu `postgres` açarsa almaz: migration'ı hep `uygulama_owner` ile çalıştır.
+- **Bağlantı sınırı** 60'tır (üç düğümün PgBouncer havuzu, 3 × 20) ve 5000'den gelenleri de sayar; başka değer için `-v limit=80`. Üç havuz sınırın tamamını kullanabilir: aynı rol 5000'den de bağlanıyorsa sınırı o kadar yükselt (`max_connections`'a dikkat). Sınır dolunca 5000'den gelen "too many connections for role" alır; 6432'deki istemci, o düğümün havuzunda açık bağlantı varsa bekler, yoksa aynı hatayı alır. `limit` verilmeden yeniden çalıştırmak sınırı 60'a döndürür.
+- İlk çalıştırma, herkesin `postgres` ve `template1` veritabanlarına bağlanma iznini de kaldırır; var olan bir veritabanında çalıştırılırsa orası da herkese kapanır. Erişimini kaybeden roller "is now closed to" satırlarında yazar; gerekene satırdaki `GRANT CONNECT`'i ver. Superuser, `pgbouncer` ve `rewind` etkilenmez.
+- Başka yolla açılan veritabanları (`CREATE DATABASE`) herkese, yani `uygulama`'ya da açıktır. Betik onlara dokunmaz; çalışırken gördüklerini "Still open to uygulama" satırıyla ve nasıl kapatılacağıyla yazar.
+- **Eskiden tek rolle açılmış uygulama** (`CREATE DATABASE uygulama OWNER uygulama`): betik "owns a database or tables" deyip durur ve çalıştırılacak `REASSIGN OWNED` satırını yazar. Satırı uygulamanın veritabanında `postgres` ile çalıştır (`psql -U postgres -d uygulama`), sonra betiği yeniden çalıştır. İkisinin arasında uygulama tablolarına erişemez: önce uygulamayı durdur.
+
+İstemci: `host=node1,node2,node3 port=5000 dbname=uygulama user=uygulama sslmode=verify-full sslrootcert=ca.crt connect_timeout=5`. Birden çok host desteklemeyen sürücüler için üç HAProxy'nin önüne DNS ya da sanal IP gerekir (henüz yok). `node1` adları 2026-12-31'den önce üretilmiş sertifikalarda yoktur: orada devralmadan sonra adla bağlanan istemci reddedilir, IP adresiyle bağlan.
+
+**Boşta bekleme.** 24 saat hiç veri akmayan bağlantıyı HAProxy keser; sessiz uzun sorgu ve boştaki havuz bağlantısı da buna girer, TCP keepalive sayılmaz. Daha uzun sürecek işi doğrudan primary'nin `5432`'sinden çalıştır. Ölen istemciyi keepalive 10 dakikada bulur. Aradaki başka bir güvenlik duvarının kendi süresi olabilir.
+
+### Devralmada istemci
+
+Devralmada açık bağlantılar kopar ve yazma yarım dakika kadar durur. İstemci yeniden bağlanıp işlemi **baştan** denemeli: birkaç kez, artan ve rastgele aralıklarla, toplamda bir devralmadan uzun süre (örnekte 120 saniye).
+
+Karşıdaki makinenin elektriği kesilirse istemciye haber gelmez. Bağlantıya `keepalives_idle=10 keepalives_interval=5 keepalives_count=3 tcp_user_timeout=25000` ekle: 25 saniyede fark eder, yoksa saatlerce bekleyebilir. Replika bekleyen `COMMIT`'in ise süresi yoktur; replika dönene kadar bekler.
+
+**`COMMIT`'e yanıt gelmediyse transaction yazılmış da olabilir, yazılmamış da.** Hata "yazılmadı" demek değildir; körlemesine tekrar aynı siparişi iki kez yazar, tekrar etmemek kaybedebilir. Çözüm:
+
+1. Her işe ilk denemeden **önce** bir kimlik ver (UUID; en iyisi isteği başlatan taraf üretsin) ve tabloda `PRIMARY KEY` ya da `UNIQUE` yap.
+2. Tekrarda aynı kimliği gönder: `INSERT … ON CONFLICT (request_id) DO UPDATE SET request_id = excluded.request_id RETURNING xmax = 0`. `false` dönerse ilk deneme yazılmıştır, bu da başarıdır. `DO NOTHING` kullanma: hiçbir şey yazmayan `COMMIT` replikayı beklemez, ilk deneme ise yalnızca primary'de kalmış olabilir.
+3. `UPDATE bakiye = bakiye - 10` gibi tekrarı zararlı işlemleri, kimliği yazan `INSERT` ile aynı transaction'a koy; `false` döndüyse gerisini atla.
+
+`COMMIT` sırasında isteği iptal etme (sürücünün iptali, `pg_cancel_backend`): PostgreSQL replikayı beklemeyi bırakır, "canceling wait for synchronous replication" uyarısıyla başarı döner ve o satır devralmada kaybolabilir.
+
+Çalışan örnek `lab/sample_client.py`'dir (Python, psycopg2). Tablosunu `uygulama_owner` açar: `CREATE TABLE orders (request_id uuid PRIMARY KEY, item text NOT NULL)`. 60 saniye yazar; bu sırada lab'da primary'yi öldür:
+
+```bash
+read -rs PGPASSWORD && export PGPASSWORD
+docker run --rm --network host -e PGPASSWORD -v ./certs/ca.crt:/certs/ca.crt:ro -v ./lab/sample_client.py:/sample_client.py:ro \
+  --tmpfs /var/lib/postgresql --entrypoint python3 "$(docker inspect -f '{{.Config.Image}}' pg1-db-1)" /sample_client.py 60 \
+  "host=127.0.0.11,127.0.0.12,127.0.0.13 port=5000 dbname=uygulama user=uygulama sslmode=verify-full sslrootcert=/certs/ca.crt connect_timeout=5"
+```
 
 **Başka superuser açma.** `pg_hba.conf` superuser'ı yalnızca adından tanır: ağdan reddedilen tek rol `postgres`'tir, `CREATE ROLE … SUPERUSER` ile açılan bir rol ağdan girebilir.
 
@@ -111,7 +145,7 @@ grep -q '^COMPOSE_PROFILES=' .env || printf '\nCOMPOSE_PROFILES=haproxy\n' >> .e
 | Kontrol sertifikası | `certs/ca.crt` ile doğrulanır; istemci sertifikası ve parola gerekmez |
 | Sıklık | 3 saniyede bir, 2 hatada düşür, 2 başarıda geri al |
 | Düğüm düşünce | açık bağlantılarını kes |
-| Boşta bekleme süresi | 30 dakika |
+| Boşta bekleme süresi | 24 saat, istemciye TCP keepalive ile; bir taraf kapattıysa 30 saniye |
 
 - **Yalnızca portun açık olduğuna bakan kontrol yetmez:** replikaların da 5432'si açıktır, yazmalar oraya gider.
 - Load balancer'ın düğümlere bağlandığı adres `CLIENT_CIDR` içinde olmalı; aralığı gerekenden geniş tutma. Güvenlik duvarında `5432` ve `8008` düğümlere açık kalır, ek olarak yalnızca o adrese açılır; düğümlere kapanırsa replikasyon ve yazmalar durur.
@@ -140,7 +174,7 @@ Her düğümde `6432`'yi dinler, aynı düğümdeki HAProxy'nin 5000 portundan p
 - Var olmayan rol "no such user", yanlış parola "authentication failed" yanıtı alır: 6432'ye ulaşabilen biri rol adlarını deneyerek bulabilir.
 - 6432'den superuser, `replicator`, `rewind`, parolası olmayan ve süresi dolmuş roller giremez.
 - Düğümler ve PostgreSQL logu istemcinin değil düğümün adresini görür; istemcinin adresi `docker compose logs pgbouncer`'dadır. 6432'ye kimin bağlanacağını güvenlik duvarında sınırla.
-- Devralmada açık bağlantılar hata alır; istemci yeniden denemeli.
+- Devralmada açık bağlantılar hata alır; istemci yeniden denemeli ([Devralmada istemci](#devralmada-istemci)).
 - PgBouncer yalnızca kendi düğümündeki HAProxy'ye bağlanır. O HAProxy düşerse bu düğümün 6432'si bağlantıyı kabul edip hata verir, libpq de listedeki sonraki düğüme geçmez. Docker çöken HAProxy'yi yeniden başlatır; elle durduruyorsan o düğümün PgBouncer'ını da durdur.
 
 **Havuz boyutu.** `PGBOUNCER_POOL_SIZE` (20) her düğümde kullanıcı ve veritabanı çifti başınadır; PgBouncer'da hepsini kapsayan bir sınır yoktur. Hesap: `çift sayısı × 3 × 20`, artı PgBouncer'ın parola sorgusu için 6, artı 5000'den ve 5432'den gelenler; toplam 197'yi geçmemeli (`max_connections` 200, 3'ü superuser'a ayrılı). Üç uygulama 186 eder, doğrudan bağlananlara 11 kalır. Daha fazlası gerekiyorsa boyutu düşür, üç düğümde `docker compose up -d --no-deps pgbouncer`. Lab'da düğüm başına 500 istemciyle PostgreSQL'de uygulamadan en çok 60 bağlantı görüldü.

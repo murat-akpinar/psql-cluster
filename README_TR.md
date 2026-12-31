@@ -77,12 +77,28 @@ Tek makine yalnızca denemek içindir; yüksek erişilebilirlik üç makine iste
 | `5001` | replikalar | biraz geriden gelebilen okumalar |
 | `6432` | PgBouncer üzerinden primary | çok sayıda istemci ya da kısa bağlantı |
 
+Her uygulamaya kendi veritabanını ve iki rol açın. Adı `app` olan uygulama için, primary'de:
+
+```bash
+docker compose exec -T db psql -U postgres -X -v app=app < scripts/create-app.sql
+docker compose exec -e PGOPTIONS='-c log_statement=none -c log_min_duration_statement=-1 -c log_min_duration_sample=-1 -c log_transaction_sample_rate=0 -c log_min_error_statement=panic' \
+  db psql -U postgres -c '\password app' -c '\password app_owner'   # özetler log'a düşmez
+```
+
+Uygulama `app` ile bağlanır; satır okur ve yazar, ama tablo silemez, başka bir uygulamanın böyle açılmış
+veritabanına giremez ve 60'tan çok bağlantı açamaz. Migration'lar `app_owner` ile çalışır. Düz `CREATE DATABASE` ile açılan
+veritabanı ise her role açıktır.
+
 ```
 host=node1,node2,node3 port=5000 dbname=app user=app sslmode=verify-full sslrootcert=ca.crt
 ```
 
 Aynı satır `port=6432` ile de çalışır. PgBouncer havuzu transaction düzeyindedir: migration, `pg_dump`,
 `LISTEN/NOTIFY`, oturum düzeyinde `SET` ve advisory lock `5000` portunda kalır.
+
+Devralmada bağlantılar kopar ve yazma yarım dakika kadar durur: yeniden bağlanıp tekrar deneyin. Yanıtı gelmeyen `COMMIT`
+**yazılmış olabilir**; her yazmaya tekrarı zararsız kılan bir kimlik verin: [`lab/sample_client.py`](lab/sample_client.py).
+HAProxy 24 saat sessiz kalan bağlantıyı keser.
 
 ## Parçaları açıp kapatmak
 

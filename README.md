@@ -76,12 +76,28 @@ One machine is for trying it out; high availability needs three. For those steps
 | `5001` | replicas | reads that may be slightly behind |
 | `6432` | primary, through PgBouncer | many clients or many short connections |
 
+Give each application its own database and two roles. On the primary, for an application called `app`:
+
+```bash
+docker compose exec -T db psql -U postgres -X -v app=app < scripts/create-app.sql
+docker compose exec -e PGOPTIONS='-c log_statement=none -c log_min_duration_statement=-1 -c log_min_duration_sample=-1 -c log_transaction_sample_rate=0 -c log_min_error_statement=panic' \
+  db psql -U postgres -c '\password app' -c '\password app_owner'   # keeps the hashes out of the log
+```
+
+The application connects as `app`, which reads and writes rows but cannot drop a table, open a database made this way
+for another application, or hold more than 60 connections. Migrations run as `app_owner`. A database made with a plain
+`CREATE DATABASE` is open to every role.
+
 ```
 host=node1,node2,node3 port=5000 dbname=app user=app sslmode=verify-full sslrootcert=ca.crt
 ```
 
 The same line works with `port=6432`. PgBouncer pools per transaction: migrations, `pg_dump`, `LISTEN/NOTIFY`,
 session-level `SET` and advisory locks stay on `5000`.
+
+In a failover, connections break and writes stop for about half a minute: reconnect and retry. A `COMMIT` that got no
+reply **may have been written**, so give each write an id that makes the retry harmless:
+[`lab/sample_client.py`](lab/sample_client.py). HAProxy cuts a connection that is silent for 24 hours.
 
 ## Turn parts on and off
 
