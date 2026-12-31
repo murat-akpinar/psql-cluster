@@ -1,4 +1,4 @@
-"""python3 -B scripts/update/test_check_upgrade.py: check-upgrade.sh against throwaway PostgreSQL servers (needs docker)."""
+"""python3 -B scripts/update/test_check_upgrade.py: check-upgrade.sh and test-upgrade.sh with throwaway servers (needs docker)."""
 import concurrent.futures
 import contextlib
 import os
@@ -12,8 +12,10 @@ import tempfile
 import time
 
 SCRIPT = pathlib.Path(__file__).with_name("check-upgrade.sh")
+REHEARSAL = SCRIPT.with_name("test-upgrade.sh")
 OLD = "postgres:14.25-trixie"
 NEW = "postgres:18.7-trixie"
+OTHER_GLIBC = "postgres:14.25-bookworm"
 ODD = "a=b 'x\"\n\x1b[31m"
 SETTINGS = ("-c", "wal_level=logical", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "max_prepared_transactions=5", "-c", "log_statement=all",
             "-c", "log_line_prefix=<%p %a> ")
@@ -286,6 +288,7 @@ def check_only_blocker():
         assert (code, findings(shown)) == (0, []), f"a database that is read only by default: {code} {shown}{errors}"
 
         old.sql("CREATE DATABASE latin TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C'")
+        old.sql('SET client_encoding = UTF8; CREATE COLLATION "\u00e9" (provider = icu, locale = \'fr\')', "latin")
         old.sql('SET client_encoding = UTF8; CREATE VIEW "caf\u00e9" AS SELECT pg_is_in_backup()', "latin")
         code, shown, errors = old.check()
         assert code == 1 and "caf\u00e9" in shown, f"a name outside ASCII in LATIN1: {code} {shown}{errors}"
@@ -398,6 +401,126 @@ def check_planted():
         assert code == 2 and "turkish" in errors, f"what is inside was never tried: {code} {errors}"
 
 
+# The database sorts by en_US. The indexes in the first part depend on an order that another glibc or ICU can change.
+SORTED = """
+CREATE COLLATION own (provider = icu, locale = 'de');
+CREATE TABLE words (a text CONSTRAINT by_default PRIMARY KEY, b text COLLATE "C", c text COLLATE "tr-x-icu", d text COLLATE own, n int);
+CREATE INDEX by_icu ON words (n, c);
+CREATE INDEX by_own ON words (lower(d));
+CREATE TYPE span AS RANGE (subtype = text);
+CREATE TYPE pair AS (n int, t text);
+CREATE DOMAIN pairs AS pair[];
+CREATE TABLE inside (r span, p pair, ps pairs, a text, b text, n int);
+CREATE INDEX by_range ON inside USING gist (r);
+CREATE INDEX by_pair ON inside (p);
+CREATE INDEX by_pairs ON inside (ps);
+CREATE INDEX by_condition ON inside (n) WHERE a > 'coop';
+CREATE INDEX by_comparison ON inside ((a < b));
+CREATE INDEX by_greatest ON inside ((greatest(a, b) = 'x'));
+
+CREATE INDEX by_equality ON inside (n) WHERE a = 'coop' AND n > 5 AND b COLLATE "C" > 'coop';
+CREATE INDEX by_code ON words (b);
+CREATE INDEX by_pattern ON words (a text_pattern_ops);
+CREATE INDEX by_hash ON words USING hash (a);
+CREATE INDEX by_number ON words (n);
+"""
+
+
+def check_collation():
+    with server(OTHER_GLIBC, "--data-checksums") as old:
+        old.sql(SORTED)
+        old.sql("CREATE DATABASE plain TEMPLATE template0 LOCALE 'C'")
+        old.sql("CREATE TABLE words (a text PRIMARY KEY)", "plain")
+        code, shown, errors = old.check()
+        expected = {("ACTION", "postgres", f"public.{name}") for name in (
+            "by_default", "by_icu", "by_own", "by_range", "by_pair", "by_pairs", "by_condition", "by_comparison", "by_greatest")}
+        assert (code, set(findings(shown))) == (0, expected), f"indexes from another glibc: {code} {shown}{errors}"
+        assert shown.count("REINDEX") == 9 and "2.36" in shown and "2.41" in shown, f"what to do and why: {shown}"
+
+
+MANY_COLLATIONS = """
+DO $$ BEGIN
+  FOR n IN 1..2500 LOOP EXECUTE format('CREATE COLLATION %I (provider = icu, locale = %L)', rpad('c' || n, 60, 'x'), 'de'); END LOOP;
+END $$;
+"""
+
+
+def check_many_collations():
+    """More than fits into an argument of a program: one database must not stop the check of the next one."""
+    with server(OLD, "--data-checksums") as old:
+        old.sql("CREATE DATABASE a")
+        old.sql(MANY_COLLATIONS, "a")
+        old.sql("CREATE DATABASE b")
+        old.sql("CREATE VIEW monitor AS SELECT pg_is_in_backup()", "b")
+        code, shown, errors = old.check()
+        assert "CREATE VIEW public.monitor AS" in shown, f"the blocker in b is lost: {code} {shown}{errors}"
+        assert code == 2 and "database a" in errors and "database b" not in errors, f"{code} {shown}{errors}"
+
+
+def check_collation_recorded():
+    """The old server moved to the target's glibc earlier, without a REINDEX."""
+    with server(OLD, "--data-checksums") as old:
+        old.sql("CREATE TABLE words (a text PRIMARY KEY)")
+        old.sql("UPDATE pg_collation SET collversion = '2.31' WHERE collversion = '2.41'")
+        code, shown, errors = old.check()
+        assert (code, findings(shown)) == (0, [("ACTION", "postgres", "public.words_pkey")]), f"{code} {shown}{errors}"
+
+
+def rehearsal_leftovers(temp, name):
+    found = [entry.name for entry in pathlib.Path(temp).glob("tmp.*")]
+    for command in (["ps", "-aq", "--filter", f"name={name}"], ["volume", "ls", "-q", "--filter", f"name={name}"],
+                    ["images", "-q", f"test-upgrade:{name}"]):
+        found += docker(*command).split()
+    return found
+
+
+def rehearsal(temp, **env):
+    return subprocess.Popen([REHEARSAL, NEW], env={**os.environ, "TMPDIR": temp, **env}, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+
+
+def rehearsal_name(temp):
+    for _ in range(100):
+        # The first one is its own; check-upgrade.sh makes another one later.
+        names = [entry.name for entry in pathlib.Path(temp).glob("tmp.*")]
+        if names:
+            return names[0]
+        time.sleep(0.05)
+    raise AssertionError("the rehearsal does not start")
+
+
+def check_rehearsal():
+    with tempfile.TemporaryDirectory() as temp:
+        # Settings for a real server in the shell of the operator: the rehearsal must not follow them.
+        service = pathlib.Path(temp) / "service.conf"
+        service.write_text("[real]\nhost=127.0.0.1\nport=1\n")
+        run = rehearsal(temp, PGSERVICE="real", PGSERVICEFILE=str(service), PGDATABASE="real")
+        name = rehearsal_name(temp)
+        shown, errors = run.communicate(timeout=300)
+        assert run.returncode == 0 and shown.endswith("The rehearsal passed.\n"), f"{run.returncode} {shown}{errors}"
+        assert not rehearsal_leftovers(temp, name), "the rehearsal leaves something behind"
+
+
+def check_rehearsal_interrupted():
+    # While the image is built, while the containers start, while check-upgrade.sh runs.
+    for moment, how in ((0.5, signal.SIGINT), (4, signal.SIGINT), (12, signal.SIGTERM)):
+        with tempfile.TemporaryDirectory() as temp:
+            run = rehearsal(temp, ROWS="1000")
+            name = rehearsal_name(temp)
+            time.sleep(moment)
+            os.killpg(run.pid, how)
+            run.communicate(timeout=30)
+            assert run.returncode == 130, f"interrupted after {moment} s: {run.returncode}"
+            left = rehearsal_leftovers(temp, name)
+            assert not left, f"interrupted after {moment} s, it leaves {left}"
+
+
+def check_rehearsal_refuses():
+    for arguments, env, words in (([NEW], {"ROWS": "5; x"}, "ROWS"), (["no-such-image:1"], {}, "no-such-image:1")):
+        run = subprocess.run([REHEARSAL, *arguments], env={**os.environ, **env}, capture_output=True, text=True, timeout=30)
+        assert run.returncode == 1 and words in run.stderr, f"{words}: {run.returncode} {run.stderr}"
+
+
 def check_other_version():
     with server(NEW) as new:
         code, shown, errors = new.check()
@@ -408,6 +531,8 @@ if __name__ == "__main__":
     # All of them, or the ones that are named: test_check_upgrade.py check_clean
     checks = [value for name, value in list(globals().items()) if name.startswith("check_")
               and (len(sys.argv) == 1 or name in sys.argv[1:])]
+    # By far the longest one: started last, everything would wait for it.
+    checks.sort(key=lambda check: check is not check_rehearsal)
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         running = [pool.submit(check) for check in checks]
     failures = [f"{check.__name__}: {done.exception()}" for check, done in zip(checks, running) if done.exception()]

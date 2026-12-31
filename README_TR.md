@@ -50,6 +50,7 @@ HAProxy ve PgBouncer her düğümde çalışır; hangi düğümün adresi verili
 | **Yedek** | Haftalık tam, günlük fark, sürekli WAL arşivi, AES-256, yaklaşık dört hafta saklanır. |
 | **Güncelleme** | `scripts/update-node.sh` tek düğümü günceller; küme o düğümü kaybetmeye hazır değilse başlamaz. `--no-build` eski imaja döner. |
 | **Major yükseltme ön kontrolü** | `scripts/update/check-upgrade.sh`, PostgreSQL 14'ten 18'e `pg_upgrade`'i neyin durduracağını ve hangi işlerin kalacağını listeler. Salt okunur. |
+| **Major yükseltme provası** | `scripts/update/test-upgrade.sh`, örnek veriyi geçici konteynerlerde 14'ten 16 üzerinden 18'e taşır ve her tabloyu karşılaştırır. |
 | **Güvenlik** | Her yerde TLS, etcd için istemci sertifikası, `postgres` ağdan giremez, root olmayan salt okunur container'lar. |
 
 ## Tek Linux makinede denemek

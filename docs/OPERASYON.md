@@ -311,9 +311,52 @@ Bilinmesi gerekenler:
 - **Unlogged partitioned table** listelenmez: yükseltmeyi durdurmadı. Ana tablo kendiliğinden logged oldu, parçalar olduğu gibi kaldı.
 - **Metin olarak saklanan fonksiyon gövdeleri denenmez.** 18'de olmayan bir şeyi (`pg_start_backup`, `pg_stat_bgwriter.buffers_backend`) kullanan fonksiyon yükseltmeyi durdurmaz, ilk çağrıda hata verir.
 - **Bağlantıya kapalı veritabanı** engel olarak yazılır, içi denetlenmez. Açtıktan sonra yeniden çalıştır.
-- **Aynı veritabanında nesne yaratabilen biri** kasıtlı kodla o veritabanındaki bir engeli gizleyebilir. Parolaya, eski sunucuya ve öteki veritabanlarının sonucuna ulaşamaz.
-- **Denetlenmeyenler:** tablespace'ler ve başka bir glibc ile kurulmuş metin index'leri (sıralama değişmiş olabilir, `REINDEX` ister).
+- **Aynı veritabanında nesne yaratabilen biri** kasıtlı kodla o veritabanındaki bir engeli ya da ICU index'inin `REINDEX` satırını gizleyebilir. Parolaya, eski sunucuya ve öteki veritabanlarının sonucuna ulaşamaz.
+- **Metin index'leri:** eski sunucunun glibc'si ya da ICU'su hedef imajdakinden farklıysa sıralama değişmiş olabilir; `pg_upgrade` index'i olduğu gibi kopyalar ve sorgular satır kaçırabilir. Bu index'ler `REINDEX` ile listelenir. `C`, `C.UTF-8`, `text_pattern_ops` ve hash index'leri etkilenmez, listelenmez.
+- **Denetlenmeyenler:** tablespace'ler, metni kendi içinde sıralayan bir fonksiyona ya da satır karşılaştırmasına (`ROW(a, b) < ROW(c, d)`) kurulu index'ler ve metne göre `RANGE` ile bölünmüş tablolar (sıralama değiştiyse satır yanlış parçada kalabilir, `REINDEX` bunu düzeltmez).
 - **Ayarlar taşınmaz:** `pg_upgrade` `postgresql.conf`'u kopyalamaz. `shared_preload_libraries` isteyen eklentilerde (pgAudit, pg_cron) yeni kümede de ayarla.
+
+## Major yükseltme provası
+
+```bash
+scripts/update/test-upgrade.sh                                     # compose.yaml'daki imaja
+ROWS=3000000 scripts/update/test-upgrade.sh postgres:18.7-trixie   # daha çok satır, başka imaj
+```
+
+Kendi kurduğu PostgreSQL 14'e örnek veri ve engeller koyar, 14 → 16 → 18 geçişini yapar. Kendi konteynerleri, volume'ü ve imajı vardır; bitince ve Ctrl-C'de siler, pg1–pg3'e dokunmaz. Gerçek veriyi denemez. İlk çalıştırmada iki resmi PostgreSQL 14 imajını ve 16'yı indirir. Dönüş: `0` her adım beklendiği gibi, `1` ilk sapmada durdu.
+
+Denedikleri: ön kontrol her engeli yazıyor ve `pg_upgrade --check` aynılarını reddediyor; yarıda kalan adımdan sonra eski sürüm aynı içerikle yeniden açılıyor; her adımda bütün tabloların satır sayısı ve içerik özeti eşit, `pg_amcheck` temiz, sequence'lar kaldığı yerden sürüyor, eklentiler çalışıyor.
+
+### Adımlar
+
+Prova bunları bu sırayla yapar. Çalışan Patroni kümesine taşımak ayrı bir iştir (`docs/decisions/007-major-yukseltme.md`). Gerçek veride önce yedek al. 16 durağı zorunlu değildir, `pg_upgrade` 14'ten 18'e doğrudan da geçer.
+
+1. Kesintiden önce `check-upgrade.sh`; `BLOCKS` satırlarını düzelt, `0` dönene kadar yinele. `ACTION` satırlarını sakla.
+2. Uygulamayı durdur, mantıksal slot'ları sil, eski sunucuyu düzgün kapat.
+3. Eskisinde sağlama yoksa: `pg_checksums --enable -D <eski>`.
+4. Yeni sürümle boş dizin: `initdb --data-checksums -U <kuran rol> -D <yeni>`.
+5. `pg_upgrade --check -b <eski bin> -B <yeni bin> -d <eski> -D <yeni>`, temizse `--check` olmadan.
+6. `postgresql.conf` ve `pg_hba.conf` ayarlarını yeni dizine elle taşı, yeni sunucuyu aç.
+7. `pg_upgrade` `update_extensions.sql` bıraktıysa çalıştır.
+8. Ön kontrolün "REINDEX after the upgrade" dediği index'lere `REINDEX INDEX`. Bu bitmeden uygulamayı açma.
+9. `vacuumdb --all --analyze`: 16'ya geçerken istatistikler taşınmaz, onlarsız sorgular yavaş kalır. 18'e geçerken çoğu taşınır, gerisi için yine çalıştır.
+10. `pg_amcheck --all --install-missing --heapallindexed`, sonra uygulamayı aç.
+
+16 üzerinden gidiyorsan 4–7 ve 9'u 18 için yinele; `REINDEX` yalnızca glibc ya da ICU'nun değiştiği adımda gerekir.
+
+**Adım yarıda kalırsa:** varsayılan kopyalama kipinde eski dizin değişmez. Yeni dizini kullanma, eski sürümü eski dizinden aç, engeli düzelt, boş bir dizinle yinele. `--link` ve `--swap` daha hızlıdır ama bu geri dönüşü bozar; prova onları denemez. Kopyalama eski veri kadar boş yer ister.
+
+### Ölçülen süre
+
+Bu makinede (NVMe, 12 çekirdek), `ROWS=3000000` ile 2,3 GB veri, hedef `psql-cluster` imajı:
+
+| İş | 14 → 16 | 16 → 18 |
+|---|---|---|
+| `pg_upgrade` (kopyalama) | 5,6 sn | 3,9 sn |
+| `REINDEX` (4 metin index'i, biri trigram) | 46 sn | gerekmedi |
+| `vacuumdb --analyze` | 1,1 sn | 1,2 sn |
+
+Süreyi `REINDEX` belirler. Kopyalama ve `REINDEX` veriyle büyür; yavaş diskte daha uzun sürer. Tabloda `initdb`, sunucuyu açıp kapatma, `pg_checksums` ve `pg_amcheck` yok; kesintiyi hesaplarken ekle.
 
 ## Yedek
 

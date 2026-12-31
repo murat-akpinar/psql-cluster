@@ -49,6 +49,7 @@ HAProxy and PgBouncer run on every node, so any node's address works. Both can b
 | **Backups** | Weekly full, daily differential, continuous WAL archive, AES-256, kept for about four weeks. |
 | **Updates** | `scripts/update-node.sh` updates one node and refuses to start if the cluster can't spare it. `--no-build` goes back to the old image. |
 | **Major upgrade check** | `scripts/update/check-upgrade.sh` lists what would stop or follow a PostgreSQL 14 to 18 `pg_upgrade`. Read-only. |
+| **Major upgrade rehearsal** | `scripts/update/test-upgrade.sh` takes planted data from 14 over 16 to 18 in throwaway containers and compares every table. |
 | **Security** | TLS everywhere, client certificates for etcd, no network login for `postgres`, non-root read-only containers. |
 
 ## Try it on one Linux machine

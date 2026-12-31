@@ -171,7 +171,7 @@ Rules:
   - Acceptance: a clean PG14 gives no finding and returns 0; a database it cannot read is an error, not a clean result
   - Acceptance: it writes nothing: every session is read-only
 
-- [ ] Rehearse the PG14 → 16 → 18 upgrade
+- [x] Rehearse the PG14 → 16 → 18 upgrade
   - Uses: `scripts/update/check-upgrade.sh`
   - Produces: `scripts/update/test-upgrade.sh` (throwaway containers and volumes only; never touches pg1 to pg3)
   - Run: opus/high
@@ -190,7 +190,7 @@ Rules:
   - Acceptance: tests pass → `python3 -B image/test_cluster.py`
   - Acceptance: the upgrade check passes against real servers → `python3 -B scripts/update/test_check_upgrade.py`
   - Acceptance: smoke run in the lab: set up, shut the primary down, bring it back → `cluster.py healthy` on all three nodes
-  - Acceptance: format and lint clean → `shellcheck scripts/*.sh image/entrypoint.sh`
+  - Acceptance: format and lint clean → `shellcheck scripts/*.sh scripts/update/*.sh image/entrypoint.sh`
   - Acceptance: image scan clean → `trivy image --ignore-unfixed --severity CRITICAL,HIGH <image>` for both images; exceptions are in `docs/decisions/009-imaj-taramasi.md`
   - Acceptance: no secret leaks → every match is looked at and none is a real value (code such as `password=payload.password` matches too; name the matches in **Verification**, a secret's value is never printed there) (Phase 1 scans the whole history, later phases start at the previous `chore: close phase` commit):
     `r=$(git log --grep='^chore: close phase' -1 --format=%H); [ -n "$r" ] && r="$r..HEAD"; git log -p $r -- . ':!.env.example' | grep -nEi "^\+.*(password|secret|token|api[_-]?key)[a-z_]*[[:space:]]*[:=][[:space:]]*[\"']?[^\$\"'[:space:]<{][^[:space:]]{5,}" | grep -vE 'environ|getenv|process\.env'`
@@ -249,7 +249,7 @@ Rules:
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: tests pass → `python3 -B image/test_cluster.py`
   - Acceptance: smoke run in the lab: set up, shut the primary down, bring it back → `cluster.py healthy` on all three nodes
-  - Acceptance: format and lint clean → `shellcheck scripts/*.sh image/entrypoint.sh`
+  - Acceptance: format and lint clean → `shellcheck scripts/*.sh scripts/update/*.sh image/entrypoint.sh`
   - Acceptance: image scan clean → `trivy image --ignore-unfixed --severity CRITICAL,HIGH <image>` for both images; exceptions are in `docs/decisions/009-imaj-taramasi.md`
   - Acceptance: no secret leaks → every match is looked at and none is a real value (code such as `password=payload.password` matches too; name the matches in **Verification**, a secret's value is never printed there) (Phase 1 scans the whole history, later phases start at the previous `chore: close phase` commit):
     `r=$(git log --grep='^chore: close phase' -1 --format=%H); [ -n "$r" ] && r="$r..HEAD"; git log -p $r -- . ':!.env.example' | grep -nEi "^\+.*(password|secret|token|api[_-]?key)[a-z_]*[[:space:]]*[:=][[:space:]]*[\"']?[^\$\"'[:space:]<{][^[:space:]]{5,}" | grep -vE 'environ|getenv|process\.env'`

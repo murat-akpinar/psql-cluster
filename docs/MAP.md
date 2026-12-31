@@ -5,7 +5,7 @@ Bookmarks, read in every session: one line per directory, no file or function li
 ## Directories
 - `image/` → PostgreSQL, Patroni, etcd, pgBackRest ve PgBouncer imajı; küme kontrolü, yedek döngüsü, PgBouncer ayarı ve rolü
 - `haproxy/` → istemci yönlendirme ayarı
-- `scripts/` → host'ta çalışan betikler: ilk kurulum, düğüm güncelleme, erişim denetimi, lab'da devralma denemesi; `update/` → major yükseltme ön kontrolü
+- `scripts/` → host'ta çalışan betikler: ilk kurulum, düğüm güncelleme, erişim denetimi, lab'da devralma denemesi; `update/` → major yükseltme ön kontrolü ve provası
 - `lab/` → tek makinede üç düğüm için ortam dosyaları
 - `docs/` → araştırma, operasyon, kararlar, görevler
 

@@ -10,6 +10,8 @@ set -euo pipefail
 SOURCE=14
 TARGET=18
 MAX_LENGTH=400
+# It goes to psql as one argument, and Linux allows 128 KiB for that.
+MAX_ICU_BYTES=120000
 # For one database. The load runs code that anybody may have written, and that must not go on forever.
 TRIAL_SECONDS=${TRIAL_SECONDS:-900}
 
@@ -36,7 +38,8 @@ query() {
   { echo "BEGIN READ ONLY; SET LOCAL search_path = pg_catalog; SET LOCAL standard_conforming_strings = on;
           SET LOCAL statement_timeout = '5min'; SET LOCAL jit = off; SET LOCAL lock_timeout = '10s';"
     cat
-  } | old "$1" psql -XqAtwz0 -v ON_ERROR_STOP=1 -v target="$TARGET" -v libraries="$libraries" -v extensions="$extensions" -f -
+  } | old "$1" psql -XqAtwz0 -v ON_ERROR_STOP=1 -v target="$TARGET" -v libraries="$libraries" -v extensions="$extensions" \
+    -v glibc="$glibc" -v icu="$icu" -f -
 }
 
 cluster_sql() {
@@ -152,6 +155,70 @@ SELECT DISTINCT level, current_database(), name, reason FROM finding ORDER BY le
 SQL
 }
 
+# pg_upgrade copies an index as it is. Another glibc or ICU may sort text differently, and then the index misses rows.
+# The default collation has no version in 14: glibc has one for all its locales, so any of them tells it.
+collation_sql() {
+  cat << 'SQL'
+WITH RECURSIVE libc AS (
+  SELECT min(collversion) AS recorded, min(pg_collation_actual_version(oid)) AS actual
+  FROM pg_collation WHERE collprovider = 'c' AND collversion IS NOT NULL
+),
+sorting AS (
+  SELECT c.oid, format('%I.%I', nspname, collname) AS name, collprovider = 'i' AS is_icu,
+    CASE collprovider WHEN 'd' THEN datcollate ELSE collcollate END AS locale,
+    coalesce(collversion, libc.recorded) AS recorded, coalesce(pg_collation_actual_version(c.oid), libc.actual) AS actual
+  FROM pg_collation c JOIN pg_namespace n ON n.oid = collnamespace CROSS JOIN libc
+  JOIN pg_database ON datname = current_database()
+),
+compared AS (
+  SELECT *, CASE WHEN is_icu THEN :'icu'::jsonb ->> name ELSE :'glibc' END AS target
+  FROM sorting WHERE is_icu OR locale !~* '^(C|POSIX)(\.|$)'
+),
+indexes AS (
+  SELECT c.oid, format('%I.%I', nspname, relname) AS name, amname, indcollation, indclass, concat(indexprs, indpred) AS expressions
+  FROM pg_index JOIN pg_class c ON c.oid = indexrelid JOIN pg_namespace n ON n.oid = relnamespace JOIN pg_am a ON a.oid = relam
+  WHERE relkind = 'i' AND c.oid >= 16384 AND nspname !~ '^pg_(toast_)?temp_'
+),
+-- The types of the keys and what they are built of: a composite type or a range sorts text inside it.
+inside(name, type, collation_oid) AS (
+  SELECT name, atttypid, 0::oid FROM indexes i JOIN pg_attribute ON attrelid = i.oid WHERE amname <> 'hash'
+  UNION
+  SELECT name, next.type, next.collation_oid
+  FROM inside JOIN pg_type t ON t.oid = type CROSS JOIN LATERAL (
+    SELECT typbasetype, 0::oid WHERE typtype = 'd'
+    UNION ALL
+    SELECT typelem, 0::oid WHERE typelem <> 0
+    UNION ALL
+    SELECT rngsubtype, rngcollation FROM pg_range WHERE t.oid IN (rngtypid, rngmultitypid)
+    UNION ALL
+    SELECT atttypid, attcollation FROM pg_attribute WHERE attrelid = typrelid AND typtype = 'c' AND attnum > 0 AND NOT attisdropped
+  ) next(type, collation_oid)
+),
+sorted(name, collation_oid) AS (
+  SELECT name, key.collation_oid
+  FROM indexes CROSS JOIN LATERAL unnest(indcollation::oid[], indclass::oid[]) AS key(collation_oid, class_oid)
+  JOIN pg_opclass o ON o.oid = class_oid JOIN pg_collation c ON c.oid = key.collation_oid
+  WHERE opcname !~ '_pattern_ops$' AND NOT (amname = 'hash' AND collisdeterministic)
+  UNION
+  SELECT name, collation_oid FROM inside
+  UNION
+  -- <, <=, >= and > in an expression or a condition. The stored tree is the only place that has the collation.
+  SELECT name, found[2]::oid
+  FROM indexes CROSS JOIN LATERAL regexp_matches(expressions, ':opno (\d+) [^{}]*:inputcollid (\d+)', 'g') found
+  WHERE EXISTS (SELECT FROM pg_amop JOIN pg_am a ON a.oid = amopmethod WHERE amopopr = found[1]::oid AND amname = 'btree' AND amopstrategy <> 3)
+  UNION
+  SELECT name, found[1]::oid
+  FROM indexes CROSS JOIN LATERAL regexp_matches(expressions, '\{MINMAX [^{}]*:inputcollid (\d+)', 'g') found
+)
+SELECT DISTINCT 'ACTION', current_database(), sorted.name,
+  format('sorted by %s of %s %s, the target image has %s: REINDEX after the upgrade', s.name, CASE WHEN is_icu THEN 'ICU' ELSE 'glibc' END,
+    CASE WHEN recorded IS DISTINCT FROM target THEN coalesce(recorded, 'unknown') ELSE coalesce(actual, 'unknown') END, coalesce(target, 'unknown'))
+FROM sorted JOIN compared s ON s.oid = collation_oid
+WHERE recorded IS DISTINCT FROM target OR actual IS DISTINCT FROM target
+ORDER BY 3, 4
+SQL
+}
+
 finding() {
   printf '%s\t%s\t%s\t%s\n' "$1" "$(clean "$2")" "$(clean "$3")" "$(clean "$4")"
   if [ "$1" = BLOCKS ]; then blocks=$((blocks + 1)); else actions=$((actions + 1)); fi
@@ -178,6 +245,8 @@ reached() {
 # could have written it. So the trial server is a container of its own, without network, passwords and mounted files, and
 # each database gets a new one: the code could change what the next database finds.
 start_trial() {
+  # The one of a database whose check failed.
+  docker rm -fv "$trial" > /dev/null 2>&1 || true
   # The local log driver: a failed statement with a password in it goes away with the container.
   # shellcheck disable=SC2016
   setsid -w docker run -d --name "$trial" --pull never --init --network none --user postgres --read-only --tmpfs /tmp:size=1g --cap-drop ALL \
@@ -264,13 +333,28 @@ try_schema() {
   fi
 }
 
+# The versions depend on the locale, so they are asked where the schema, with its own collations, has just been loaded.
+read_icu() {
+  icu=$(timeout --foreground 60 docker exec -i -e PGDATABASE="$1" -e PGCLIENTENCODING=UTF8 "$trial" psql -XqAtw -v ON_ERROR_STOP=1 -f - 2> "$work/errors" << 'SQL' | head -c "$MAX_ICU_BYTES"
+SET search_path = pg_catalog;
+SELECT coalesce(jsonb_object_agg(format('%I.%I', nspname, collname), pg_collation_actual_version(c.oid)), '{}')
+FROM pg_collation c JOIN pg_namespace n ON n.oid = collnamespace WHERE collprovider = 'i'
+SQL
+  ) || {
+    echo "its ICU collations could not be read; together they may have $MAX_ICU_BYTES bytes" >> "$work/errors"
+    return 1
+  }
+}
+
 check_database() {
+  icu='{}'
   reached "$1" && report "$1" database_sql || return 1
   # pg_dump cannot reach such a name; it is a finding already.
   [[ $1 != *[$'\n\r']* ]] || return 0
   start_trial
   load_globals || return 1
   try_schema "$1" || return 1
+  read_icu "$1" && report "$1" collation_sql || return 1
   docker rm -fv "$trial" > /dev/null
 }
 
@@ -308,7 +392,7 @@ start_reader() {
 
 main() {
   local first=${PGDATABASE:-postgres} version creator standby preload database unread=0
-  blocks=0 actions=0 globals_shown=no
+  blocks=0 actions=0 globals_shown=no icu='{}'
   export LC_ALL=C.UTF-8 PGAPPNAME=check-upgrade PGCONNECT_TIMEOUT=${PGCONNECT_TIMEOUT:-10} PGCLIENTENCODING=UTF8
   export PGOPTIONS="${PGOPTIONS:-} -c default_transaction_read_only=on"
   work=$(mktemp -d) || die "Cannot create a temporary directory."
@@ -321,6 +405,8 @@ main() {
   [ "$(docker exec "$reader" printenv PG_MAJOR)" = "$TARGET" ] || die "The target image is not PostgreSQL $TARGET."
   extensions=$(files "/usr/share/postgresql/$TARGET/extension" .control) || die "The target image is not one of the Debian based ones."
   libraries=$(files "/usr/lib/postgresql/$TARGET/lib" .so) || die "The target image is not one of the Debian based ones."
+  glibc=$(docker exec "$reader" getconf GNU_LIBC_VERSION) || die "The target image is not one of the Debian based ones."
+  glibc=${glibc#glibc }
 
   query "$first" > "$work/rows" 2> "$work/errors" << 'SQL' || die "Cannot connect: $(< "$work/errors")"
 SELECT current_setting('server_version_num')::int / 10000, oid = 10, pg_is_in_recovery(), (SELECT rolname FROM pg_roles WHERE oid = 10)
