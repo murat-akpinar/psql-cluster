@@ -263,7 +263,7 @@ Betik; küme sağlıklı değilse, etcd'nin oy kullanan üç üyesi yoksa ya da 
 
 Denemede üç düğüm sürekli yazarken yeni etikete, sonra eskisine geçirildi: düğüm başına yaklaşık bir dakika, en uzun yazma arası 7 saniye, onaylanan 62.850 satırın hepsi duruyordu.
 
-**Major sürüm:** bu betikle yapılmaz.
+**Major sürüm:** bu betikle yapılmaz; önce "Major yükseltme ön kontrolü".
 
 ### Geri alma
 
@@ -285,6 +285,35 @@ Aynı major içinde. Eski imaj makinede durduğu için yeniden derlenmez; PGDG e
    ```
 
    Güncellenmiş başka düğüm varsa `cluster.py healthy` 0 dönünce 2. adımla sürdür.
+
+## Major yükseltme ön kontrolü
+
+PostgreSQL 14'ten 18'e `pg_upgrade` öncesinde neyin engel olduğunu, kesinti başlamadan listeler. Eski sunucuya hiçbir şey yazmaz; her oturum salt okunurdur. Docker olan ve eski sunucuya erişen bir makinede:
+
+```bash
+read -rs PGPASSWORD && export PGPASSWORD
+PGHOST=10.0.0.5 PGUSER=postgres scripts/update/check-upgrade.sh
+```
+
+**Primary'ye**, sunucuyu kuran rolle bağlan (çoğunlukla `postgres`; `pg_upgrade` başkasını kabul etmez). Bağlantı libpq'nun `PG*` değişkenleriyle kurulur. `psql` ve `pg_dump` hedef imajdan gelir, makinede kurulu olmaları gerekmez. Bu yüzden evdeki `~/.pgpass` ve `~/.postgresql` görünmez, dosyaları tam yoluyla ver (`PGPASSFILE`, `PGSSLROOTCERT`). Hedef imaj `compose.yaml`'daki imajdır ve bu makinede bulunmalıdır; başkası için adını argüman olarak ver (Debian tabanlı olmalı).
+
+İki yoldan bakar: `pg_upgrade --check`'in reddettiklerini ve sonradan iş çıkaranları sorgularla bulur; gerisi için şemayı (veri olmadan) `pg_upgrade` gibi okuyup geçici, boş bir PostgreSQL 18'e yükler ve hata veren her komutu yazar. Şemayı yüklemek içindeki kodu da çalıştırabilir; bu yüzden o sunucu ağı, parolası ve bağlı dosyası olmayan ayrı bir konteynerdir, her veritabanı için yenisi açılır (veritabanı başına birkaç saniye, en çok 2 GB bellek). 15 dakikada bitmeyen yükleme "NOT CHECKED" sayılır; çok büyük şemada `TRIAL_SECONDS` ile uzat. Konteynerler iş bitince ve Ctrl-C'de silinir. Şema okunurken tablolarda `ACCESS SHARE` kilidi durur: o sırada `ALTER TABLE` bekler, okuma ve yazma beklemez.
+
+Satırlar sekmeyle ayrılır: sınıf, veritabanı, nesne ya da komut, neden. Dönüş: `0` engel yok (`ACTION` olabilir), `1` engel var, `2` denetim tamamlanamadı; `2`'de liste eksiktir.
+
+- `BLOCKS`: `pg_upgrade`'i durdurur. Yanında "`--check` does not see it" yazanlarda `pg_upgrade --check` temiz der, asıl yükseltme yarıda kalır.
+- `ACTION`: yükseltmeden önce ya da sonra yapılacak iş.
+
+Bilinmesi gerekenler:
+
+- **Bir engel başka satırlar da doğurur.** Kitaplığı eksik bir eklentinin türünü kullanan tablolar da hata verir. Önce eklentiyi çöz, yeniden çalıştır.
+- **`search_path` satırları olasılıktır.** Fonksiyonun gerçekten başka şema kullanıp kullanmadığı dışarıdan anlaşılmaz. Kullanıyorsa sonraki `REINDEX` ya da `REFRESH` hata verir. SQL dilindeki bir fonksiyona kurulu index yükseltmeyi de durdurabilir; o zaman ayrıca `BLOCKS` olarak çıkar.
+- **Unlogged partitioned table** listelenmez: yükseltmeyi durdurmadı. Ana tablo kendiliğinden logged oldu, parçalar olduğu gibi kaldı.
+- **Metin olarak saklanan fonksiyon gövdeleri denenmez.** 18'de olmayan bir şeyi (`pg_start_backup`, `pg_stat_bgwriter.buffers_backend`) kullanan fonksiyon yükseltmeyi durdurmaz, ilk çağrıda hata verir.
+- **Bağlantıya kapalı veritabanı** engel olarak yazılır, içi denetlenmez. Açtıktan sonra yeniden çalıştır.
+- **Aynı veritabanında nesne yaratabilen biri** kasıtlı kodla o veritabanındaki bir engeli gizleyebilir. Parolaya, eski sunucuya ve öteki veritabanlarının sonucuna ulaşamaz.
+- **Denetlenmeyenler:** tablespace'ler ve başka bir glibc ile kurulmuş metin index'leri (sıralama değişmiş olabilir, `REINDEX` ister).
+- **Ayarlar taşınmaz:** `pg_upgrade` `postgresql.conf`'u kopyalamaz. `shared_preload_libraries` isteyen eklentilerde (pgAudit, pg_cron) yeni kümede de ayarla.
 
 ## Yedek
 

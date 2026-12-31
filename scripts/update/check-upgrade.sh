@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# Lists what stands in the way of pg_upgrade from PostgreSQL 14 to 18, in every database. Changes nothing there.
+#   PGHOST=10.0.0.5 PGUSER=postgres PGPASSWORD=... scripts/update/check-upgrade.sh [target image]
+# BLOCKS stops pg_upgrade, part of it only after "pg_upgrade --check" has passed. ACTION is work before or after it.
+# Returns 1 if something blocks, 2 if the check itself failed, so its answer is not complete.
+# Rules cover what pg_upgrade --check refuses and what needs work. For the rest the schema is loaded into an empty
+# server of the new version, the way pg_upgrade does it: docs/OPERASYON.md
+set -euo pipefail
+
+SOURCE=14
+TARGET=18
+MAX_LENGTH=400
+# For one database. The load runs code that anybody may have written, and that must not go on forever.
+TRIAL_SECONDS=${TRIAL_SECONDS:-900}
+
+# Names and server messages come from outside: a line break or an escape sequence must not reach the terminal.
+clean() {
+  local text=${1//[[:cntrl:]]/?}
+  if [ "${#text}" -gt "$MAX_LENGTH" ]; then text="${text:0:MAX_LENGTH}..."; fi
+  printf '%s' "$text"
+}
+
+warn() { printf '%s\n' "$(clean "$1")" >&2; }
+
+die() {
+  warn "$1"
+  exit 2
+}
+
+# Runs a program of the new version that connects to the old server, to the database $1.
+old() { docker exec -i -e PGDATABASE="$1" "$reader" "${@:2}"; }
+
+# Runs the SQL on standard input; every field ends in a zero byte. BEGIN READ ONLY and not only an option of the
+# connection: a pooler may drop those.
+query() {
+  { echo "BEGIN READ ONLY; SET LOCAL search_path = pg_catalog; SET LOCAL standard_conforming_strings = on;
+          SET LOCAL statement_timeout = '5min'; SET LOCAL jit = off; SET LOCAL lock_timeout = '10s';"
+    cat
+  } | old "$1" psql -XqAtwz0 -v ON_ERROR_STOP=1 -v target="$TARGET" -v libraries="$libraries" -v extensions="$extensions" -f -
+}
+
+cluster_sql() {
+  cat << 'SQL'
+SELECT 'BLOCKS', datname, '-', 'accepts no connections; pg_upgrade refuses that and it was NOT checked here'
+FROM pg_database WHERE datname <> 'template0' AND (NOT datallowconn OR datconnlimit = -2)
+UNION ALL
+SELECT 'BLOCKS', datname, '-', 'template0 must not accept connections' FROM pg_database WHERE datname = 'template0' AND datallowconn
+UNION ALL
+SELECT 'BLOCKS', datname, '-', 'line break in the database name: rename it; pg_upgrade --check does not see it' FROM pg_database WHERE datname ~ '[\n\r]'
+UNION ALL
+SELECT 'BLOCKS', database, gid, 'prepared transaction: commit it or roll it back' FROM pg_prepared_xacts
+UNION ALL
+SELECT 'ACTION', '-', 'data checksums', 'off here, on by default in ' || :'target' || ', and both must match: pg_checksums --enable on the stopped old server, or initdb --no-data-checksums'
+WHERE current_setting('data_checksums') = 'off'
+UNION ALL
+SELECT 'ACTION', '-', 'WAL segment size', format('%s here, 16MB by default, and both must match: initdb --wal-segsize', current_setting('wal_segment_size'))
+WHERE current_setting('wal_segment_size') <> '16MB'
+UNION ALL
+SELECT 'ACTION', '-', rolname, 'the server was created with this role, not with postgres: run initdb and pg_upgrade with -U and this name'
+FROM pg_roles WHERE oid = 10 AND rolname <> 'postgres'
+UNION ALL
+SELECT 'ACTION', '-', rolname, 'md5 password, deprecated in 18: set it again with password_encryption = scram-sha-256' FROM pg_authid WHERE rolpassword LIKE 'md5%'
+UNION ALL
+SELECT 'ACTION', database, slot_name, 'logical replication slot, not carried over from before 17: create it again' FROM pg_replication_slots WHERE slot_type = 'logical' AND NOT temporary
+UNION ALL
+SELECT 'ACTION', datname, subname, 'subscription, comes over disabled and without its table states: set it up again' FROM pg_subscription JOIN pg_database d ON d.oid = subdbid
+SQL
+}
+
+database_sql() {
+  cat << 'SQL'
+WITH RECURSIVE
+relation AS (
+  SELECT c.oid, relkind, format('%I.%I', nspname, relname) AS name
+  FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace
+  WHERE nspname NOT IN ('pg_catalog', 'information_schema') AND nspname !~ '^pg_(toast_)?temp_'
+),
+-- check.c, data_types_usage_checks: the types whose stored form or OIDs do not survive, and all types built on them.
+refused(oid, reason) AS (
+  SELECT oid, CASE typname WHEN 'aclitem' THEN 'its format changed in 16' ELSE 'it stores OIDs that change' END
+  FROM pg_type
+  WHERE typnamespace = 'pg_catalog'::regnamespace
+    AND typname IN ('regcollation', 'regconfig', 'regdictionary', 'regnamespace', 'regoper', 'regoperator', 'regproc', 'regprocedure', 'aclitem')
+  UNION
+  SELECT oid, 'it is the row type of a system table'
+  FROM pg_type WHERE typtype = 'c' AND (oid < 16384 OR typnamespace = 'information_schema'::regnamespace)
+  UNION
+  SELECT built.oid, reason
+  FROM refused CROSS JOIN LATERAL (
+    SELECT oid FROM pg_type WHERE (typbasetype = refused.oid AND typtype = 'd') OR (typelem = refused.oid AND typtype = 'b')
+    UNION ALL
+    SELECT reltype FROM pg_class c JOIN pg_attribute a ON attrelid = c.oid WHERE atttypid = refused.oid AND NOT attisdropped AND reltype <> 0
+    UNION ALL
+    SELECT rngtypid FROM pg_range WHERE rngsubtype = refused.oid
+  ) built
+),
+library AS (
+  SELECT format('%s', p.oid::regprocedure) AS function, probin, e.oid AS extension
+  FROM pg_proc p
+  LEFT JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'
+  LEFT JOIN pg_extension e ON e.oid = d.refobjid
+  WHERE prolang = (SELECT oid FROM pg_language WHERE lanname = 'c') AND probin IS NOT NULL AND p.oid >= 16384
+    AND (probin !~ '^(\$libdir/|[^/]+$)'
+      OR regexp_replace(probin, '^\$libdir/|\.so$', '', 'g') <> ALL (string_to_array(:'libraries', E'\n')))
+),
+extension AS (
+  SELECT e.oid, format('%I.%I', nspname, extname) AS name, extname FROM pg_extension e JOIN pg_namespace n ON n.oid = extnamespace
+),
+-- Everything an index or a materialized view calls, also through views, operators and other functions.
+uses(name, classid, objid) AS (
+  SELECT name, 'pg_class'::regclass::oid, oid FROM relation WHERE relkind = 'i'
+  UNION
+  SELECT name, 'pg_rewrite'::regclass::oid, w.oid FROM relation r JOIN pg_rewrite w ON ev_class = r.oid WHERE relkind = 'm'
+  UNION
+  SELECT name, next.classid, next.objid
+  FROM uses JOIN pg_depend d ON d.classid = uses.classid AND d.objid = uses.objid CROSS JOIN LATERAL (
+    SELECT refclassid, refobjid WHERE refclassid <> 'pg_class'::regclass
+    UNION ALL
+    SELECT 'pg_proc'::regclass, amproc FROM pg_opclass c JOIN pg_amproc ON amprocfamily = opcfamily
+    WHERE refclassid = 'pg_opclass'::regclass AND c.oid = refobjid
+    UNION ALL
+    SELECT 'pg_operator'::regclass, amopopr FROM pg_opclass c JOIN pg_amop ON amopfamily = opcfamily
+    WHERE refclassid = 'pg_opclass'::regclass AND c.oid = refobjid
+    UNION ALL
+    SELECT 'pg_rewrite'::regclass, w.oid FROM pg_rewrite w JOIN pg_class v ON v.oid = ev_class
+    WHERE refclassid = 'pg_class'::regclass AND ev_class = refobjid AND relkind = 'v'
+  ) next(classid, objid)
+),
+finding(level, name, reason) AS (
+  SELECT 'BLOCKS', format('%s.%I', name, attname), format('column type %s: %s', format_type(atttypid, NULL), reason)
+  FROM pg_attribute a JOIN relation r ON r.oid = attrelid JOIN refused ON refused.oid = atttypid
+  WHERE NOT attisdropped AND relkind IN ('r', 'm', 'i')
+  UNION ALL
+  SELECT 'BLOCKS', format('%s.%I', name, child.attname), 'NOT NULL in the parent table but not here: ALTER TABLE ... SET NOT NULL'
+  FROM pg_inherits JOIN relation r ON r.oid = inhrelid
+  JOIN pg_attribute child ON child.attrelid = inhrelid
+  JOIN pg_attribute parent ON parent.attrelid = inhparent AND parent.attname = child.attname
+  WHERE parent.attnum > 0 AND parent.attnotnull AND NOT child.attnotnull
+  UNION ALL
+  SELECT 'BLOCKS', coalesce(e.name, function), 'needs a library that the target image does not have: ' || probin
+  FROM library LEFT JOIN extension e ON e.oid = library.extension
+  UNION ALL
+  SELECT 'ACTION', name, 'extension not in the target image: it comes over, but cannot be updated or restored from a dump'
+  FROM extension e WHERE extname <> ALL (string_to_array(:'extensions', E'\n')) AND NOT EXISTS (SELECT FROM library WHERE extension = e.oid)
+  UNION ALL
+  SELECT 'ACTION', name, format('calls %s, which has no search_path of its own: since 17 it finds only pg_catalog during REINDEX and REFRESH. If it uses other names: ALTER FUNCTION ... SET search_path before the upgrade', p.oid::regprocedure)
+  FROM uses JOIN pg_proc p ON classid = 'pg_proc'::regclass AND objid = p.oid
+  WHERE p.oid >= 16384 AND prosqlbody IS NULL AND prolang IN (SELECT oid FROM pg_language WHERE lanname NOT IN ('c', 'internal'))
+    AND NOT EXISTS (SELECT FROM unnest(proconfig) setting WHERE setting LIKE 'search_path=%')
+)
+SELECT DISTINCT level, current_database(), name, reason FROM finding ORDER BY level DESC, name, reason
+SQL
+}
+
+finding() {
+  printf '%s\t%s\t%s\t%s\n' "$1" "$(clean "$2")" "$(clean "$3")" "$(clean "$4")"
+  if [ "$1" = BLOCKS ]; then blocks=$((blocks + 1)); else actions=$((actions + 1)); fi
+}
+
+# Prints and counts the findings of one database.
+report() {
+  local database=$1 level where name reason
+  "$2" | query "$database" > "$work/rows" 2> "$work/errors" || return 1
+  while IFS= read -r -d '' level && IFS= read -r -d '' where && IFS= read -r -d '' name && IFS= read -r -d '' reason; do
+    finding "$level" "$where" "$name" "$reason"
+  done < "$work/rows"
+}
+
+# A dbname in a service file or a pooler can lead to another database than the one that was asked for.
+reached() {
+  local actual
+  query "$1" <<< "SELECT current_database()" > "$work/rows" 2> "$work/errors" || return 1
+  IFS= read -r -d '' actual < "$work/rows"
+  [ "$actual" = "$1" ] || { echo "the connection leads to $actual instead" > "$work/errors"; return 1; }
+}
+
+# Loading a schema runs code from it: a partition key is evaluated when it is created, and any role of the old server
+# could have written it. So the trial server is a container of its own, without network, passwords and mounted files, and
+# each database gets a new one: the code could change what the next database finds.
+start_trial() {
+  # The local log driver: a failed statement with a password in it goes away with the container.
+  # shellcheck disable=SC2016
+  setsid -w docker run -d --name "$trial" --pull never --init --network none --user postgres --read-only --tmpfs /tmp:size=1g --cap-drop ALL \
+    --memory 2g --memory-swap 2g --pids-limit 200 --log-driver local \
+    --security-opt no-new-privileges -e PGOPTIONS="-c default_transaction_read_only=off" -e LC_ALL=C.UTF-8 -e PGHOST=/tmp -e PGUSER="$installer" --entrypoint bash "$image" -c '
+      export PATH=/usr/lib/postgresql/$PG_MAJOR/bin:$PATH
+      initdb -N -A trust -U "$PGUSER" -E UTF8 --locale=C.UTF-8 -D /tmp/data > /dev/null &&
+        exec postgres -D /tmp/data "$@"' - \
+    -b -c listen_addresses= -c unix_socket_directories=/tmp -c fsync=off -c "shared_preload_libraries=$preload" > /dev/null ||
+    die "Cannot start an empty PostgreSQL $TARGET."
+  for _ in $(seq 120); do
+    if docker exec "$trial" pg_isready -q; then return; fi
+    [ "$(docker inspect -f '{{.State.Running}}' "$trial")" = true ] || break
+    sleep 0.5
+  done
+  die "The empty PostgreSQL $TARGET does not start: $(docker logs --tail 5 "$trial" 2>&1)"
+}
+
+# psql names only the line: the statement itself says which role it is about.
+load_globals() {
+  local number reason failed=0
+  docker exec -i "$trial" psql -Xqd template1 -f - < "$work/globals" > /dev/null 2> "$work/errors" || return 1
+  while IFS=: read -r number reason; do
+    failed=$((failed + 1))
+    if [ "$globals_shown" = no ]; then finding BLOCKS - "$(sed -n "${number}p" "$work/globals")" "$reason; pg_upgrade --check does not see it"; fi
+  done < <(sed -nE 's/^psql:<stdin>:([0-9]+): ERROR: +/\1:/p' "$work/errors")
+  globals_shown=yes
+  # An error in another form than the one above must not get lost.
+  [ "$(grep -c 'ERROR: ' "$work/errors")" = "$failed" ]
+}
+
+# One failed statement of the trial load. A missing library is a finding of the rules already.
+failed_statement() {
+  local database=$1 reason=$2 statement=$3
+  [[ $reason != 'could not access file "'* ]] || return 0
+  # pg_dump sets the owner right after it creates the object, so an object that is missing here has failed before.
+  # What fails later with the same words only follows from that.
+  if [[ $statement == ALTER*' OWNER TO '* && $reason != 'role "'* && $reason == *' does not exist' ]]; then
+    followed+=("$reason")
+    return 0
+  fi
+  local known
+  for known in "${followed[@]}"; do
+    if [ "$known" = "$reason" ]; then return 0; fi
+  done
+  # The connection string of a subscription may hold a password.
+  finding BLOCKS "$database" "${statement%% CONNECTION *}" "$reason; pg_upgrade --check does not see it"
+}
+
+try_schema() {
+  local database=$1 line reason='' failed=0 ignored into=template1
+  local -a options=(--create) followed=() status
+  # --clean drops the database, so the load cannot start in it.
+  case "$database" in
+    template1) options+=(--clean --if-exists) into=postgres ;;
+    postgres) options+=(--clean --if-exists) ;;
+  esac
+  # Not through a file: a schema holds the passwords of user mappings and subscriptions.
+  old "$database" pg_dump -w -Fc -E UTF8 --schema-only --binary-upgrade --no-tablespaces --lock-wait-timeout=10s < /dev/null 2> "$work/errors" |
+    timeout --foreground "$TRIAL_SECONDS" docker exec -i "$trial" pg_restore "${options[@]}" -d "$into" > /dev/null 2> "$work/output" && status=(0 0) || status=("${PIPESTATUS[@]}")
+  [ "${status[0]}" = 0 ] || return 1
+  # Names of an SQL_ASCII database can be in any encoding.
+  iconv -c -f UTF-8 -t UTF-8 "$work/output" > "$work/restore" || true
+  # "ERROR: reason", then "Command was:" with the statement, which may start with lines that only set OIDs.
+  while IFS= read -r line; do
+    if [[ $line =~ ^pg_restore:\ error:\ could\ not\ execute\ query:\ ERROR:\ +(.*)$ ]]; then
+      if [ -n "$reason" ]; then failed_statement "$database" "$reason" ""; fi
+      reason=${BASH_REMATCH[1]}
+      failed=$((failed + 1))
+    elif [[ -n $reason && ${line#Command was: } =~ ^(CREATE|ALTER|GRANT|REVOKE|COMMENT|SET|UPDATE|SECURITY|DROP|INSERT)\  ]]; then
+      failed_statement "$database" "$reason" "${line#Command was: }"
+      reason=""
+    fi
+  done < "$work/restore"
+  if [ -n "$reason" ]; then failed_statement "$database" "$reason" ""; fi
+  ignored=$(sed -nE 's/^pg_restore: warning: errors ignored on restore: ([0-9]+)$/\1/p' "$work/restore")
+  # Anything but a load that ran to its end with every error understood: killed, out of memory, no such database.
+  if ! { [ "${status[1]}" = 0 ] && [ "$failed" = 0 ]; } && ! { [ "${status[1]}" = 1 ] && [ "$failed" -gt 0 ] && [ "$ignored" = "$failed" ]; }; then
+    # Not the other lines: they are statements and may hold a password.
+    { echo "its schema was not tried to the end (status ${status[1]}, 124: longer than $TRIAL_SECONDS s):"
+      grep '^pg_restore: ' "$work/restore" | tail -n 3 || true
+    } > "$work/errors"
+    return 1
+  fi
+}
+
+check_database() {
+  reached "$1" && report "$1" database_sql || return 1
+  # pg_dump cannot reach such a name; it is a finding already.
+  [[ $1 != *[$'\n\r']* ]] || return 0
+  start_trial
+  load_globals || return 1
+  try_schema "$1" || return 1
+  docker rm -fv "$trial" > /dev/null
+}
+
+files() { docker exec "$reader" find "$1" -name "*$2" -printf '%P\n' | sed "s/\\$2\$//"; }
+
+cleanup() {
+  # A second Ctrl-C must not stop this halfway; setsid keeps it away from docker too.
+  trap '' INT TERM HUP
+  rm -rf "$work"
+  setsid docker rm -fv "$reader" "$trial" > /dev/null 2>&1 || true
+  if [ -n "$(docker ps -aq --filter "name=^($reader|$trial)\$")" ]; then
+    echo "Could not remove a container that may know the password: docker rm -f $reader $trial" >&2
+  fi
+}
+
+# The container that talks to the old server: psql and pg_dump of the new version, the PG* variables and their files.
+start_reader() {
+  local name value
+  local -a options=()
+  for name in PGSSLROOTCERT PGSSLCERT PGSSLKEY PGSSLCRL PGSSLCRLDIR PGPASSFILE PGSERVICEFILE; do
+    value=${!name:-}
+    if [ -n "$value" ] && [ "$value" != system ] && ! [[ $value == /* && -e $value ]]; then
+      die "$name must be the full path of a file that exists: $value"
+    fi
+  done
+  for name in $(compgen -e | grep -E '^PG[A-Z]+$' | grep -vx PGDATA); do
+    options+=(-e "$name")
+    # A certificate, a password file or the directory of the socket.
+    if [[ ${!name} == /* && -e ${!name} ]]; then options+=(--mount "type=bind,src=${!name},dst=${!name},readonly"); fi
+  done
+  # --pull never: the image gets the password. setsid: a Ctrl-C while it starts would leave the container behind.
+  setsid -w docker run -d --name "$reader" --pull never --init --network host --user "$(id -u):$(id -g)" --read-only --cap-drop ALL \
+    --security-opt no-new-privileges "${options[@]}" --entrypoint sleep "$image" infinity > /dev/null || die "Cannot start $image."
+}
+
+main() {
+  local first=${PGDATABASE:-postgres} version creator standby preload database unread=0
+  blocks=0 actions=0 globals_shown=no
+  export LC_ALL=C.UTF-8 PGAPPNAME=check-upgrade PGCONNECT_TIMEOUT=${PGCONNECT_TIMEOUT:-10} PGCLIENTENCODING=UTF8
+  export PGOPTIONS="${PGOPTIONS:-} -c default_transaction_read_only=on"
+  work=$(mktemp -d) || die "Cannot create a temporary directory."
+  # Names that are known before the containers exist: an interrupted "docker run" does not tell its id.
+  reader=check-upgrade-${work##*/}-reader
+  trial=check-upgrade-${work##*/}-trial
+  trap cleanup EXIT
+  trap 'exit 130' INT TERM HUP
+  start_reader
+  [ "$(docker exec "$reader" printenv PG_MAJOR)" = "$TARGET" ] || die "The target image is not PostgreSQL $TARGET."
+  extensions=$(files "/usr/share/postgresql/$TARGET/extension" .control) || die "The target image is not one of the Debian based ones."
+  libraries=$(files "/usr/lib/postgresql/$TARGET/lib" .so) || die "The target image is not one of the Debian based ones."
+
+  query "$first" > "$work/rows" 2> "$work/errors" << 'SQL' || die "Cannot connect: $(< "$work/errors")"
+SELECT current_setting('server_version_num')::int / 10000, oid = 10, pg_is_in_recovery(), (SELECT rolname FROM pg_roles WHERE oid = 10)
+FROM pg_roles WHERE rolname = current_user
+SQL
+  { IFS= read -r -d '' version && IFS= read -r -d '' creator && IFS= read -r -d '' standby && IFS= read -r -d '' installer; } < "$work/rows"
+  [ "$version" = "$SOURCE" ] || die "The server is PostgreSQL $version, the rules here are for $SOURCE."
+  [ "$creator" = t ] || die "Connect as $installer, the role that created the server: pg_upgrade accepts no other."
+  [ "$standby" = f ] || die "This is a standby. It does not show prepared transactions and slots: connect to the primary."
+  query "$first" > "$work/rows" 2> "$work/errors" << 'SQL' || die "Cannot read the settings: $(< "$work/errors")"
+SELECT string_agg(name, ',') FROM unnest(string_to_array(replace(current_setting('shared_preload_libraries'), ' ', ''), ',')) name
+WHERE name = ANY (string_to_array(:'libraries', E'\n'))
+SQL
+  IFS= read -r -d '' preload < "$work/rows"
+
+  report "$first" cluster_sql || die "Cannot read the server: $(< "$work/errors")"
+  old "$first" pg_dumpall -w --globals-only --binary-upgrade --no-role-passwords --no-tablespaces > "$work/globals" 2> "$work/errors" ||
+    die "Cannot read the roles: $(< "$work/errors")"
+  query "$first" <<< "SELECT datname FROM pg_database WHERE datallowconn AND datconnlimit <> -2 ORDER BY datname" \
+    > "$work/databases" 2> "$work/errors" || die "Cannot list the databases: $(< "$work/errors")"
+  while IFS= read -r -d '' database; do
+    if ! check_database "$database"; then
+      warn "NOT CHECKED: database $database: $(< "$work/errors")"
+      unread=$((unread + 1))
+    fi
+  done < "$work/databases"
+
+  echo "$blocks BLOCKS, $actions ACTION"
+  [ "$unread" -eq 0 ] || die "$unread database(s) could not be checked to the end, so this answer is not complete."
+  [ "$blocks" -eq 0 ] || exit 1
+}
+
+image=${1:-$(sed -n 's/^ *image: \(psql-cluster:.*\)/\1/p' "$(dirname "$0")/../../compose.yaml")}
+main

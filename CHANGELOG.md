@@ -22,6 +22,7 @@
 - Replace dead machines, also when only one is left
 - Go back to an old image without a build, and stop an update when etcd lacks a member
 - Accept extensions only with an exact version
+- Find what would stop a PostgreSQL 14 to 18 upgrade
 
 ### Fixes
 

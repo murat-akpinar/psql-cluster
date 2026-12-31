@@ -158,7 +158,7 @@ Rules:
   - Acceptance: pgvector is installed; after a failover a query works on the new primary
   - Acceptance: `EXTENSIONS` takes pinned versions and `docs/OPERASYON.md` shows them so; two nodes built on different days cannot get different versions under one image tag
 
-- [ ] Find what would break a PG14 to PG18 upgrade
+- [x] Find what would break a PG14 to PG18 upgrade
   - Why: objects that stop `pg_upgrade` must be known before the downtime starts, not during it
   - Uses: `docs/decisions/007-major-yukseltme.md`
   - Produces: `scripts/update/check-upgrade.sh` (read-only; connects with the libpq `PG*` variables; returns 1 if something blocks the upgrade)
@@ -179,6 +179,7 @@ Rules:
   - Acceptance: it starts a PG14 with several databases and the planted problem objects; `check-upgrade.sh` reports them, and `pg_upgrade --check` refuses the same BLOCKS cases
   - Acceptance: after the problems are fixed, the upgrade goes 14 → 16 → 18 with `pg_upgrade`; row counts and content checksums of every table are equal before and after each step
   - Acceptance: after each step `pg_amcheck` is clean, sequences continue from the right value and the extensions work
+  - Acceptance: a text index built under another glibc than the target image's (`pg_collation_actual_version`) is reported as ACTION with `REINDEX`: `pg_upgrade` copies such an index as it is and its order may be wrong. `check-upgrade.sh` does not look at this yet
   - Acceptance: a failed step leaves the old data directory usable: the old version starts again from it
   - Acceptance: it removes only the containers and volumes it created, also after Ctrl-C
   - Acceptance: `docs/OPERASYON.md` has the steps, the measured time and the work after the upgrade (`vacuumdb --analyze`, `REINDEX` where the check says so); the lint command in `CLAUDE.md` and the closure boxes covers `scripts/update/*.sh`
@@ -187,6 +188,7 @@ Rules:
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: tests pass → `python3 -B image/test_cluster.py`
+  - Acceptance: the upgrade check passes against real servers → `python3 -B scripts/update/test_check_upgrade.py`
   - Acceptance: smoke run in the lab: set up, shut the primary down, bring it back → `cluster.py healthy` on all three nodes
   - Acceptance: format and lint clean → `shellcheck scripts/*.sh image/entrypoint.sh`
   - Acceptance: image scan clean → `trivy image --ignore-unfixed --severity CRITICAL,HIGH <image>` for both images; exceptions are in `docs/decisions/009-imaj-taramasi.md`

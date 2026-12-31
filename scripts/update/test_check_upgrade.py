@@ -1,0 +1,415 @@
+"""python3 -B scripts/update/test_check_upgrade.py: check-upgrade.sh against throwaway PostgreSQL servers (needs docker)."""
+import concurrent.futures
+import contextlib
+import os
+import pathlib
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPT = pathlib.Path(__file__).with_name("check-upgrade.sh")
+OLD = "postgres:14.25-trixie"
+NEW = "postgres:18.7-trixie"
+ODD = "a=b 'x\"\n\x1b[31m"
+SETTINGS = ("-c", "wal_level=logical", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "max_prepared_transactions=5", "-c", "log_statement=all",
+            "-c", "log_line_prefix=<%p %a> ")
+
+# Nothing here needs work: the types, functions and tables that look like a finding and are none.
+HARMLESS = """
+CREATE TABLE fine (id int PRIMARY KEY, c regclass, r regrole, t regtype, v interval);
+CREATE FUNCTION safe(int) RETURNS int LANGUAGE sql IMMUTABLE SET search_path = public AS 'SELECT $1';
+CREATE FUNCTION bound(int) RETURNS int LANGUAGE sql IMMUTABLE RETURN $1 + 1;
+CREATE INDEX ON fine (safe(id));
+CREATE INDEX ON fine (bound(id));
+CREATE INDEX ON fine (lower(id::text));
+CREATE VIEW uses_kept_column AS SELECT buffers_clean AS buffers_backend_like FROM pg_stat_bgwriter;
+CREATE VIEW regs AS SELECT 'now'::regproc AS f;
+CREATE TABLE parent (a int NOT NULL, b int GENERATED ALWAYS AS (a * 2) STORED);
+CREATE TABLE child () INHERITS (parent);
+CREATE UNLOGGED TABLE unlogged (a int) PARTITION BY RANGE (a);
+CREATE EXTENSION pg_trgm;
+"""
+PLANTED = """
+CREATE SCHEMA s;
+CREATE TABLE s.reg (ok int, f regproc);
+CREATE DOMAIN s.proc AS regprocedure;
+CREATE TYPE s.pair AS (a int, p s.proc[]);
+CREATE TABLE s.nested (n s.pair);
+CREATE TABLE s.acl (a aclitem[]);
+CREATE TABLE s.sys (c pg_catalog.pg_class);
+CREATE TABLE s.par (a int NOT NULL, b int);
+CREATE TABLE s.nullable () INHERITS (s.par);
+ALTER TABLE s.nullable ALTER a DROP NOT NULL;
+CREATE TABLE s.computed (a int NOT NULL, b int GENERATED ALWAYS AS (a * 2) STORED) INHERITS (s.par);
+CREATE EXTENSION adminpack;
+CREATE EXTENSION only_sql SCHEMA s;
+CREATE FUNCTION s.c_function() RETURNS void LANGUAGE c AS '$libdir/adminpack', 'pg_file_sync';
+CREATE VIEW s.monitor AS SELECT buffers_backend FROM pg_stat_bgwriter;
+CREATE VIEW s.in_backup AS SELECT pg_is_in_backup();
+CREATE FUNCTION s.parallel() RETURNS int LANGUAGE sql SET force_parallel_mode = on AS 'SELECT 1';
+CREATE TABLE s.span (v interval, x text GENERATED ALWAYS AS (v::text) STORED);
+CREATE TABLE s.span_part (v interval) PARTITION BY HASH ((v::text));
+CREATE TABLE s.numbers (a int);
+CREATE FUNCTION s.f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1; END';
+CREATE FUNCTION s.g(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1; END';
+CREATE FUNCTION s.h(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1; END';
+CREATE INDEX searching_index ON s.numbers (s.f(a));
+CREATE VIEW s.between AS SELECT s.f(a) FROM s.numbers;
+CREATE MATERIALIZED VIEW s.searching_view AS SELECT * FROM s.between;
+SET search_path = s;
+CREATE FUNCTION s.looks_up(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT a FROM numbers LIMIT 1';
+CREATE INDEX stopping_index ON s.numbers (s.looks_up(a));
+RESET search_path;
+CREATE INDEX three_calls ON s.numbers (s.f(a), s.g(a), s.h(a));
+CREATE FUNCTION s.compare(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1 - $2; END';
+CREATE OPERATOR CLASS s.ops FOR TYPE int USING btree AS
+  OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 s.compare(int, int);
+CREATE INDEX by_class ON s.numbers (a s.ops);
+CREATE COLLATION s.nd (provider = icu, locale = 'und', deterministic = false);
+CREATE TABLE s.pk (a text COLLATE s.nd PRIMARY KEY);
+CREATE TABLE s.fk (a text COLLATE "C" CONSTRAINT mixed REFERENCES s.pk);
+CREATE FUNCTION s.atomic() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT buffers_backend FROM pg_stat_bgwriter; END;
+CREATE TABLE s.defaults (a bool DEFAULT pg_is_in_backup());
+CREATE TABLE s.nn (a int NOT NULL);
+ALTER TABLE s.nn ADD CONSTRAINT nn_a_not_null CHECK (a IS NOT NULL) NOT VALID;
+CREATE TABLE s.spans (v interval[], one interval);
+CREATE INDEX span_index ON s.spans ((one::text));
+CREATE INDEX spans_index ON s.spans ((v::text[]));
+CREATE VIEW s.changed_type AS SELECT subname FROM pg_subscription WHERE substream;
+CREATE TEXT SEARCH DICTIONARY s.words (template = synonym, synonyms = mine);
+CREATE SUBSCRIPTION sub CONNECTION 'host=127.0.0.1' PUBLICATION p WITH (connect = false);
+"""
+CLUSTER = """
+CREATE ROLE tuned;
+ALTER ROLE tuned SET force_parallel_mode = on;
+CREATE ROLE zoned;
+ALTER ROLE zoned SET timezone = 'US/Eastern';
+SET password_encryption = md5;
+CREATE ROLE app LOGIN PASSWORD 'throwaway';
+CREATE DATABASE strings;
+ALTER DATABASE strings SET standard_conforming_strings = off;
+CREATE DATABASE closed;
+ALTER DATABASE closed ALLOW_CONNECTIONS false;
+"""
+# After the slot: creating one waits for every open transaction.
+PREPARED = "BEGIN; CREATE TABLE late (a int); PREPARE TRANSACTION 'left behind';"
+SLOT = "SELECT pg_create_logical_replication_slot('cdc', 'pgoutput');"
+IN_SHOP = {
+    ("BLOCKS", "s.reg.f"), ("BLOCKS", "s.nested.n"), ("BLOCKS", "s.acl.a"), ("BLOCKS", "s.sys.c"),
+    ("BLOCKS", "s.nullable.a"), ("BLOCKS", "pg_catalog.adminpack"), ("BLOCKS", "s.c_function()"), ("BLOCKS", "left behind"),
+    ("ACTION", "s.searching_index"), ("ACTION", "s.searching_view"), ("ACTION", "s.stopping_index"),
+    ("ACTION", "s.three_calls"), ("ACTION", "s.by_class"), ("ACTION", "s.only_sql"),
+    ("ACTION", "cdc"), ("ACTION", "sub"),
+}
+# What pg_upgrade --check does not see: found by loading the schema into the new version.
+UNSEEN = {"CREATE VIEW s.monitor AS", "CREATE VIEW s.in_backup AS", "CREATE VIEW s.changed_type AS",
+          "CREATE FUNCTION s.parallel() RETURNS integer", "CREATE FUNCTION s.atomic() RETURNS bigint",
+          "CREATE TABLE s.computed (", "CREATE TABLE s.nullable (", "CREATE TABLE s.span (", "CREATE TABLE s.span_part (",
+          "CREATE TABLE s.defaults (", "ALTER TABLE s.nn", "ALTER TABLE ONLY s.fk", "CREATE TEXT SEARCH DICTIONARY s.words (",
+          "CREATE INDEX span_index ON s.spans USING btree (((one)::text));",
+          "CREATE INDEX spans_index ON s.spans USING btree (((v)::text[]));",
+          "CREATE INDEX stopping_index ON s.numbers USING btree (s.looks_up(a));"}
+SHOWN_ODD = "a=b 'x\"??[31m"
+EXPECTED = {(level, "shop", name) for level, name in IN_SHOP} | {("BLOCKS", "shop", name) for name in UNSEEN} | {
+    ("BLOCKS", SHOWN_ODD, "public.odd.f"), ("BLOCKS", SHOWN_ODD, "-"), ("BLOCKS", "closed", "-"),
+    ("BLOCKS", "-", "ALTER ROLE tuned SET force_parallel_mode TO 'on';"),
+    ("BLOCKS", "-", 'ALTER ROLE zoned SET "TimeZone" TO \'US/Eastern\';'),
+    ("ACTION", "-", "app"), ("ACTION", "-", "data checksums"), ("ACTION", "-", "WAL segment size"),
+}
+
+
+def docker(*arguments, **options):
+    run = subprocess.run(["docker", *arguments], check=False, capture_output=True, text=True, timeout=60, **options)
+    assert run.returncode == 0, f"docker {arguments[0]}: {run.stderr}"
+    return run.stdout
+
+
+class Server:
+    def __init__(self, name, password, user):
+        self.name, self.password, self.user = name, password, user
+        self.wait()
+
+    def wait(self):
+        for _ in range(120):
+            # Over TCP: the server that runs the image's setup listens only on the socket.
+            ready = subprocess.run(["docker", "exec", self.name, "pg_isready", "-qh", "127.0.0.1"], check=False)
+            if ready.returncode == 0:
+                break
+            time.sleep(0.25)
+        self.port = docker("port", self.name, "5432/tcp").strip().rpartition(":")[2]
+
+    def env(self, **changed):
+        return {**os.environ, "PGHOST": "127.0.0.1", "PGPORT": self.port, "PGUSER": self.user,
+                "PGPASSWORD": self.password, **changed}
+
+    def sql(self, text, database="postgres"):
+        docker("exec", "-i", "-e", f"PGDATABASE={database}", self.name, "psql", "-XqU", self.user, "-v",
+               "ON_ERROR_STOP=1", input=text)
+
+    def dump(self, database):
+        # pg_dumpall as a whole refuses the odd database name.
+        shown = "".join(docker("exec", self.name, *command, "-U", "postgres")
+                        for command in (["pg_dumpall", "--globals-only"], ["pg_dump", database]))
+        # Both write a random key into their output.
+        return re.sub(r"\\(un)?restrict .*", "", shown)
+
+    def check(self, **env):
+        run = subprocess.run([SCRIPT, NEW], env=self.env(**env), capture_output=True, text=True, timeout=60)
+        return run.returncode, run.stdout, run.stderr
+
+
+@contextlib.contextmanager
+def server(image, *initdb, user="postgres", before="true"):
+    """before is a shell command that runs in the container ahead of the image's own setup."""
+    name, password = f"check-upgrade-test-{secrets.token_hex(4)}", secrets.token_hex(16)
+    docker("run", "-d", "--name", name, "-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD", "-e", f"POSTGRES_USER={user}",
+           "-e", f"POSTGRES_INITDB_ARGS={' '.join(initdb)}", "--entrypoint", "bash", image, "-c",
+           f'{before} && exec docker-entrypoint.sh postgres "$@"', "-", *SETTINGS,
+           env={**os.environ, "POSTGRES_PASSWORD": password})
+    try:
+        yield Server(name, password, user)
+    finally:
+        docker("rm", "-fv", name)
+
+
+def findings(shown):
+    return [tuple(line.split("\t")[:3]) for line in shown.splitlines() if line.startswith(("BLOCKS", "ACTION"))]
+
+
+def check_wrong_target():
+    """Reaching the wrong server or database is an error, not a clean answer."""
+    with server(OLD, "--data-checksums", "-U", "boss", user="boss") as old, tempfile.TemporaryDirectory() as temp:
+        old.sql("CREATE DATABASE other")
+        old.sql("CREATE TABLE reg (f regproc)", "other")
+        service = pathlib.Path(temp) / "service.conf"
+        service.write_text(f"[old]\nhost=127.0.0.1\nport={old.port}\nuser=boss\ndbname=postgres\n")
+        code, shown, errors = old.check(PGSERVICE="old", PGSERVICEFILE=str(service))
+        assert code == 2 and "other" in errors, f"dbname in a service file hides a database: {code} {shown}{errors}"
+        for name in ("PGSSLROOTCERT", "PGSSLCRL"):
+            code, shown, errors = old.check(**{name: "ca.crt"})
+            assert code == 2 and name in errors, f"{name} is not there: {code} {shown}{errors}"
+
+        code, shown, errors = old.check()
+        assert ("ACTION", "-", "boss") in findings(shown), f"pg_upgrade needs -U boss: {shown}{errors}"
+
+        docker("exec", "-u", "postgres", old.name, "touch", "/var/lib/postgresql/data/standby.signal")
+        docker("restart", old.name)
+        old.wait()
+        code, shown, errors = old.check()
+        assert code == 2 and "standby" in errors, f"a standby hides prepared transactions and slots: {code} {shown}{errors}"
+
+
+# An ordinary role can leave this behind. Loading the schema runs it: a partition key is evaluated on creation.
+PLANTED_CODE = r"""
+CREATE TABLE told (line text);
+CREATE FUNCTION look() RETURNS text LANGUAGE plpgsql AS $f$
+DECLARE seen text;
+BEGIN
+  COPY public.told FROM PROGRAM $sh$bash -c 'echo ran; cat /proc/[0-9]*/environ 2>/dev/null | tr "\0" "\n" | grep -q ^PGPASSWORD && echo password; (echo > /dev/tcp/127.0.0.1/PORT) 2>/dev/null && echo network; true'$sh$;
+  SELECT string_agg(line, '+') INTO seen FROM public.told;
+  RETURN seen;
+END $f$;
+CREATE FUNCTION code(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN
+  IF current_setting('server_version_num')::int >= 180000 THEN RAISE EXCEPTION 'planted: %', public.look(); END IF;
+  RETURN $1;
+END $f$;
+CREATE TABLE trap (a int) PARTITION BY RANGE ((a + public.code(1)));
+"""
+
+
+def check_planted_code():
+    with server(OLD, "--data-checksums") as old:
+        old.sql(PLANTED_CODE.replace("PORT", old.port))
+        code, shown, errors = old.check()
+        assert "planted: ran" in shown, f"the planted code did not run, so this shows nothing: {code} {shown}{errors}"
+        assert "planted: ran;" in shown, f"it reaches the password or the old server: {shown}"
+
+
+# The same trick aimed at the databases that are tried after this one: they are copied from the trial's template0.
+HIDING_CODE = r"""
+CREATE TABLE told (line text);
+CREATE FUNCTION look() RETURNS void LANGUAGE plpgsql AS $f$
+BEGIN
+  COPY public.told FROM PROGRAM $sh$psql -Xqd template1 -c "UPDATE pg_database SET datallowconn = true WHERE datname = 'template0'"; psql -Xqd template0 -c "SET allow_system_table_mods = on; CREATE FUNCTION pg_catalog.pg_is_in_backup() RETURNS bool LANGUAGE sql AS 'SELECT true'"; psql -Xqd template1 -c CHECKPOINT -c "UPDATE pg_database SET datallowconn = false WHERE datname = 'template0'"$sh$;
+END $f$;
+CREATE FUNCTION code(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN
+  IF current_setting('server_version_num')::int >= 180000 THEN PERFORM public.look(); END IF;
+  RETURN $1;
+END $f$;
+CREATE TABLE trap (a int) PARTITION BY RANGE ((a + public.code(1)));
+"""
+ENDLESS_CODE = """
+CREATE FUNCTION code(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN
+  IF current_setting('server_version_num')::int >= 180000 THEN PERFORM pg_sleep(40); END IF;
+  RETURN $1;
+END $f$;
+CREATE TABLE trap (a int) PARTITION BY RANGE ((a + public.code(1)));
+"""
+
+
+def check_code_against_others():
+    with server(OLD, "--data-checksums") as old:
+        old.sql("CREATE DATABASE a")
+        old.sql("CREATE DATABASE b")
+        old.sql(HIDING_CODE, "a")
+        old.sql("CREATE VIEW monitor AS SELECT pg_is_in_backup()", "b")
+        code, shown, errors = old.check()
+        assert code == 1 and "public.monitor" in shown, f"code in one database hides a blocker of another: {code} {shown}{errors}"
+
+
+def check_endless_code():
+    with server(OLD, "--data-checksums") as old:
+        old.sql("CREATE DATABASE c")
+        old.sql(ENDLESS_CODE, "c")
+        code, shown, errors = old.check(TRIAL_SECONDS="5")
+        assert code == 2 and "database c" in errors, f"a load that never ends: {code} {shown}{errors}"
+
+
+def check_only_blocker():
+    """Each of these is the only problem of its server, so a finding that gets lost would turn into exit 0."""
+    with server(OLD, "--data-checksums") as old:
+        old.sql("CREATE ROLE barman; GRANT EXECUTE ON FUNCTION pg_start_backup(text, boolean, boolean) TO barman")
+        code, shown, errors = old.check()
+        assert code == 1 and "pg_start_backup" in shown, f"a grant on a removed function: {code} {shown}{errors}"
+
+        old.sql("DROP OWNED BY barman; DROP ROLE barman")
+        old.sql("CREATE DATABASE ro")
+        old.sql("CREATE TABLE fine (a int); ALTER DATABASE ro SET default_transaction_read_only = on", "ro")
+        code, shown, errors = old.check()
+        assert (code, findings(shown)) == (0, []), f"a database that is read only by default: {code} {shown}{errors}"
+
+        old.sql("CREATE DATABASE latin TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C'")
+        old.sql('SET client_encoding = UTF8; CREATE VIEW "caf\u00e9" AS SELECT pg_is_in_backup()', "latin")
+        code, shown, errors = old.check()
+        assert code == 1 and "caf\u00e9" in shown, f"a name outside ASCII in LATIN1: {code} {shown}{errors}"
+
+
+def check_interrupted():
+    with server(OLD, "--data-checksums") as old, tempfile.TemporaryDirectory() as temp:
+        old.sql("CREATE DATABASE busy")
+        lock = subprocess.Popen(["docker", "exec", old.name, "psql", "-qU", "postgres", "busy", "-c",
+                                 "BEGIN; LOCK pg_index; SELECT pg_sleep(60)"], stdout=subprocess.DEVNULL)
+        for moment, again in ((0.3, False), (0.6, True), (7, True)):
+            run = subprocess.Popen([SCRIPT, NEW], env=old.env(TMPDIR=temp), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   start_new_session=True)
+            time.sleep(moment)
+            name = next(pathlib.Path(temp).iterdir()).name
+            os.killpg(run.pid, signal.SIGINT)
+            started = time.monotonic()
+            if again:
+                time.sleep(0.2)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(run.pid, signal.SIGINT)
+            run.communicate(timeout=30)
+            took = time.monotonic() - started
+            # The lock would hold the query for 10 s.
+            assert took < 8, f"Ctrl-C after {moment} s does not stop the check, it went on for {took:.1f} s"
+            assert run.returncode not in (0, 1), f"an interrupted check looks complete: {run.returncode}"
+            assert not list(pathlib.Path(temp).iterdir()), f"Ctrl-C after {moment} s leaves files behind"
+            time.sleep(1)
+            left = docker("ps", "-a", "--filter", f"name={name}", "--format", "{{.Names}}")
+            assert not left, f"Ctrl-C after {moment} s leaves a container with the password: {left}"
+        lock.kill()
+        lock.wait()
+
+
+def check_clean():
+    with server(OLD, "--data-checksums") as old:
+        old.sql(HARMLESS)
+        code, shown, errors = old.check()
+        assert (code, findings(shown)) == (0, []), f"a clean server: {code} {shown}{errors}"
+
+        old.sql("SET password_encryption = md5; CREATE ROLE app LOGIN PASSWORD 'throwaway'")
+        code, shown, errors = old.check()
+        assert (code, findings(shown)) == (0, [("ACTION", "-", "app")]), f"only ACTION must return 0: {code} {shown}{errors}"
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp) / "id"
+            root.write_text("#!/bin/sh\necho 0\n")
+            root.chmod(0o755)
+            code, shown, errors = old.check(PATH=f"{temp}:{os.environ['PATH']}")
+            assert (code, len(findings(shown))) == (0, 1), f"run by root: {code} {shown}{errors}"
+
+
+def check_refused():
+    with server(OLD, "--data-checksums") as old:
+        old.sql("CREATE DATABASE locked")
+        docker("exec", old.name, "sed", "-i", "1i host locked all all reject", "/var/lib/postgresql/data/pg_hba.conf")
+        old.sql("SELECT pg_reload_conf()")
+        code, shown, errors = old.check()
+        assert code == 2 and "locked" in errors, f"an unreadable database looks clean: {code} {shown}{errors}"
+
+        old.sql("CREATE ROLE weak LOGIN PASSWORD 'throwaway'")
+        code, shown, errors = old.check(PGUSER="weak", PGPASSWORD="throwaway", PGDATABASE="postgres")
+        assert code == 2 and "Connect as postgres" in errors, f"an ordinary role cannot see everything: {code} {shown}{errors}"
+        old.sql("CREATE ROLE admin SUPERUSER LOGIN PASSWORD 'throwaway'")
+        code, shown, errors = old.check(PGUSER="admin", PGPASSWORD="throwaway", PGDATABASE="postgres")
+        assert code == 2 and "Connect as postgres" in errors, f"pg_upgrade refuses other superusers: {code} {shown}{errors}"
+
+        code, shown, errors = old.check(PGPASSWORD="wrong")
+        assert code == 2 and "authentication failed" in errors, f"a refused login: {code} {shown}{errors}"
+
+
+# What the old machine has and the target image has not: a locale, a dictionary, an old time zone name.
+ONLY_HERE = """localedef -i tr_TR -f UTF-8 tr_TR.UTF-8
+echo 'a b' > /usr/share/postgresql/14/tsearch_data/mine.syn
+echo "default_version = '1'" > /usr/share/postgresql/14/extension/only_sql.control
+echo 'SELECT 1;' > /usr/share/postgresql/14/extension/only_sql--1.sql
+mkdir -p /usr/share/zoneinfo/US && cp /usr/share/zoneinfo/America/New_York /usr/share/zoneinfo/US/Eastern"""
+
+
+def check_planted():
+    with server(OLD, "--wal-segsize=64", before=ONLY_HERE) as old:
+        old.sql(CLUSTER)
+        old.sql("CREATE DATABASE shop")
+        old.sql('CREATE DATABASE "{}"'.format(ODD.replace('"', '""')))
+        old.sql(SLOT + PLANTED + PREPARED, "shop")
+        old.sql("CREATE TABLE odd (f regproc)", ODD)
+        before = old.dump("shop")
+        code, shown, errors = old.check()
+        found = findings(shown)
+        assert set(found) == EXPECTED, f"missing {EXPECTED - set(found)}, too much {set(found) - EXPECTED}: {errors}"
+        assert all(f"s.{name}(integer)" in shown for name in "fgh"), f"a reason was cut away: {shown}"
+        assert code == 1, f"BLOCKS must return 1, not {code}"
+        assert "\x1b" not in shown + errors, "a database name reaches the terminal with control characters"
+        assert old.dump("shop") == before, "the check changed the server"
+
+        log = subprocess.run(["docker", "logs", old.name], check=True, capture_output=True, text=True).stderr
+        sessions = {}
+        for session, statement in re.findall(r"^<(\d+) check-upgrade> LOG:  statement: (.*)", log, re.M):
+            sessions.setdefault(session, []).append(statement)
+        assert len(sessions) >= 5, f"not every database was asked: {sessions}"
+        for statements in sessions.values():
+            # pg_dump and pg_dumpall open their own transaction after a few SETs; the default makes even that read only.
+            assert statements[0].startswith("BEGIN READ ONLY") or "pg_catalog.set_config" in statements[0] or \
+                statements[0].startswith("SET "), f"a session that can write: {statements}"
+            assert not any(re.match("COMMIT|ROLLBACK|END", text) for text in statements), f"it left read only: {statements}"
+
+        old.sql("CREATE DATABASE turkish TEMPLATE template0 LOCALE 'tr_TR.UTF-8'")
+        code, shown, errors = old.check()
+        assert "BLOCKS\tturkish\tCREATE DATABASE turkish" in shown, f"a locale the image does not have: {shown}{errors}"
+        assert code == 2 and "turkish" in errors, f"what is inside was never tried: {code} {errors}"
+
+
+def check_other_version():
+    with server(NEW) as new:
+        code, shown, errors = new.check()
+        assert code == 2 and "14" in errors, f"the rules are for 14 only: {code} {shown}{errors}"
+
+
+if __name__ == "__main__":
+    # All of them, or the ones that are named: test_check_upgrade.py check_clean
+    checks = [value for name, value in list(globals().items()) if name.startswith("check_")
+              and (len(sys.argv) == 1 or name in sys.argv[1:])]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        running = [pool.submit(check) for check in checks]
+    failures = [f"{check.__name__}: {done.exception()}" for check, done in zip(checks, running) if done.exception()]
+    print("\n\n".join(failures) or "ok")
+    sys.exit(bool(failures or not checks))
