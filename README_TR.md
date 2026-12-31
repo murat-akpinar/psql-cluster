@@ -1,5 +1,5 @@
-[![Built with Claude Code](https://img.shields.io/badge/built%20with-Claude%20Code-1e1e2e?style=flat-square&labelColor=1e1e2e&color=fab387)](https://claude.com/claude-code)
-[![Status](https://img.shields.io/badge/status-skeleton-1e1e2e?style=flat-square&labelColor=1e1e2e&color=f38ba8)](docs/todo.md)
+[![License](https://img.shields.io/badge/license-MIT-1e1e2e?style=flat-square&labelColor=1e1e2e&color=94e2d5)](LICENSE)
+[![Status](https://img.shields.io/badge/status-early%20stage-1e1e2e?style=flat-square&labelColor=1e1e2e&color=f38ba8)](docs/todo.md)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18.7-1e1e2e?style=flat-square&labelColor=1e1e2e&color=4169E1&logo=postgresql&logoColor=fff)](https://www.postgresql.org)
 [![Patroni](https://img.shields.io/badge/Patroni-4.1.6-1e1e2e?style=flat-square&labelColor=1e1e2e&color=a6e3a1)](https://github.com/patroni/patroni)
 [![etcd](https://img.shields.io/badge/etcd-3.6.18-1e1e2e?style=flat-square&labelColor=1e1e2e&color=419EDA&logo=etcd&logoColor=fff)](https://etcd.io)
@@ -14,7 +14,7 @@
 Docker Compose üzerinde üç düğümlü PostgreSQL kümesi: otomatik devralma, şifreli yedek ve düğüm
 düğüm güncelleme. Seçmek zorunda kalırsa veri kaybetmek yerine yazmayı durdurur.
 
-> **İskelet.** Dosyalar yazıldı ama küme henüz çalıştırılmadı. İçine veri koymayın.
+> **Erken aşama.** Tek makinelik lab'da çalışıyor, üç gerçek makinede henüz denenmedi. İçine veri koymayın.
 > İlerleme: [docs/todo.md](docs/todo.md).
 
 ## Nasıl çalışır

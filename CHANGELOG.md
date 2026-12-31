@@ -5,6 +5,7 @@
 ### Documentation
 
 - PgBouncer kararı ve kutucuğu
+- Lisans ribbonu ve güncel durum
 
 ### Fixes
 
