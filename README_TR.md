@@ -48,7 +48,7 @@ HAProxy ve PgBouncer her düğümde çalışır; hangi düğümün adresi verili
 | **Commit kaybolmaz** | Commit, ikinci bir düğüm de alınca onaylanır. Hiç replika kalmazsa yazma bekler. |
 | **Devralma** | Patroni senkron replikayı terfi ettirir; etcd tek primary olmasını sağlar. Lab'da 26-34 saniye sürdü. |
 | **Yedek** | Haftalık tam, günlük fark, sürekli WAL arşivi, AES-256, yaklaşık dört hafta saklanır. |
-| **Güncelleme** | `scripts/update-node.sh` tek düğümü günceller; küme o düğümü kaybetmeye hazır değilse başlamaz. |
+| **Güncelleme** | `scripts/update-node.sh` tek düğümü günceller; küme o düğümü kaybetmeye hazır değilse başlamaz. `--no-build` eski imaja döner. |
 | **Güvenlik** | Her yerde TLS, etcd için istemci sertifikası, `postgres` ağdan giremez, root olmayan salt okunur container'lar. |
 
 ## Tek Linux makinede denemek

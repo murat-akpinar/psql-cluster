@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında) ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında), "Güncelleme" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -168,7 +168,7 @@ Yeni kurulumda parola ve rol kendiliğinden gelir. Daha önce kurulmuş kümede:
    unset PGBOUNCER_PASSWORD
    ```
 3. Her düğümde `COMPOSE_PROFILES=haproxy,pgbouncer` yap.
-4. Sırayla, primary en son: `scripts/update-node.sh`. PgBouncer bir dakikada sağlıklı olmazsa betik durur.
+4. Sırayla, primary en son: `scripts/update-node.sh`; `compose.yaml`'daki imaj etiketi değişmediyse `scripts/update-node.sh --no-build`. PgBouncer bir dakikada sağlıklı olmazsa betik durur.
 
 **Parolayı değiştirmek.** Üç düğümün `.env`'sinde `PGBOUNCER_PASSWORD`'ü değiştir, yukarıdaki 2. adımı çalıştır, sonra üç düğümde `docker compose up -d --no-deps pgbouncer`. Rol betiğini hep 2. adımdaki gibi çalıştır: `-e` olmadan `db` container'ının taşıdığı eski parolayı geri getirir.
 
@@ -255,11 +255,36 @@ CREATE TABLE sehir (ad text COLLATE "tr-x-icu");       -- ya da sütunun kendisi
 2. `image/Dockerfile`'da sürümü, `compose.yaml`'da imaj etiketini değiştir (`18.8-1`), commit et, üç makineye al.
 3. Replikalarda sırayla, en son primary'de: `scripts/update-node.sh`. Lab'da başına `COMPOSE_ENV_FILES=…` gelir.
 
-Betik; küme sağlıklı değilse, etcd'nin bir üyesi eksikse ya da son yedek 30 saatten eskiyse hiçbir şeye dokunmadan durur. Sonra düğümün adını ve rolünü yazıp onay ister; `--yes` soruyu atlar. Primary'yi önce senkron replikaya devreder. HAProxy ve PgBouncer bir dakikada sağlıklı olmazsa durur.
+Betik; küme sağlıklı değilse, etcd'nin oy kullanan üç üyesi yoksa ya da son yedek 30 saatten eskiyse imajı derlemeden, hiçbir şeye dokunmadan durur. Sonra düğümün adını ve rolünü yazıp onay ister; `--yes` soruyu atlar. Primary'yi önce senkron replikaya devreder. HAProxy ve PgBouncer bir dakikada sağlıklı olmazsa durur.
 
-**Geri alma:** aynı major içinde `image/Dockerfile` ile `compose.yaml`'ı **birlikte** eski commit'e döndürüp betiği yeniden çalıştırmak. Yalnızca etiketi değiştirme: betik imajı o anki Dockerfile'dan yeniden derler. etcd ve Patroni sürümü de değiştiyse önce onların notlarına bak.
+- Bir etcd üyesi eksikse: "Ölen makineyi değiştirmek", "Bir makine öldü".
+- **Etiketi artırmadan derleme.** Aynı etiketle derlenen imaj eskisinin yerine geçer, geri dönecek imaj kalmaz. Yalnızca `.env` ya da `compose.yaml` ayarı değiştiyse `--no-build` ver.
+- Güncellemeden memnun kalana kadar `docker image prune -a` çalıştırma: eski imajı siler.
+
+Denemede üç düğüm sürekli yazarken yeni etikete, sonra eskisine geçirildi: düğüm başına yaklaşık bir dakika, en uzun yazma arası 7 saniye, onaylanan 62.850 satırın hepsi duruyordu.
 
 **Major sürüm:** bu betikle yapılmaz.
+
+### Geri alma
+
+Aynı major içinde. Eski imaj makinede durduğu için yeniden derlenmez; PGDG eski paketleri kaldırmış olsa da çalışır. etcd ya da Patroni sürümü de değiştiyse önce onların notlarına bak.
+
+1. Üç makinede de eski dosyaları getir: `git checkout <eski commit> -- compose.yaml image haproxy`.
+2. **Düğümler sağlıklıysa** sırayla, primary en son: `scripts/update-node.sh --no-build`. Eski imaj makinede yoksa hiçbir şeye dokunmadan durur.
+3. **Güncellenen düğüm açılmadıysa** betik onu da reddeder, çünkü küme sağlıklı değildir. Öteki **iki** düğümün ikisinde de bak:
+
+   ```bash
+   docker compose exec db patronictl list main     # bu ikisi Leader ve Sync Standby olmalı
+   docker compose exec etcd etcdctl endpoint health # ikisinde de "is healthy"
+   ```
+
+   Biri değilse önce onu düzelt: aşağıdaki komut bu düğümün etcd'sini de yeniden başlatır, etcd çoğunluğu giderse yazma durur. Sonra yalnızca bozuk düğümde:
+
+   ```bash
+   docker compose up -d --no-build --force-recreate
+   ```
+
+   Güncellenmiş başka düğüm varsa `cluster.py healthy` 0 dönünce 2. adımla sürdür.
 
 ## Yedek
 

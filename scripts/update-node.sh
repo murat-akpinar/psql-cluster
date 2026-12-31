@@ -1,19 +1,33 @@
 #!/usr/bin/env bash
 # Applies the current Dockerfile and compose.yaml to THIS node. Run it on one node at a time, the primary last.
 # Stops before touching anything unless the cluster can lose this node without losing data.
-# Asks first; --yes skips the question.
+# Asks first; --yes skips the question. --no-build takes the images that are on this machine: the way back to an
+# old tag, which may not build any more once PGDG has dropped its package versions.
 # Not for a PostgreSQL major version (docs/OPERASYON.md).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 in_db() { docker compose exec -T db "$@"; }
-wait_healthy() {
+# "endpoint health --cluster" asks only the members on the list, so a removed one is not missed there.
+etcd_ready() {
+  local members voting
+  members=$(docker compose exec -T etcd etcdctl member list) || return 1
+  voting=$(grep -cE '^[0-9a-f]+, started, .*, false$' <<< "$members" || true)
+  if [ "$voting" != 3 ] || [ "$(wc -l <<< "$members")" != 3 ]; then
+    printf 'etcd does not have exactly three started, voting members (docs/OPERASYON.md):\n%s\n' "$members" >&2
+    return 1
+  fi
+  docker compose exec -T etcd etcdctl endpoint health --cluster
+}
+# && and not two lines: set -e is off inside a function that is called from "if".
+ready() { in_db cluster.py healthy && etcd_ready; }
+wait_ready() {
   for _ in $(seq 60); do
-    if in_db cluster.py healthy 2>/dev/null; then return; fi
+    if ready > /dev/null 2>&1; then return; fi
     sleep 10
   done
-  echo "Cluster is still not healthy after 10 minutes. Do NOT update another node." >&2
-  in_db cluster.py healthy
+  echo "Cluster is still not healthy after 10 minutes. Do NOT update another node. The way back: docs/OPERASYON.md" >&2
+  ready || true
   exit 1
 }
 # Without this a service that does not start would go down on one node after the other.
@@ -36,11 +50,14 @@ confirm() {
 }
 
 assume_yes=no
-case "${1:-}" in
-  "") ;;
-  --yes) assume_yes=yes ;;
-  *) echo "Usage: $0 [--yes]" >&2; exit 2 ;;
-esac
+build=yes
+for argument in "$@"; do
+  case "$argument" in
+    --yes) assume_yes=yes ;;
+    --no-build) build=no ;;
+    *) echo "Usage: $0 [--yes] [--no-build]" >&2; exit 2 ;;
+  esac
+done
 services=$(docker compose config --services)
 for service in haproxy pgbouncer; do
   running=$(docker compose ps -q "$service")
@@ -50,14 +67,23 @@ for service in haproxy pgbouncer; do
   fi
 done
 
-echo "1/5 build"
-docker compose build --pull
-docker compose pull --ignore-buildable
-
-echo "2/5 checks: cluster, etcd, backup"
-in_db cluster.py healthy
-docker compose exec -T etcd etcdctl endpoint health --cluster
+# Before the build: it would replace an image of the same tag.
+echo "1/5 checks: cluster, etcd, backup"
+ready
 docker compose exec -T backup cluster.py backup-check
+
+if [ "$build" = yes ]; then
+  echo "2/5 build"
+  docker compose build --pull
+  docker compose pull --ignore-buildable
+else
+  echo "2/5 no build, the images on this machine:"
+  images=$(docker compose config --images | sort -u)
+  while read -r image; do
+    echo "  $image"
+    docker image inspect "$image" > /dev/null || { echo "$image is not on this machine. Nothing was changed." >&2; exit 1; }
+  done <<< "$images"
+fi
 
 echo "3/5 role"
 # Assigned first: a failing command inside [ "$(...)" ] would not stop the script.
@@ -72,13 +98,12 @@ fi
 echo "$effect"
 confirm "Continue?" || { echo "Nothing was changed on the running node."; exit 1; }
 # The question may have waited for long: what was checked and shown must still hold.
-in_db cluster.py healthy
-docker compose exec -T etcd etcdctl endpoint health --cluster
+ready
 now=$(in_db cluster.py role)
 [ "$now" = "$role" ] || { echo "$node changed from $role to $now meanwhile. Nothing was changed; run this again." >&2; exit 1; }
 if [ "$role" = leader ]; then
   in_db patronictl switchover main --leader "$node" --candidate "$candidate" --force
-  wait_healthy
+  wait_ready
   role=$(in_db cluster.py role)
   [ "$role" != leader ] || { echo "Switchover did not happen." >&2; exit 1; }
 fi
@@ -86,11 +111,10 @@ fi
 echo "4/5 restart this node"
 # haproxy.cfg is a mounted file: Compose does not see that its content changed.
 if grep -qx haproxy <<< "$services"; then docker compose up -d --force-recreate --no-deps haproxy; fi
-docker compose up -d
+docker compose up -d --no-build
 
 echo "5/5 wait for the cluster"
-wait_healthy
-docker compose exec -T etcd etcdctl endpoint health --cluster
+wait_ready
 for service in haproxy pgbouncer; do
   if grep -qx "$service" <<< "$services"; then wait_service "$service"; fi
 done

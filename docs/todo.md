@@ -144,7 +144,7 @@ Rules:
   - Acceptance: if two nodes are gone for good, the cluster is rebuilt from the one that is left; which rows are at risk is written down
   - Acceptance: the exact steps for both cases are in `docs/OPERASYON.md`
 
-- [ ] Node-by-node update
+- [x] Node-by-node update
   - Run: opus/high
   - Agents: test-runner
   - Acceptance: during continuous writes all three nodes are updated with `update-node.sh`, no acknowledged row is lost

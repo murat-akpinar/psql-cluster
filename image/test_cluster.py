@@ -669,12 +669,20 @@ def check_profiles():
 
 
 # Answers like a healthy cluster. The switchover makes this node a replica. LATER is what changes while the
-# question waits: the role, or "sick" for a cluster that is no longer healthy.
+# question waits: the role, or "sick" for a cluster that is no longer healthy. HEALTHY=no: it never was.
+# MEMBERS is what etcd answers; LATE=yes: this node's etcd needs a moment after the restart.
 FAKE_DOCKER = """#!/bin/sh
 echo "$*" >> "$STATE/calls"
 case "$*" in
   *"config --services") printf 'etcd\\ndb\\nbackup\\nhaproxy\\npgbouncer\\n' ;;
-  *"cluster.py healthy") [ "$LATER" != sick ] || [ "$(grep -c 'cluster.py healthy' "$STATE/calls")" = 1 ] ;;
+  *"config --images") printf 'psql-cluster:18.7-9\\nhaproxy:3.4.11-alpine\\n' ;;
+  "image inspect"*) [ "$IMAGES" != gone ] ;;
+  *"etcdctl member list") printf '%s' "$MEMBERS" ;;
+  *"endpoint health --cluster")
+    if [ "$LATE" = yes ] && grep -q ' up -d$\\| up -d --no-build$' "$STATE/calls" && [ ! -e "$STATE/late" ]; then
+      touch "$STATE/late"; exit 1
+    fi ;;
+  *"cluster.py healthy") [ "$HEALTHY" = yes ] || exit 1; [ "$LATER" != sick ] || [ "$(grep -c 'cluster.py healthy' "$STATE/calls")" = 1 ] ;;
   *"cluster.py role")
     if [ -e "$STATE/switched" ]; then echo replica
     elif [ "$(grep -c 'cluster.py role' "$STATE/calls")" = 1 ]; then echo "$ROLE"
@@ -689,7 +697,13 @@ esac
 """
 
 
-def update_node(*arguments, role="replica", answer="", sick="none", later=""):
+# Recorded from etcdctl 3.6.18: id, status, name, peer and client addresses, is it a learner.
+MEMBERS = [f"{number}ff332a83e1ce8ff, started, node{number}, https://127.0.0.4{number}:2380, "
+           f"https://127.0.0.4{number}:2379, false\n" for number in (1, 2, 3)]
+ADDED_NOT_STARTED = "3ff332a83e1ce8ff, unstarted, , https://127.0.0.43:2380, , false\n"
+
+
+def update_node(*arguments, role="replica", answer="", members=MEMBERS, **fake):
     """Exit code, output and docker calls of update-node.sh against a fake docker."""
     source = pathlib.Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory() as temp:
@@ -697,11 +711,38 @@ def update_node(*arguments, role="replica", answer="", sick="none", later=""):
         executable(root / "docker", FAKE_DOCKER)
         executable(root / "sleep", "#!/bin/sh\n")
         (root / "calls").touch()
-        env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "STATE": temp, "ROLE": role, "SICK": sick,
-               "LATER": later}
+        env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "STATE": temp, "ROLE": role, "SICK": "none",
+               "LATER": "", "HEALTHY": "yes", "LATE": "no", "IMAGES": "there", "MEMBERS": "".join(members),
+               **{name.upper(): value for name, value in fake.items()}}
         run = subprocess.run([source / "scripts/update-node.sh", *arguments], env=env, input=answer,
                              capture_output=True, text=True, timeout=30)
         return run.returncode, run.stdout + run.stderr, (root / "calls").read_text()
+
+
+def check_update_refused():
+    """Nothing is touched, not even the image, while the cluster cannot lose this node."""
+    learner = MEMBERS[2].replace("false", "true")
+    refused = {"a node is down": {"healthy": "no"},
+               "an etcd member was removed": {"members": MEMBERS[:2]},
+               "an etcd member never started": {"members": [*MEMBERS[:2], ADDED_NOT_STARTED]},
+               "an etcd member has no vote": {"members": [*MEMBERS[:2], learner]},
+               "an etcd member is in an unknown state": {"members": [*MEMBERS[:2], MEMBERS[2].replace("started", "odd")]},
+               "etcd has a fourth member": {"members": [*MEMBERS, ADDED_NOT_STARTED]}}
+    for reason, fake in refused.items():
+        code, shown, calls = update_node("--yes", **fake)
+        assert code == 1 and "up -d" not in calls, f"{reason}, but the node was restarted: {shown}"
+        assert " build" not in calls, f"{reason}, but the image was built again"
+        assert "etcd" not in reason or "etcd" in shown, f"{reason}, but the message does not say so: {shown}"
+
+
+def check_update_from_disk():
+    """--no-build goes back to an image that can no longer be built."""
+    code, shown, calls = update_node("--yes", "--no-build")
+    assert code == 0 and "up -d --no-build" in calls, shown
+    assert " build" not in calls and " pull" not in calls, f"--no-build still builds or pulls: {calls}"
+    assert "psql-cluster:18.7-9" in shown, f"the image is not named: {shown}"
+    code, shown, calls = update_node("--yes", "--no-build", images="gone")
+    assert code == 1 and "up -d" not in calls and "is not on this machine" in shown, f"a missing image: {shown}"
 
 
 def check_update_node():
@@ -721,6 +762,8 @@ def check_update_node():
     for service in ("haproxy", "pgbouncer"):
         code, shown, _ = update_node("--yes", sick=f"id-{service}")
         assert code == 1 and f"logs {service}" in shown, f"a broken {service} was not noticed: {shown}"
+    code, shown, _ = update_node("--yes", late="yes")
+    assert code == 0, f"did not wait for this node's etcd: {shown}"
     assert update_node("--force")[0] == 2
 
 
@@ -740,4 +783,6 @@ check_restore()
 check_unfinished_restore()
 check_profiles()
 check_update_node()
+check_update_refused()
+check_update_from_disk()
 print("ok")

@@ -47,7 +47,7 @@ HAProxy and PgBouncer run on every node, so any node's address works. Both can b
 | **No lost commits** | A commit is confirmed only when a second node has it. With no replica left, writes wait. |
 | **Failover** | Patroni promotes the synchronous replica; etcd makes sure there is one primary. 26-34 seconds in the lab. |
 | **Backups** | Weekly full, daily differential, continuous WAL archive, AES-256, kept for about four weeks. |
-| **Updates** | `scripts/update-node.sh` updates one node and refuses to start if the cluster can't spare it. |
+| **Updates** | `scripts/update-node.sh` updates one node and refuses to start if the cluster can't spare it. `--no-build` goes back to the old image. |
 | **Security** | TLS everywhere, client certificates for etcd, no network login for `postgres`, non-root read-only containers. |
 
 ## Try it on one Linux machine
