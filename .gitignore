@@ -2,6 +2,9 @@ tmp/
 .env
 .env.local
 *.log
+# core dumps: they can hold a password
+core
+core.*
 
 # local only, not shared
 CLAUDE.md

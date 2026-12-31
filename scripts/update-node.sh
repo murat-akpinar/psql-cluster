@@ -6,6 +6,8 @@
 # Not for a PostgreSQL major version (docs/OPERASYON.md).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# "docker compose exec -T" reads its input to the end: the answer to the question, or the caller's list of nodes.
+exec 3<&0 < /dev/null
 
 in_db() { docker compose exec -T db "$@"; }
 # "endpoint health --cluster" asks only the members on the list, so a removed one is not missed there.
@@ -45,7 +47,7 @@ wait_service() {
 confirm() {
   local answer=""
   [ "$assume_yes" = no ] || return 0
-  read -r -p "$1 [y/N] " answer || true
+  read -r -u 3 -p "$1 [y/N] " answer || true
   [ "$answer" = y ]
 }
 

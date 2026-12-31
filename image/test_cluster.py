@@ -94,6 +94,22 @@ def executable(path, text):
     path.chmod(0o755)
 
 
+def check_no_core_dump():
+    """A core dump of a script or of what it starts would hold its passwords."""
+    source = pathlib.Path(__file__).resolve().parent.parent
+    for name in ("init-secrets.sh", "check-access.sh", "check-failover.sh"):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            (root / "scripts").mkdir()
+            shutil.copy(source / "scripts" / name, root / "scripts")
+            shutil.copy(source / ".env.example", root)
+            executable(root / "docker", f'#!/bin/sh\nulimit -Hc >> {root}/limit\n')
+            subprocess.run([root / "scripts" / name], env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"}, cwd=root,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            limits = set((root / "limit").read_text().split())
+            assert limits == {"0"}, f"{name} can leave a core dump: {limits}"
+
+
 def check_init_secrets():
     source = pathlib.Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory() as temp:
@@ -483,6 +499,8 @@ def gap_run(archived, waiting=(), sent=(), start=wal(0x11, 0x11)[0], turns=0, pr
         for name in archived:
             add_wal(root / "repo/archive/main/18-2", name)
         add_wal(root / "repo/archive/main/17-1", wal(0x13, 0x13)[0])
+        (root / "data/global").mkdir()
+        (root / "data/global/pg_control").write_bytes(CONTROL_FILE)
         executable(root / "pgbackrest", f"#!/bin/sh\necho '{json.dumps(info)}'\n")
         executable(root / "psql", f"#!/bin/sh\necho {'f' if primary else 't'}\n")
         env = {"PATH": f"{root}:{os.environ['PATH']}", "PGBACKREST_REPO1_PATH": f"{root}/repo",
@@ -521,10 +539,15 @@ def check_wal_gap():
     assert gap_run(gap, turns=1, primary=False)[1] == "", "a replica logged it too"
 
 
-def restored_run(*taken, command="backup-check", calls=" backup"):
+# From a lab node: the number in pgbackrest info, and the first bytes of its pg_control.
+SYSTEM_ID = 7725348046051889194
+CONTROL_FILE = SYSTEM_ID.to_bytes(8, sys.byteorder) + b"rest"
+
+
+def restored_run(*taken, command="backup-check", calls=" backup", control=CONTROL_FILE):
     """Exit code of backup-check, or the calls of the loop that end so, in a cluster that went through HISTORY to timeline 4.
     A backup is (type, age in days, timeline, end position, damaged)."""
-    info = [{"db": [{"id": 1}], "backup": []}]
+    info = [{"db": [{"id": 1, "system-id": 1}, {"id": 2, "system-id": SYSTEM_ID}], "backup": []}]
     for kind, age, timeline, position, damaged in taken:
         log, offset = (int(part, 16) for part in position.split("/"))
         segment = f"{timeline:08X}{log:08X}{offset >> 24:08X}"
@@ -534,6 +557,9 @@ def restored_run(*taken, command="backup-check", calls=" backup"):
         root = pathlib.Path(temp)
         (root / "data/pg_wal/archive_status").mkdir(parents=True)
         (root / "data/pg_wal/00000004.history").write_text(HISTORY)
+        (root / "data/global").mkdir()
+        if control:
+            (root / "data/global/pg_control").write_bytes(control)
         for name in [f"0000000200000000{n:08X}" for n in range(0xA, 0xD)] + \
                 [f"0000000300000000{n:08X}" for n in range(0xD, 0x100)] + wal(0, 0xF, "00000003") + wal(0x10, 0x12):
             add_wal(root / "repo/archive/main/18-1", name)
@@ -557,6 +583,18 @@ case "$*" in *info) cat {root}/info ;; *) echo "$*" >> {root}/calls ;; esac
         if command == "backup-check":
             return code
         return [call for call in (root / "calls").read_text().splitlines() if call.endswith(calls)]
+
+
+def check_foreign_repository():
+    """RESTORE_TO was forgotten: a new, empty cluster runs on the repository of the lost one."""
+    fresh = ("full", 0.5, 4, "1/11000100", False)
+    assert restored_run(fresh) == 0, "its own repository"
+    for other in (SYSTEM_ID + 1, 1):
+        code = restored_run(fresh, control=other.to_bytes(8, sys.byteorder) + b"rest")
+        assert "another cluster" in str(code), f"the backups of another cluster passed for its own: {code}"
+    # pg_basebackup and pgbackrest restore write pg_control last.
+    assert restored_run(fresh, control=None) == 0, "a replica that is being cloned"
+    assert restored_run(("full", 2, 4, "1/11000100", False), control=None) == "no good backup in the last 30 hours"
 
 
 def check_abandoned_timeline():
@@ -671,8 +709,10 @@ def check_profiles():
 # Answers like a healthy cluster. The switchover makes this node a replica. LATER is what changes while the
 # question waits: the role, or "sick" for a cluster that is no longer healthy. HEALTHY=no: it never was.
 # MEMBERS is what etcd answers; LATE=yes: this node's etcd needs a moment after the restart.
+# Like the real one, "exec -T" reads its standard input to the end.
 FAKE_DOCKER = """#!/bin/sh
 echo "$*" >> "$STATE/calls"
+case "$*" in *" exec -T "*) cat > /dev/null ;; esac
 case "$*" in
   *"config --services") printf 'etcd\\ndb\\nbackup\\nhaproxy\\npgbouncer\\n' ;;
   *"config --images") printf 'psql-cluster:18.7-9\\nhaproxy:3.4.11-alpine\\n' ;;
@@ -703,8 +743,8 @@ MEMBERS = [f"{number}ff332a83e1ce8ff, started, node{number}, https://127.0.0.4{n
 ADDED_NOT_STARTED = "3ff332a83e1ce8ff, unstarted, , https://127.0.0.43:2380, , false\n"
 
 
-def update_node(*arguments, role="replica", answer="", members=MEMBERS, **fake):
-    """Exit code, output and docker calls of update-node.sh against a fake docker."""
+def update_node(*arguments, role="replica", answer="", nodes=None, members=MEMBERS, **fake):
+    """Exit code, output and docker calls of update-node.sh against a fake docker. Its input is answer or the file nodes."""
     source = pathlib.Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
@@ -714,8 +754,9 @@ def update_node(*arguments, role="replica", answer="", members=MEMBERS, **fake):
         env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "STATE": temp, "ROLE": role, "SICK": "none",
                "LATER": "", "HEALTHY": "yes", "LATE": "no", "IMAGES": "there", "MEMBERS": "".join(members),
                **{name.upper(): value for name, value in fake.items()}}
-        run = subprocess.run([source / "scripts/update-node.sh", *arguments], env=env, input=answer,
-                             capture_output=True, text=True, timeout=30)
+        run = subprocess.run([source / "scripts/update-node.sh", *arguments], env=env, text=True, timeout=30,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             **({"stdin": nodes} if nodes else {"input": answer}))
         return run.returncode, run.stdout + run.stderr, (root / "calls").read_text()
 
 
@@ -758,6 +799,11 @@ def check_update_node():
         assert code == 1 and "up -d" not in calls, f"restarted although the cluster changed to {later} at the question"
     code, shown, calls = update_node("--yes")
     assert code == 0 and "switchover" not in calls, shown
+    with tempfile.TemporaryFile("w+") as nodes:
+        nodes.write("node2\nnode3\n")
+        nodes.seek(0)
+        assert update_node("--yes", nodes=nodes)[0] == 0
+        assert os.read(nodes.fileno(), 100) == b"node2\nnode3\n", "a loop over the nodes would end after the first one"
     assert "up -d --force-recreate --no-deps haproxy" in calls, "an edited haproxy.cfg is not applied"
     for service in ("haproxy", "pgbouncer"):
         code, shown, _ = update_node("--yes", sick=f"id-{service}")
@@ -818,6 +864,7 @@ def check_extension_versions():
 
 check_passwords_not_logged()
 check_init_secrets()
+check_no_core_dump()
 check_backup_loop()
 check_damaged_full()
 check_expire_after_backup()
@@ -827,6 +874,7 @@ check_replica_archive()
 check_one_sender()
 check_send_failures()
 check_wal_gap()
+check_foreign_repository()
 check_abandoned_timeline()
 check_restore()
 check_unfinished_restore()

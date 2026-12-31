@@ -34,6 +34,8 @@ HAPROXY_PRIMARY_PORT = "5000"
 POOL_DIR = "/run/pgbouncer"
 WAL_SEGMENT = 16 * 1024 * 1024
 SEGMENTS_PER_LOG = 2**32 // WAL_SEGMENT
+# pg_control begins with the number that initdb gave the cluster.
+SYSTEM_ID_BYTES = 8
 FIRST_SEGMENT = "000000010000000000000001"
 SEGMENT_FILE = re.compile(r"[0-9A-F]{24}(\.partial)?")
 # A finished segment in the archive. While pgBackRest writes it, the name ends in .pgbackrest.tmp.
@@ -336,9 +338,26 @@ def without_abandoned(info):
         return None
 
 
+def of_another_cluster(info):
+    """Whether the repository belongs to another cluster, also when timelines and segment numbers fit: every new
+    cluster starts at the same ones."""
+    # pgBackRest adds an entry at a major upgrade; the one with the highest id is current.
+    known = max((db for stanza in info for db in stanza.get("db", [])), key=lambda db: db["id"], default=None)
+    try:
+        with open(pathlib.Path(os.environ["PGBACKREST_PG1_PATH"], "global/pg_control"), "rb") as file:
+            ours = int.from_bytes(file.read(SYSTEM_ID_BYTES), sys.byteorder)
+    except FileNotFoundError:
+        # Written last when a replica is cloned. The rest of the check still has an answer.
+        print("backup: no pg_control yet, so whose repository this is was not checked", file=sys.stderr, flush=True)
+        return False
+    return known is not None and known["system-id"] != ours
+
+
 def backup_problem():
     """Why the cluster could not be restored to the present from its backups, or None."""
     info = backup_info()
+    if of_another_cluster(info):
+        return "the repository belongs to another cluster: nothing of this one is archived. Was RESTORE_TO forgotten?"
     ours = on_our_timeline(info, *timeline_history())
     if backups(info) and newest(backups(info)) not in backups(ours):
         return "the newest backup is on a timeline this cluster has left: it is no use until a new one is taken"

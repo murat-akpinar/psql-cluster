@@ -159,9 +159,17 @@ class Server:
         # Both write a random key into their output.
         return re.sub(r"\\(un)?restrict .*", "", shown)
 
-    def check(self, **env):
-        run = subprocess.run([SCRIPT, NEW], env=self.env(**env), capture_output=True, text=True, timeout=60)
-        return run.returncode, run.stdout, run.stderr
+    def check(self, stdin=subprocess.DEVNULL, **env):
+        run = subprocess.Popen([SCRIPT, NEW], env=self.env(**env), stdin=stdin, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+        try:
+            shown, errors = run.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            # Not SIGKILL first: it would leave the containers behind.
+            run.terminate()
+            shown, errors = run.communicate(timeout=120)
+            raise AssertionError(f"not done after 60 s: {shown[-300:]}{errors[-300:]}") from None
+        return run.returncode, shown, errors
 
 
 @contextlib.contextmanager
@@ -254,6 +262,120 @@ BEGIN
 END $f$;
 CREATE TABLE trap (a int) PARTITION BY RANGE ((a + public.code(1)));
 """
+# pg_restore prints the whole error: 100 MB of them, which the script keeps on the machine it runs on.
+TALKING_CODE = """
+CREATE FUNCTION code(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN
+  IF current_setting('server_version_num')::int >= 180000 THEN RAISE EXCEPTION '%', repeat('x', 10000000); END IF;
+  RETURN $1;
+END $f$;
+DO $$ BEGIN
+  FOR n IN 1..10 LOOP EXECUTE format('CREATE TABLE trap%s (a int) PARTITION BY RANGE ((a + public.code(1)))', n); END LOOP;
+END $$;
+"""
+
+
+def check_talking_code():
+    with server(OLD, "--data-checksums") as old:
+        old.sql(TALKING_CODE)
+        code, shown, errors = old.check()
+        assert code == 2 and "NOT CHECKED: database postgres" in errors, f"100 MB of errors were stored: {code} {shown[-300:]}{errors}"
+
+
+def check_many_lines():
+    """Reading the messages counts toward the time limit too: bash needs a minute for a million empty lines."""
+    with server(OLD, "--data-checksums") as old:
+        old.sql(TALKING_CODE.replace("repeat('x', 10000000)", "repeat(E'\\n', 20000000)").replace("1..10", "1..1"))
+        code, shown, errors = old.check(TRIAL_SECONDS="15")
+        assert code == 2 and "status 124" in errors, f"{code} {shown[-300:]}{errors}"
+
+
+def check_time_limit():
+    with server(OLD, "--data-checksums") as old:
+        for wrong in ("15m", "0", "08"):
+            code, shown, errors = old.check(TRIAL_SECONDS=wrong)
+            assert code == 2 and "TRIAL_SECONDS" in errors, f"{wrong} is no number of seconds: {code} {shown}{errors}"
+
+
+def check_core_dump():
+    """A core dump would hold PGPASSWORD, in the directory that the script was started from."""
+    with tempfile.TemporaryDirectory() as temp:
+        run = subprocess.Popen([SCRIPT, NEW], env={**os.environ, "TMPDIR": temp, "PGHOST": "127.0.0.1", "PGPORT": "1"},
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        while run.poll() is None and not list(pathlib.Path(temp).iterdir()):
+            time.sleep(0.01)
+        limits = pathlib.Path(f"/proc/{run.pid}/limits").read_text()
+        run.communicate(timeout=60)
+        size = re.search(r"^Max core file size +(\S+) +(\S+)", limits, re.M).groups()
+        assert size == ("0", "0"), f"a signal can leave a core dump of {size}"
+
+
+def check_control_characters():
+    """Cleaning a long text must not take longer the more there is to clean."""
+    with server(OLD, "--data-checksums") as old:
+        old.sql(TALKING_CODE.replace("repeat('x', 10000000)", "repeat(E'\\x01', 700000)").replace("1..10", "1..1"))
+        code, shown, errors = old.check()
+        assert code == 1 and "CREATE TABLE public.trap1" in shown, f"{code} {shown[-300:]}{errors}"
+        assert "\x01" not in shown + errors
+
+
+# The trial server answers the question about ICU with an error of 60 MB. PostgreSQL calls a built-in function by its OID,
+# whatever CREATE OR REPLACE puts in its place, so the new one needs an OID of its own.
+LOUD_ICU = r"""
+CREATE FUNCTION look() RETURNS void LANGUAGE plpgsql AS $f$
+BEGIN
+  IF to_regproc('pg_catalog.moved_away') IS NOT NULL THEN RETURN; END IF;
+  PERFORM set_config('allow_system_table_mods', 'on', false);
+  ALTER FUNCTION pg_catalog.pg_collation_actual_version(oid) RENAME TO moved_away;
+  CREATE FUNCTION pg_catalog.pg_collation_actual_version(oid) RETURNS text LANGUAGE plpgsql AS
+    $g$ BEGIN RAISE EXCEPTION '%', repeat('x', 60000000); END $g$;
+END $f$;
+CREATE FUNCTION code(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN
+  IF current_setting('server_version_num')::int >= 180000 THEN PERFORM public.look(); END IF;
+  RETURN $1;
+END $f$;
+CREATE TABLE trap (a int) PARTITION BY RANGE ((a + public.code(1)));
+"""
+
+
+def check_loud_icu():
+    with server(OLD, "--data-checksums") as old, tempfile.TemporaryDirectory() as temp:
+        old.sql("CREATE DATABASE a")
+        old.sql("CREATE DATABASE b")
+        old.sql(LOUD_ICU, "a")
+        old.sql("CREATE VIEW monitor AS SELECT pg_is_in_backup()", "b")
+        code, shown, errors = old.check(TMPDIR=temp)
+        assert code == 2 and "NOT CHECKED: database a: its ICU collations" in errors, f"{code} {shown}{errors[-300:]}"
+        assert "public.monitor" in shown, f"the blocker in b is lost: {code} {shown}{errors[-300:]}"
+        assert not list(pathlib.Path(temp).iterdir()), "no cleanup"
+
+
+def check_file_size_limit():
+    """The limit is for what outside code prints: not for the report, and a lower one of the machine is a failed check."""
+    with server(OLD, "--data-checksums") as old, tempfile.TemporaryDirectory() as temp:
+        old.sql("CREATE VIEW monitor AS SELECT pg_is_in_backup()")
+        log = pathlib.Path(temp) / "log"
+        with log.open("wb") as file:
+            file.truncate(60_000_000)
+        with log.open("ab") as file:
+            code = subprocess.run([SCRIPT, NEW], env=old.env(), stdin=subprocess.DEVNULL, stdout=file, check=False, timeout=60).returncode
+        written = log.read_bytes()[60_000_000:]
+        assert code == 1 and b"public.monitor" in written and b"1 BLOCKS" in written, f"added to a long log: {code} {written}"
+
+        low = subprocess.run(["bash", "-c", 'ulimit -f 100; exec "$@"', "-", SCRIPT, NEW], env=old.env(), stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, check=False, timeout=60)
+        assert low.returncode == 2 and "limit" in low.stderr, f"the limit cannot be set: {low.returncode} {low.stdout}{low.stderr}"
+
+
+def check_standard_input():
+    """The list of servers in "while read host; do check-upgrade.sh; done < list" belongs to the caller."""
+    with server(OLD, "--data-checksums") as old, tempfile.TemporaryFile("w+") as hosts:
+        hosts.write("second\nthird\n")
+        hosts.flush()
+        os.lseek(hosts.fileno(), 0, os.SEEK_SET)
+        assert old.check(stdin=hosts)[0] == 0
+        assert os.read(hosts.fileno(), 100) == b"second\nthird\n", "the check read the caller's standard input"
 
 
 def check_code_against_others():
@@ -269,9 +391,11 @@ def check_code_against_others():
 def check_endless_code():
     with server(OLD, "--data-checksums") as old:
         old.sql("CREATE DATABASE c")
+        old.sql("CREATE VIEW monitor AS SELECT pg_is_in_backup()", "c")
         old.sql(ENDLESS_CODE, "c")
         code, shown, errors = old.check(TRIAL_SECONDS="5")
         assert code == 2 and "database c" in errors, f"a load that never ends: {code} {shown}{errors}"
+        assert "public.monitor" in shown, f"what was found before the time was up is lost: {code} {shown}{errors}"
 
 
 def check_only_blocker():

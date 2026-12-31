@@ -184,7 +184,7 @@ Rules:
   - Acceptance: it removes only the containers and volumes it created, also after Ctrl-C
   - Acceptance: `docs/OPERASYON.md` has the steps, the measured time and the work after the upgrade (`vacuumdb --analyze`, `REINDEX` where the check says so); the lint command in `CLAUDE.md` and the closure boxes covers `scripts/update/*.sh`
 
-- [ ] Phase closure: security and tests
+- [x] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: tests pass → `python3 -B image/test_cluster.py`
@@ -243,6 +243,11 @@ Rules:
   - Agents: test-runner
   - Acceptance: on the VMs, one hour of `pgbench` with data larger than RAM and a full backup at the same time → the leader does not change and WAL archiving does not fall behind
   - Acceptance: TPS and p95 latency are written down together with the cost of synchronous replication; whether etcd needs its own disk is decided
+
+- [ ] The Ctrl-C test does not depend on how busy the machine is
+  - Run: sonnet/medium
+  - Agents: test-runner
+  - Acceptance: `check_interrupted` in `test_check_upgrade.py` tells a check that waits for the lock (10 s) from a slow `docker rm` (up to 7.5 s measured at load 33; the limit is 8 s for both together, and it went red once at 8.7 s). Changing its limit needs the user's approval
 
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium

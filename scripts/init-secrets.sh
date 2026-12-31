@@ -2,6 +2,8 @@
 # Creates .env (random secrets), the CA and one certificate per node. Existing files are kept.
 # Usage: scripts/init-secrets.sh [extra env file, e.g. lab/common.env]
 set -euo pipefail
+# A core dump would hold the passwords.
+ulimit -c 0
 cd "$(dirname "$0")/.."
 umask 077
 

@@ -2,6 +2,8 @@
 # Proves on the running cluster that TLS and the access rules refuse what they must. Run it on the primary's node.
 # Creates the role and database "access_check" and drops them at the end.
 set -euo pipefail
+# A core dump would hold the passwords.
+ulimit -c 0
 
 ROLE=access_check
 CA=/certs/ca.crt

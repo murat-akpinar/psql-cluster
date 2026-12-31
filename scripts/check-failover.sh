@@ -3,6 +3,8 @@
 # so it only ever talks to the three lab projects, pg1 to pg3. Asks first; --yes skips the question.
 # Creates the role and database "failover_check" and drops them at the end.
 set -euo pipefail
+# A core dump would hold the passwords.
+ulimit -c 0
 cd "$(dirname "$0")/.."
 
 NAME=failover_check

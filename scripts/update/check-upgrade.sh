@@ -6,19 +6,27 @@
 # Rules cover what pg_upgrade --check refuses and what needs work. For the rest the schema is loaded into an empty
 # server of the new version, the way pg_upgrade does it: docs/OPERASYON.md
 set -euo pipefail
+# A core dump would hold PGPASSWORD.
+ulimit -c 0
 
 SOURCE=14
 TARGET=18
 MAX_LENGTH=400
 # It goes to psql as one argument, and Linux allows 128 KiB for that.
 MAX_ICU_BYTES=120000
-# For one database. The load runs code that anybody may have written, and that must not go on forever.
+# For one database: to load it, and again to read the messages. The load runs code that anybody may have written, and that must not go on forever.
 TRIAL_SECONDS=${TRIAL_SECONDS:-900}
+# For each temporary file: what that code prints must not fill the disk of the machine this runs on.
+MAX_FILE_MB=50
+# For one line of it: longer than what is looked for below.
+MAX_LINE=16000
 
 # Names and server messages come from outside: a line break or an escape sequence must not reach the terminal.
 clean() {
-  local text=${1//[[:cntrl:]]/?}
-  if [ "${#text}" -gt "$MAX_LENGTH" ]; then text="${text:0:MAX_LENGTH}..."; fi
+  # Cut first: replacing takes bash quadratic time.
+  local text=${1:0:MAX_LENGTH}
+  text=${text//[[:cntrl:]]/?}
+  if [ "${#1}" -gt "$MAX_LENGTH" ]; then text+=...; fi
   printf '%s' "$text"
 }
 
@@ -29,8 +37,15 @@ die() {
   exit 2
 }
 
+# Runs a program whose output comes from outside. Only such a program has the limit: the report of this script may go
+# to the end of a log that is longer.
+limited() (
+  ulimit -f $((MAX_FILE_MB * 1024)) || exit
+  exec "$@"
+)
+
 # Runs a program of the new version that connects to the old server, to the database $1.
-old() { docker exec -i -e PGDATABASE="$1" "$reader" "${@:2}"; }
+old() { limited docker exec -i -e PGDATABASE="$1" "$reader" "${@:2}"; }
 
 # Runs the SQL on standard input; every field ends in a zero byte. BEGIN READ ONLY and not only an option of the
 # connection: a pooler may drop those.
@@ -268,7 +283,7 @@ start_trial() {
 # psql names only the line: the statement itself says which role it is about.
 load_globals() {
   local number reason failed=0
-  docker exec -i "$trial" psql -Xqd template1 -f - < "$work/globals" > /dev/null 2> "$work/errors" || return 1
+  limited docker exec -i "$trial" psql -Xqd template1 -f - < "$work/globals" > /dev/null 2> "$work/errors" || return 1
   while IFS=: read -r number reason; do
     failed=$((failed + 1))
     if [ "$globals_shown" = no ]; then finding BLOCKS - "$(sed -n "${number}p" "$work/globals")" "$reason; pg_upgrade --check does not see it"; fi
@@ -297,21 +312,25 @@ failed_statement() {
 }
 
 try_schema() {
-  local database=$1 line reason='' failed=0 ignored into=template1
+  local database=$1 line reason='' failed=0 ignored into=template1 end
   local -a options=(--create) followed=() status
   # --clean drops the database, so the load cannot start in it.
   case "$database" in
     template1) options+=(--clean --if-exists) into=postgres ;;
     postgres) options+=(--clean --if-exists) ;;
   esac
-  # Not through a file: a schema holds the passwords of user mappings and subscriptions.
+  # Not through a file: a schema holds the passwords of user mappings and subscriptions. A statement that fails still
+  # reaches $work with its password; only this user can read that directory, and cleanup removes it.
   old "$database" pg_dump -w -Fc -E UTF8 --schema-only --binary-upgrade --no-tablespaces --lock-wait-timeout=10s < /dev/null 2> "$work/errors" |
-    timeout --foreground "$TRIAL_SECONDS" docker exec -i "$trial" pg_restore "${options[@]}" -d "$into" > /dev/null 2> "$work/output" && status=(0 0) || status=("${PIPESTATUS[@]}")
+    limited timeout --foreground "$TRIAL_SECONDS" docker exec -i "$trial" pg_restore "${options[@]}" -d "$into" > /dev/null 2> "$work/output" && status=(0 0) || status=("${PIPESTATUS[@]}")
   [ "${status[0]}" = 0 ] || return 1
   # Names of an SQL_ASCII database can be in any encoding.
   iconv -c -f UTF-8 -t UTF-8 "$work/output" > "$work/restore" || true
   # "ERROR: reason", then "Command was:" with the statement, which may start with lines that only set OIDs.
+  end=$((SECONDS + TRIAL_SECONDS))
   while IFS= read -r line; do
+    if [ "$SECONDS" -ge "$end" ]; then status[1]=124; break; fi
+    line=${line:0:MAX_LINE}
     if [[ $line =~ ^pg_restore:\ error:\ could\ not\ execute\ query:\ ERROR:\ +(.*)$ ]]; then
       if [ -n "$reason" ]; then failed_statement "$database" "$reason" ""; fi
       reason=${BASH_REMATCH[1]}
@@ -326,7 +345,7 @@ try_schema() {
   # Anything but a load that ran to its end with every error understood: killed, out of memory, no such database.
   if ! { [ "${status[1]}" = 0 ] && [ "$failed" = 0 ]; } && ! { [ "${status[1]}" = 1 ] && [ "$failed" -gt 0 ] && [ "$ignored" = "$failed" ]; }; then
     # Not the other lines: they are statements and may hold a password.
-    { echo "its schema was not tried to the end (status ${status[1]}, 124: longer than $TRIAL_SECONDS s):"
+    { echo "its schema was not tried to the end (status ${status[1]}, 124: longer than $TRIAL_SECONDS s; at most $MAX_FILE_MB MB of messages are read):"
       grep '^pg_restore: ' "$work/restore" | tail -n 3 || true
     } > "$work/errors"
     return 1
@@ -335,13 +354,15 @@ try_schema() {
 
 # The versions depend on the locale, so they are asked where the schema, with its own collations, has just been loaded.
 read_icu() {
-  icu=$(timeout --foreground 60 docker exec -i -e PGDATABASE="$1" -e PGCLIENTENCODING=UTF8 "$trial" psql -XqAtw -v ON_ERROR_STOP=1 -f - 2> "$work/errors" << 'SQL' | head -c "$MAX_ICU_BYTES"
+  icu=$(limited timeout --foreground 60 docker exec -i -e PGDATABASE="$1" -e PGCLIENTENCODING=UTF8 "$trial" psql -XqAtw -v ON_ERROR_STOP=1 -f - 2> "$work/errors" << 'SQL' | head -c "$MAX_ICU_BYTES"
 SET search_path = pg_catalog;
 SELECT coalesce(jsonb_object_agg(format('%I.%I', nspname, collname), pg_collation_actual_version(c.oid)), '{}')
 FROM pg_collation c JOIN pg_namespace n ON n.oid = collnamespace WHERE collprovider = 'i'
 SQL
   ) || {
-    echo "its ICU collations could not be read; together they may have $MAX_ICU_BYTES bytes" >> "$work/errors"
+    local reason
+    reason=$(head -c "$MAX_LENGTH" "$work/errors")
+    echo "its ICU collations could not be read; together they may have $MAX_ICU_BYTES bytes: $reason" > "$work/errors"
     return 1
   }
 }
@@ -395,6 +416,7 @@ main() {
   blocks=0 actions=0 globals_shown=no icu='{}'
   export LC_ALL=C.UTF-8 PGAPPNAME=check-upgrade PGCONNECT_TIMEOUT=${PGCONNECT_TIMEOUT:-10} PGCLIENTENCODING=UTF8
   export PGOPTIONS="${PGOPTIONS:-} -c default_transaction_read_only=on"
+  [[ $TRIAL_SECONDS =~ ^[1-9][0-9]*$ ]] || die "TRIAL_SECONDS must be a whole number of seconds: $TRIAL_SECONDS"
   work=$(mktemp -d) || die "Cannot create a temporary directory."
   # Names that are known before the containers exist: an interrupted "docker run" does not tell its id.
   reader=check-upgrade-${work##*/}-reader
@@ -423,7 +445,7 @@ SQL
   IFS= read -r -d '' preload < "$work/rows"
 
   report "$first" cluster_sql || die "Cannot read the server: $(< "$work/errors")"
-  old "$first" pg_dumpall -w --globals-only --binary-upgrade --no-role-passwords --no-tablespaces > "$work/globals" 2> "$work/errors" ||
+  old "$first" pg_dumpall -w --globals-only --binary-upgrade --no-role-passwords --no-tablespaces < /dev/null > "$work/globals" 2> "$work/errors" ||
     die "Cannot read the roles: $(< "$work/errors")"
   query "$first" <<< "SELECT datname FROM pg_database WHERE datallowconn AND datconnlimit <> -2 ORDER BY datname" \
     > "$work/databases" 2> "$work/errors" || die "Cannot list the databases: $(< "$work/errors")"

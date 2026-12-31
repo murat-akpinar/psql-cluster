@@ -569,7 +569,7 @@ RESTORE_TIMELINE=2 RESTORE_BACKUP=20261231-112104F_20261231-112147D RESTORE_TO=l
 | `system ID is invalid` | dosyalar kopyalanırken yarıda kaldı |
 | `backup timeline … is not in the history of target timeline …` | en yeni yedek başka çizgide: `RESTORE_TIMELINE`, gerekirse `RESTORE_BACKUP` ver |
 
-**`RESTORE_TO` unutulduysa** boş, yeni bir küme açılır; `backup-check` hata verir. Lab'da depo zarar görmedi. Üç düğümde `docker compose down`, yeni bir proje adı, baştan.
+**`RESTORE_TO` unutulduysa** boş, yeni bir küme açılır; `backup-check`, `the repository belongs to another cluster` hatası verir (`18.7-11` ve sonrası; daha eskisi 0 dönebilir). Lab'da depo zarar görmedi. Üç düğümde `docker compose down`, yeni bir proje adı, baştan.
 
 ## Ölen makineyi değiştirmek
 
