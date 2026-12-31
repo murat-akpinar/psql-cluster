@@ -19,7 +19,7 @@ ve düğüm düğüm güncelleme.<br/>Seçmek zorunda kalırsa veri kaybetmek ye
 </div>
 
 > [!WARNING]
-> **Erken aşama: içine veri koymayın.** Tek makinelik lab'da çalışıyor, üç gerçek makinede henüz denenmedi.
+> **Erken aşama: içine veri koymayın.** Üç sanal makinede kuruldu ve devralması denendi; uzun süreli yük altında henüz denenmedi.
 > Geri yükleme yalnızca lab'da, az veriyle denendi.
 > İlerleme: [docs/todo.md](docs/todo.md).
 

@@ -10,6 +10,8 @@ import pathlib
 import re
 import shutil
 import signal
+import socket
+import ssl
 import string
 import subprocess
 import sys
@@ -1139,6 +1141,7 @@ def monitor_check(name, programs=None, cluster=OK, node="node1", waiting=None, d
         usage = shutil._ntuple_diskusage(disk[0] + disk[1], *disk)
         with mock.patch.dict(os.environ, env), mock.patch.object(monitor, "api", lambda path: cluster, create=True), \
              mock.patch("ssl.create_default_context"), mock.patch("urllib.request.urlopen", etcd_reply(*etcd)), \
+             mock.patch("socket.create_connection", side_effect=ConnectionRefusedError), \
              mock.patch("shutil.disk_usage", lambda path: usage), \
              mock.patch.object(monitor, "DATA_DISKS", [str(root)], create=True):
             found = monitor.look({})[name] if whole else monitor.CHECKS[name]()
@@ -1287,6 +1290,74 @@ def check_node_alerts():
     assert monitor_check("certificates", expires(46)) == ""
     assert "44 days" in monitor_check("certificates", expires(44.5))
     assert "expired" in monitor_check("certificates", expires(-1))
+
+
+def issue_certificate(folder, name, days):
+    """A certificate of a test CA for 127.0.0.77, kept in <folder>/<name>.pem together with its key."""
+    if not (folder / "ca.crt").exists():
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "99",
+                        "-subj", "/CN=test CA", "-addext", "keyUsage=critical,keyCertSign", "-keyout", folder / "ca.key", "-out", folder / "ca.crt"],
+                       check=True, capture_output=True, timeout=10)
+    end = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + days * DAY))
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                    "-not_before", "20200101000000Z", "-not_after", end, "-CA", folder / "ca.crt", "-CAkey", folder / "ca.key",
+                    "-subj", "/CN=node", "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "subjectAltName=IP:127.0.0.77",
+                    "-keyout", folder / "key", "-out", folder / "crt"], check=True, capture_output=True, timeout=10)
+    (folder / f"{name}.pem").write_text((folder / "crt").read_text() + (folder / "key").read_text())
+
+
+@contextlib.contextmanager
+def tls_service(port, certificate):
+    """Presents a certificate, as PostgreSQL does to a client that starts with TLS."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate)
+    context.set_alpn_protocols(["postgresql"])
+    with socket.create_server(("127.0.0.77", port)) as server:
+        def serve():
+            with contextlib.suppress(OSError):  # closed at the end of the block
+                while True:
+                    client, _ = server.accept()
+                    # A client that refuses the certificate ends the handshake.
+                    with client, contextlib.suppress(OSError), context.wrap_socket(client, server_side=True) as tls:
+                        tls.recv(1)
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            yield
+        finally:
+            server.shutdown(socket.SHUT_RDWR)
+
+
+def served_alerts(folder, **certificates):
+    """The answer of the certificate check while the file on the disk is new and the services present these."""
+    ports = {"postgres": 5432, "patroni": 8008, "pgbouncer": 6432}
+    with contextlib.ExitStack() as stack, mock.patch.dict(os.environ, {"NODE_IP": "127.0.0.77"}), \
+         mock.patch.object(monitor, "CERTIFICATES", [folder / "new.pem"]), \
+         mock.patch.object(monitor, "CA_FILE", str(folder / "ca.crt"), create=True):
+        for service, name in certificates.items():
+            stack.enter_context(tls_service(ports[service], folder / f"{name}.pem"))
+        return monitor.attempt(monitor.CHECKS["certificates"])
+
+
+def check_served_certificates():
+    with tempfile.TemporaryDirectory() as temp:
+        folder = pathlib.Path(temp)
+        for name, days in (("new", 90), ("old", 20.5), ("expired", -1)):
+            issue_certificate(folder, name, days)
+        assert served_alerts(folder, postgres="new", patroni="new", pgbouncer="new") == {}
+        assert served_alerts(folder, postgres="new", patroni="new") == {}, "PgBouncer is optional"
+        for service, port in (("postgres", "5432"), ("patroni", "8008"), ("pgbouncer", "6432")):
+            found = served_alerts(folder, **{"postgres": "new", "patroni": "new", "pgbouncer": "new", service: "old"})
+            assert list(found) == [port] and "20 days" in found[port], f"{service} presents an old certificate: {found}"
+        found = served_alerts(folder, postgres="expired", patroni="new")
+        assert "expired" in found.get("5432", ""), f"an expired certificate is not named: {found}"
+        # No other check looks at PgBouncer, and the one of PostgreSQL uses the socket: a port that gives no answer is told here.
+        for service, port in (("postgres", 5432), ("pgbouncer", 6432)):
+            with socket.create_server(("127.0.0.77", port)), mock.patch.object(monitor, "HTTP_TIMEOUT", 0.2):
+                found = served_alerts(folder, patroni="new")
+            assert "timed out" in found.get(str(port), ""), f"{service} gives no answer and nobody is told: {found}"
+        # A service that is down has its own alert; it must not end this one either.
+        found = served_alerts(folder, postgres="old")
+        assert set(found) == {"5432", monitor.NOT_ASKED}, found
 
 
 def check_backup_alerts():
@@ -1717,6 +1788,7 @@ check_hanging_check()
 check_monitor_settings()
 check_cluster_alerts()
 check_node_alerts()
+check_served_certificates()
 check_alert_text()
 check_changing_problems()
 check_backup_alerts()

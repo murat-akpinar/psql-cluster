@@ -18,7 +18,7 @@ Type: service, scripts
 ## Out of v1 (deliberately not done)
 - Gerçek veriyi çalışan kümede major yükseltmek — kesinti ve yedek planı ister; v1'de yalnızca denemesi var (007)
 - Sanal IP (keepalived) — istemci üç adres verebiliyorsa gerekmez
-- Watchdog — makineye özel; üretim öncesi değerlendirilir
+- Watchdog — strict senkron replikasyon onaylanan yazmayı onsuz da koruyor (015)
 
 ## Trust and threats
 - Who can reach it: iç ağdaki istemciler; internete açık değil
@@ -51,3 +51,4 @@ Type: service, scripts
 - 012-uygulama-erisimi.md — uygulama başına sahip ve kullanıcı rolü; veritabanları herkese kapalı; HAProxy boşta 24 saat bekler
 - 013-tatbikat.md — `drill` servisi ayda bir son yedeği asenkron replikada geri yükler ve denetler
 - 014-silinemeyen-yedek.md — yedek diskinin makinesi depodan düğümlerin silemediği snapshot alır
+- 015-watchdog.md — watchdog yok; donan ya da ağı kopan primary üç sanal makinede denendi

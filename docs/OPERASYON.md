@@ -1,6 +1,6 @@
 # Operasyon
 
-> "Lab", "Bağlanmak", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "İzleme ve uyarı", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında), "Güncelleme" ve "Türkçe sıralama" bölümleri lab'da çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
+> "Lab", "Bağlanmak", "Erişim kurallarını denemek", "Devralmayı denemek", "HAProxy'yi açıp kapatmak" (load balancer ayarları dışında), "PgBouncer", "Ayar değiştirmek", "Log ve sorgu istatistikleri", "İzleme ve uyarı", "Yedek", "Geri yükleme" (tek replika dışında), "Ölen makineyi değiştirmek" (makineyi hazırlama dışında), "Güncelleme" ve "Türkçe sıralama" bölümleri lab'da; "Üretim: üç makine", "Sertifikaları yenilemek" ve "Silinemeyen ikinci yedek" (Btrfs) üç düğüm ve bir yedek makinesinden oluşan sanal makinelerde (Debian 13) çalıştırıldı. Diğer adımlar **henüz çalıştırılmadı**; her biri `todo.md`'deki kutucuğunda denenip düzeltilecek.
 
 Kısaltma: `patronictl` = `docker compose exec db patronictl`.
 
@@ -29,9 +29,42 @@ for i in 1 2 3; do COMPOSE_ENV_FILES=.env,lab/common.env,lab/node$i.env docker c
 1. Bir makinede: `cp .env.example .env`, adresleri doldur, `scripts/init-secrets.sh`. `certs/` boş olmalı: betik var olan sertifikaları korur, lab'dan kalanlar üretimde çalışmaz.
 2. Projeyi üç makineye kopyala. Her birine yalnızca **kendi** `certs/nodeN` dizini ve `certs/ca.crt` gider; sahiplik korunmalı (`sudo tar -p`, uid 999).
 3. Her makinede `.env` içinde `NODE_NAME` ve `NODE_IP`'yi değiştir.
-4. `BACKUP_DIR`'i **başka bir makineden** bağla (NFS), uid 999 yazabilsin. Bağlanmadan önceki boş dizin root'un kalsın (`chmod 755`): disk bağlı değilken oraya kimse yazamaz. Aynı makinede [silinemeyen snapshot'ları](#silinemeyen-ikinci-yedek) kur.
+4. `BACKUP_DIR`'i **başka bir makineden** bağla (NFS), uid 999 yazabilsin. `/etc/fstab`: `10.0.0.20:/srv/pgbackup/repo /mnt/pgbackup nfs4 hard,noatime,_netdev,nofail 0 0`. Bağlanmadan önceki boş dizin root'un kalsın (`chmod 755`): disk bağlı değilken oraya kimse yazamaz. Aynı makinede [silinemeyen snapshot'ları](#silinemeyen-ikinci-yedek) kur.
 5. Üçünde de saat eşitlemesi (chrony) açık olsun, sonra `docker compose up -d --build`. İlk kurulumda PostgreSQL ancak **üç etcd de** açılınca başlar; o ana kadar `db` log'unda `waiting on etcd` yazar.
 6. `certs/ca.key`'i, `certs/ca.crt`'yi ve `.env` kopyasını küme dışında, güvenli bir yerde sakla. `BACKUP_CIPHER_PASS` kaybolursa yedekler **açılamaz**.
+
+## Sertifikaları yenilemek
+
+Düğüm sertifikaları 825 gün geçerlidir ve üçününki aynı gün biter; `monitor` 45 gün kala haber verir. CA aynı kaldığı için istemcilerde bir şey değişmez, hiçbir servis yeniden başlamaz.
+
+1. `ca.key`'in saklandığı yerde, projenin içinde `.env`, `certs/ca.crt` ve `certs/ca.key` varken eski dizinleri kenara al, yenilerini üret:
+
+   ```bash
+   mkdir -m 700 certs/eski && sudo mv certs/node1 certs/node2 certs/node3 certs/eski/
+   scripts/init-secrets.sh
+   ```
+2. Her düğüme yalnızca **kendi** `nodeN` dizinini, `/root/new-certs` altına taşı; `ca.key` düğüme gitmez. Boruyla taşı, anahtarı içeren bir arşiv dosyası bırakma (karşıda parolasız `sudo` ister):
+
+   ```bash
+   sudo tar -cp -C certs nodeN | ssh nodeN 'sudo mkdir -m 700 /root/new-certs && sudo tar -xp -C /root/new-certs'
+   ```
+3. Her düğümde, sırayla:
+
+   ```bash
+   sudo install -o 999 -g 999 -m 600 /root/new-certs/nodeN/node.key /root/new-certs/nodeN/node.crt certs/nodeN/
+   docker compose kill -s HUP db               # yeniden başlatmaz; en geç 10 saniyede yenisini sunar
+   docker compose kill -s HUP pgbouncer        # PgBouncer açıksa
+   sudo rm -r /root/new-certs
+   ```
+
+   Dizini `mv` ile **değiştirme**, dosyaları içine kopyala: container eski dizine bağlı kalır.
+4. `monitor` üç düğümde de `certificates: resolved` yollamalı. Uyarı 5432, 8008 ve 6432 yeni sertifikayı **sunana** kadar sürer; gelmiyorsa satır hangi servisin eskide kaldığını yazar. Sonra `certs/eski`'yi sil.
+
+etcd dosyayı her bağlantıda yeniden okur, bir şey istemez. PostgreSQL, Patroni ve PgBouncer `HUP` ile geçer; denemede lider değişmedi, 5432 ve 6432'deki açık oturumlar kopmadı.
+
+**Süresi dolduysa** adımlar aynıdır; üç düğümün sertifikası dolmuşken denendi, küme yeniden başlamadan toparlandı. O sırada `patronictl` ve `cluster.py healthy` yanıt vermez, takılırsa Ctrl-C ile çık.
+
+**CA'nın kendisi** (`ca.crt`, 10 yıl) bu adımlarla yenilenmez; değişmesi ya da `ca.key`'in çalınması bütün düğümleri ve istemcileri etkiler, adımları henüz yazılmadı.
 
 ## Bağlanmak
 
@@ -111,6 +144,7 @@ scripts/check-failover.sh   # 1-1,5 dakika
 
 HAProxy açık olmalı; üzerinden sürekli yazarken üç şeyi dener: primary öldürülünce onaylanan her satır yeni primary'de mi, eski primary `pg_rewind` ile replika olarak dönüyor mu, iki replika da kapalıyken yazma bekleyip biri dönünce sürüyor mu. `failover_check` adlı geçici bir rol ve veritabanı açar, sonunda siler.
 
+- Üç sanal makinede primary'nin ağ kablosu çekildi: eski primary yazma onaylamayı hemen kesti, 11 saniyede kapandı; yenisi 41 saniyede geldi, onaylanan her satır duruyordu (`docs/decisions/015-watchdog.md`). Kablo takılınca o düğümün HAProxy'si birkaç saniye bağlantıyı kabul edip kapatır; istemci yeniden denemeli.
 - Devralma lab'da 26-34 saniye sürdü; bu sürede yazma durur. Süreyi `ttl: 30` belirler: ölen primary'nin kilidi en geç 30 saniyede düşer.
 - Öldürülen konteyner kendiliğinden kalkmaz (`docker kill` elle durdurma sayılır): `docker start pgN-db-1`.
 - Ctrl-C ve hata sonrası düğümleri kendisi açar, rolü ve veritabanını siler. `kill -9` ile öldürülürse kalabilirler: üç düğümde `docker start pgN-db-1`; veritabanında yalnızca `written` ve `acked` tabloları olduğunu gördükten sonra primary'de `DROP DATABASE failover_check;` ve `DROP ROLE failover_check;`.
@@ -297,7 +331,7 @@ docker compose exec monitor monitor.py test    # telefona "Alerts from this node
 | `postgres: a transaction is open for …` | bir saatten eski transaction | `SELECT pg_terminate_backend(<pid>)`; önce ne olduğuna bak |
 | `postgres: … page checksum failures` | bu düğümün diskinde bozuk sayfa | [Yedek bozuk sayfa içeriyor](#yedek-bozuk-sayfa-içeriyor); onarınca her veritabanında `SELECT pg_stat_reset()`, yoksa uyarı sürer |
 | `wraparound: …` | ID yaşı 500 milyon | eski transaction, kalmış replikasyon slotu ya da takılan autovacuum ara |
-| `certificates: …` | 45 günden az kaldı; üç düğümünki aynı gün biter | sertifikaları yenile (adımları Phase 3'te denenecek); `resolved` yalnızca **dosyanın** yeni olduğunu söyler, servisler yeniden başlayana kadar eskisini sunar |
+| `certificates: …` | 45 günden az kaldı; üç düğümünki aynı gün biter | [Sertifikaları yenilemek](#sertifikaları-yenilemek). `the certificate that … presents`: dosya yeni olsa da o servis eskisini sunuyor |
 | `…: the check failed`, `…: the check gives no answer` | denetim yanıt alamadı | servis kapalı; yanıt yoksa çoğunlukla NFS takılmış |
 
 - Kümenin tamamını ilgilendiren uyarıları yalnızca lider yollar. Lider değişirse süren sorun yeniden bildirilir. Tatbikatın başarısızlığını hangi düğümde olduysa o, gecikmesini sırası gelen düğüm yollar.
@@ -474,6 +508,8 @@ Düğümler depoyu silebilir. Buna karşı **yedek diskinin makinesi** deponun s
 - Düğümlere yalnızca depo dizini açılır; üst dizin ve snapshot'lar açılmaz. NFS'te `root_squash` açık kalır (varsayılan), `no_root_squash` yazma.
 - `/srv/pgbackup` **ayrı bir dosya sistemidir** (kendi diski ya da bölümü) ve içinde yalnızca depo ile snapshot'lar durur. NFS paylaşılan dizini değil dosya sistemini korur: aynı Btrfs'teki `/home` ya da `/` da düğümlere açılmış sayılır.
 - Düğümlerde yedek makinesine giren SSH anahtarı ya da parola bulunmaz.
+
+Sanal makinelerde düğümdeki root ile denendi: üst dizin ve snapshot'lar bağlanamadı. NFS dosya tanıtıcısı tahmin edilerek snapshot'taki bir dosya **okunabildi**, ama değiştirilemedi ve boşaltılamadı (`EROFS`). Koruma snapshot'ın salt okunur olmasından gelir; içeriği gizleyen, yedeğin şifresidir.
 
 **ZFS ya da NAS (TrueNAS, Synology):** cihazın kendi zamanlanmış snapshot'ını aynı aralık ve saklama süresiyle aç; yukarıdaki koşullar aynıdır. Denenmedi.
 

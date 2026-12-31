@@ -11,6 +11,7 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -50,7 +51,11 @@ DRILL_DAYS = 40
 DATA_DISKS = ["/var/lib/postgresql", "/var/lib/etcd"]
 BACKUP_DISK = "/backup"
 DRILL_FILE = "/drill/drill.json"
-CERTIFICATES = ["/certs/node/node.crt", "/certs/ca.crt"]
+CA_FILE = "/certs/ca.crt"
+CERTIFICATES = ["/certs/node/node.crt", CA_FILE]
+# A service presents the certificate it has read, not the one on the disk. etcd reads the file for every connection.
+SERVICES = {5432: "PostgreSQL", 8008: "Patroni", 6432: "PgBouncer"}
+OPTIONAL_PORTS = {6432}
 # The name of the problem that a check itself failed.
 UNKNOWN = "unknown"
 # Patroni did not say whose turn it is, so nobody looked. The check "patroni" reports that; here nothing changes.
@@ -205,14 +210,47 @@ def ages():
             for kind, age in sql(AGES).items() if age >= OLD_AGE}
 
 
-def certificate_state():
+def ends_soon(end):
+    left = (ssl.cert_time_to_seconds(end) - time.time()) / DAY
+    if left >= CERTIFICATE_DAYS:
+        return None
+    return f"expires in {int(left)} days" if left > 0 else "has expired"
+
+
+def served_end(port):
+    context = ssl.create_default_context(cafile=CA_FILE)
+    # PostgreSQL takes TLS from the first byte only from a client that names its protocol.
+    context.set_alpn_protocols(["postgresql"])
+    node = os.environ["NODE_IP"]
+    with socket.create_connection((node, port), HTTP_TIMEOUT) as plain, \
+         context.wrap_socket(plain, server_hostname=node) as tls:
+        return tls.getpeercert()["notAfter"]
+
+
+def served_certificates():
     found = {}
-    for path in CERTIFICATES:
-        end = output("openssl", "x509", "-noout", "-enddate", "-in", path).strip().removeprefix("notAfter=")
-        left = (ssl.cert_time_to_seconds(end) - time.time()) / DAY
-        if left < CERTIFICATE_DAYS:
-            found[path] = f"{path} expires in {int(left)} days" if left > 0 else f"{path} has expired"
+    for port, service in SERVICES.items():
+        try:
+            soon = ends_soon(served_end(port))
+        except ssl.SSLError as error:
+            found[str(port)] = f"the certificate that {service} presents is refused: {error}"
+        except ConnectionRefusedError:
+            # Down: another check reports it, and what was known about its certificate is not over. PgBouncer may be off.
+            if port not in OPTIONAL_PORTS:
+                found[NOT_ASKED] = ""
+        except OSError as error:
+            found[str(port)] = f"the certificate that {service} presents cannot be read: {error}"
+        else:
+            if soon:
+                found[str(port)] = f"the certificate that {service} presents {soon}"
     return found
+
+
+def certificate_state():
+    ends = {path: output("openssl", "x509", "-noout", "-enddate", "-in", path).strip().removeprefix("notAfter=")
+            for path in CERTIFICATES}
+    files = {path: f"{path} {soon}" for path, end in ends.items() if (soon := ends_soon(end))}
+    return {**files, **served_certificates()}
 
 
 def backup_state():

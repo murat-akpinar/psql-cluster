@@ -19,7 +19,7 @@ and node-by-node updates.<br/>When it has to choose, it stops writes rather than
 </div>
 
 > [!WARNING]
-> **Early stage: don't put data in it.** It runs in the single-machine lab, not on three real machines yet.
+> **Early stage: don't put data in it.** It was installed on three virtual machines and survived a failover there; it has not run under long load yet.
 > Restore is tested only in the lab, with little data.
 > Progress: [docs/todo.md](docs/todo.md).
 

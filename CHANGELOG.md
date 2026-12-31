@@ -28,6 +28,7 @@
 - Give each application its own roles and let quiet connections live
 - Restore the last backup once a month and tell when that fails
 - Keep snapshots of the backup that a node cannot delete
+- Keep the certificate alert until the services present the new one
 
 ### Fixes
 

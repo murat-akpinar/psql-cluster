@@ -1,6 +1,6 @@
 # 011 - İzleme ve uyarı
 
-_Date: 2026-12-31 · Status: accepted_
+_Date: 2026-12-31 · Status: accepted; sertifika denetimi 2027-01-01'den beri servislerin sunduğuna da bakar_
 
 ## Context
 `healthy` ve `backup-check` yalnızca çağrılınca yanıt verir. Arşiv durunca, disk dolunca ya da bir düğüm gidince kimsenin haberi olmuyordu.

@@ -231,7 +231,7 @@ Rules:
   - Acceptance: the choice between S3 object lock, a separate pgBackRest server and snapshots on the storage side is in a decision record
   - Acceptance: the second copy cannot be deleted with the permissions the nodes have; the cluster is rebuilt from it alone
 
-- [ ] Installation on three real machines (VMs)
+- [x] Installation on three real machines (VMs)
   - Run: opus/high
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: a primary whose network cable is pulled stops writing and a new one is promoted
@@ -240,11 +240,20 @@ Rules:
   - Acceptance: the repository is a Btrfs subvolume shared over NFS (`docs/OPERASYON.md`, Silinemeyen ikinci yedek); `/srv/pgbackup` is a filesystem of its own; root on a node cannot delete or change a snapshot, the timer takes one, and a missed heartbeat raises the alarm
 
 - [ ] Stability under load
+  - Uses: the VMs in `~/POC/psql-cluster` (`tofu apply` starts them; the project is in `/opt/psql-cluster` on each node; shut the nodes down before `psql-backup`, a node waits for its NFS mount)
   - Why: etcd and PostgreSQL share a disk; a slowing disk can start a needless failover
   - Run: opus/high
   - Agents: test-runner
   - Acceptance: on the VMs, one hour of `pgbench` with data larger than RAM and a full backup at the same time → the leader does not change and WAL archiving does not fall behind
   - Acceptance: TPS and p95 latency are written down together with the cost of synchronous replication; whether etcd needs its own disk is decided
+
+- [ ] The CA can be replaced
+  - Why: `docs/OPERASYON.md` renews only the node certificates; a stolen `ca.key` opens etcd, and a new CA today means every node and client at once
+  - Uses: `Sertifikaları yenilemek` in `docs/OPERASYON.md`; the VMs in `~/POC/psql-cluster`
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: on the VMs, nodes and a client move to a new CA one by one while a client writes; no acknowledged row is lost, and at the end a certificate of the old CA is refused by etcd and Patroni
+  - Acceptance: `scripts/init-secrets.sh` still refuses to replace a CA by accident; the steps are in `docs/OPERASYON.md`
 
 - [ ] A node update notices a monitor that does not run
   - Why: a wrong `NTFY_URL` makes `monitor` restart for ever, and `scripts/update-node.sh` still says "Done. Next node."
@@ -259,10 +268,11 @@ Rules:
   - Acceptance: a `docker exec` or `docker compose exec` with `-T` or `-i` and no stated input (`<`, `<<`, a pipe, or an `exec < /dev/null` before it) in `scripts/` fails the lint command, with its file and line
   - Acceptance: today's scripts pass; a planted bad call in a test fails
 
-- [ ] The Ctrl-C test does not depend on how busy the machine is
+- [ ] The upgrade tests do not depend on how busy the machine is
   - Run: sonnet/medium
   - Agents: test-runner
   - Acceptance: `check_interrupted` in `test_check_upgrade.py` tells a check that waits for the lock (10 s) from a slow `docker rm` (up to 7.5 s measured at load 33; the limit is 8 s for both together, and it went red once at 8.7 s). Changing its limit needs the user's approval
+  - Acceptance: the other checks of `test_check_upgrade.py` also tell a busy machine from a real failure: at load 26-33 on 12 cores (2027-01-01) `check_planted`, `check_wrong_target`, `check_code_against_others`, `check_loud_icu` and `check_many_lines` went over their 60 s in turn, and `check_rehearsal` over 300 s
 
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium
