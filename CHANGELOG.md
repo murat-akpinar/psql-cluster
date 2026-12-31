@@ -9,6 +9,7 @@
 - HAProxy'yi kapatma kararı ve kutucuğu
 - Translate the task list to English
 - Bring the major upgrade rehearsal into v1 scope
+- Redesign the READMEs and explain what can be turned on and off
 
 ### Features
 
