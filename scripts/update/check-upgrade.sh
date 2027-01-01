@@ -333,7 +333,8 @@ try_schema() {
     line=${line:0:MAX_LINE}
     if [[ $line =~ ^pg_restore:\ error:\ could\ not\ execute\ query:\ ERROR:\ +(.*)$ ]]; then
       if [ -n "$reason" ]; then failed_statement "$database" "$reason" ""; fi
-      reason=${BASH_REMATCH[1]}
+      # Never empty: an empty reason means that no statement has failed, and this one is counted.
+      reason=${BASH_REMATCH[1]:-its error message has no text on the first line}
       failed=$((failed + 1))
     elif [[ -n $reason && ${line#Command was: } =~ ^(CREATE|ALTER|GRANT|REVOKE|COMMENT|SET|UPDATE|SECURITY|DROP|INSERT)\  ]]; then
       failed_statement "$database" "$reason" "${line#Command was: }"

@@ -305,6 +305,38 @@ def check_talking_code():
         assert code == 2 and "NOT CHECKED: database postgres" in errors, f"100 MB of errors were stored: {code} {shown[-300:]}{errors}"
 
 
+# What is raised here has no text on the line that says ERROR, which is the one the script reads.
+SILENT_CODE = r"""
+CREATE FUNCTION code(text) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN
+  IF current_setting('server_version_num')::int >= 180000 THEN RAISE EXCEPTION '%', $1; END IF;
+  RETURN 1;
+END $f$;
+CREATE TABLE line_break (a int) PARTITION BY RANGE ((a + public.code(E'\nx')));
+"""
+OTHER_SILENT_CODE = r"""
+CREATE TABLE empty (a int) PARTITION BY RANGE ((a + public.code('')));
+CREATE TABLE spaces (a int) PARTITION BY RANGE ((a + public.code('   ')));
+CREATE TABLE breaks (a int) PARTITION BY RANGE ((a + public.code(E'\n\n')));
+CREATE TABLE control (a int) PARTITION BY RANGE ((a + public.code(E'\x01')));
+"""
+
+
+def check_silent_error():
+    with server(OLD, "--data-checksums") as old:
+        old.sql(SILENT_CODE)
+        code, shown, errors = old.check()
+        assert code == 1 and "1 BLOCKS" in shown, f"an error whose message starts with a line break is lost: {code} {shown}{errors}"
+
+        old.sql(OTHER_SILENT_CODE)
+        code, shown, errors = old.check()
+        reasons = {line.split("\t")[2]: line.split("\t")[3] for line in shown.splitlines() if line.startswith("BLOCKS\t")}
+        silent = "its error message has no text on the first line; pg_upgrade --check does not see it"
+        expected = {f"CREATE TABLE public.{name} (": silent for name in ("line_break", "empty", "spaces", "breaks")}
+        expected["CREATE TABLE public.control ("] = "?; pg_upgrade --check does not see it"
+        assert (code, reasons) == (1, expected), f"{code} {shown}{errors}"
+
+
 def check_many_lines():
     """Reading the messages counts toward the time limit too: bash needs a minute for a million empty lines."""
     with server(OLD, "--data-checksums") as old:

@@ -47,6 +47,7 @@
 - Let the database start after a reboot that follows a certificate renewal
 - Let the certificate check close its connections without an error in the log
 - Check HAProxy's health without a connection to the primary
+- Report a failed statement whose error message starts with a line break
 
 ### Maintenance
 
