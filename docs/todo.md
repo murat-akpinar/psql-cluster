@@ -398,3 +398,104 @@ Rules:
   - Acceptance: Enter pressed while a script runs does not clear its result; Ctrl-C leaves while choice 1 waits for a slow cluster
   - Acceptance: a terminal under 40 lines hides the logo, so that the frame and the choices fit 24 lines
   - Acceptance: the menu row of `README.md` and `README_TR.md` names the status line
+
+- [ ] An answer typed before the question is not taken
+  - Why: a `y` typed while `scripts/update-node.sh` builds answers the later question unseen, also when the node is the primary
+  - Uses: `confirm` of `scripts/update-node.sh` (reads fd 3), `confirm` of `scripts/check-failover.sh`, `confirm` and `pause` of `scripts/cluster.sh` (`pause` already drops what was typed); `in_terminal(command, typed, env)`, `update_node()`, `FAKE_DOCKER`
+  - Produces: `drop_typed`: in `scripts/update-node.sh` for fd 3, in `scripts/cluster.sh` for standard input, called by `pause` and `confirm`; `update_node(..., answer=[(text, answer), ...])` runs on a terminal, like `menu()`
+  - Run: sonnet/medium
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first, on a pseudo terminal, as replica and as leader: `y` and Enter during `2/5 build`, then `n` at `Continue?` → no `switchover` and no `up -d` in the calls. Today both roles are touched. The fake build must last long enough for the `y` to arrive first; `sleep` in that test's `PATH` does nothing
+  - Acceptance: a `y` without Enter is dropped too; a `y` typed after the question appears still works
+  - Acceptance: only a terminal is emptied: an answer from a pipe and a list of nodes in a file arrive as before, `--yes` reads nothing. The existing tests of `update-node.sh` and the menu pass unchanged
+  - Acceptance: `scripts/check-failover.sh` has the same gap (its checks run before the question that kills the primary) and gets the same line and a test
+
+- [ ] Choice `h` opens "Health and backup" with a full check and a test alert
+  - Why: the checks exist, but most are only visible as an alert, and `run` tells only what has lasted for minutes
+  - Uses: `frame`, `heading`, `choice`, `run`, `pause`, `printable`, `menu()`; `monitor.py`: `CHECKS`, `look(running)`, `by_one_node(check, ours_in)`, `drill_node(cluster)`, `NOT_ASKED`, `UNKNOWN`, `DRILL_FILE`, `monitor.py test`; `monitor_check()` of the tests
+  - Produces: `monitor.py check`: every check once, one line per group, exit 1 if one is `✗`; `health_menu` in `scripts/cluster.sh` with choices 1, 7 and `b`; image tag `psql-cluster:18.7-20`
+  - Run: sonnet/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: `monitor.main("check")` ends with the usage text, and `h` is an unknown choice
+  - Acceptance: 1 shows one line each for cluster (`patroni`, `cluster`), etcd, services, backup (`wal`, `backup`), last drill (`drill`, `drill age`), certificates, disk (`disk`, `backup disk`) and database (`postgres`, `wraparound`). Several problems of a group stand on its one line; one `✗` makes the exit code non-zero
+  - Acceptance: `cluster`, `backup`, `backup disk` and `wraparound`, which `run` leaves to the leader, are asked on whichever node the menu runs. The others look at this node, as in `run`. `CHECKS` and the alerts of `run` do not change
+  - Acceptance: last drill is `✗` when the last drill on this node failed. On the node whose turn it is, it is `✓` with the date of the last success, `✗` when `drill age` says it is late, `–` when there was none yet. On another node `drill age` is not asked: `–` with this node's last success or "none", and the name of the node that drills now
+  - Acceptance: `–` is neutral and does not fail the check. A check that fails, hangs or answers `NOT_ASKED` is `✗` with a text, never `✓`
+  - Acceptance: the services line comes from the host: each service of `docker compose config --services` is `✓` only when running and healthy. `starting` is `–` with the service named; `unhealthy`, a missing or stopped container and an invented state are `✗` with the raw text, through `printable`. Confirm the `docker compose ps --format` fields first
+  - Acceptance: `drill` gets `start_period: 1m` and `start_interval: 5s` in `compose.yaml`; without a start period its first check comes after 10 minutes. `backup` has a start period of 1 hour, so Docker should check it every 5 seconds until the first success (confirm in the lab; if not, it gets `start_interval` too). On a new cluster it stays `starting` until the first good backup
+  - Acceptance: in the lab, after `scripts/update-node.sh` on all three nodes: within 2 minutes no service is `starting` and 1 exits 0 on each node. With one node stopped it exits non-zero and the cluster line is `✗`
+  - Acceptance: `monitor.py check` sends nothing, does not touch `ALIVE_FILE` and works with an empty `NTFY_URL`. The screen says first that a hanging backup disk can take 90 seconds
+  - Acceptance: when `monitor` is down or runs an older image, one `✗` says so and names choice 3, instead of the usage text; the services line is still shown
+  - Acceptance: 7 runs `monitor.py test`; with an empty `NTFY_URL` it fails with that text. `b` returns without the Enter question; the end of the input leaves the whole menu. Both menus fit 24 lines and 80 columns
+  - Acceptance: `README.md`, `README_TR.md` and "İzleme ve uyarı" of `docs/OPERASYON.md` name the choice and the command; `docs/MAP.md` lists `monitor.py check` under Shared helpers
+
+- [ ] "Health and backup" shows the logs, the connections and the backups
+  - Why: after a red line the next look is at a log, the connections or the list of backups, each a command in another container
+  - Uses: `health_menu`, `ask_db`, `printable`, `status`, `run`, `menu()` with `STATUS`; `patronictl list main`, `pgbackrest info`
+  - Produces: `cleaned COMMAND...` in `scripts/cluster.sh`: output and errors of a command without control characters, its exit code kept; choices 2, 3 and 4 of `health_menu`
+  - Run: sonnet/medium
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: 2, 3 and 4 are unknown choices, and the status (choice 1 of the main menu) loses the letter `ş`
+  - Acceptance: `cleaned` replaces `printable` everywhere, so there is one cleaner. The expectation in `check_menu_frame` stays as it is
+  - Acceptance: a test feeds ESC, CR, DEL, a C1 character, a raw `\x9b` and a C1 character that only forms once the byte between its two halves is removed: none arrives; `ş` and `✓` do. A line appears while the command still runs, and Ctrl-C still ends a slow one
+  - Acceptance: 2 shows `docker compose ps -a` and the last 10 log lines of each service, also of a stopped one
+  - Acceptance: 3 shows the connections per database and role against the limit, without query text (decision 008), and the lag from `patronictl list main`. 4 shows `pgbackrest info`
+  - Acceptance: each has a time limit, on the host and inside the container as in `ask_db`; 60 seconds for `pgbackrest info`, which reads over NFS
+  - Acceptance: in the lab no secret value of `.env` is in the saved output of 2 to 4 → each is searched for, only the count is printed
+  - Acceptance: `README.md`, `README_TR.md`, and "Log ve sorgu istatistikleri" and "Yedek" of `docs/OPERASYON.md` name the choices
+
+- [ ] "Health and backup" takes a backup and runs a restore drill
+  - Why: before risky work a fresh backup is wanted now, and a repaired one has to be proven without waiting a month
+  - Uses: `health_menu`, `cleaned`, `confirm`, `run`, `terminal`; `cluster.py`: `is_primary()`, `backup_info()`, `without_abandoned(info)`, `next_backup(info, ours)`, `full_backups(info)`, `newest(taken)`, `take_backup(kind, info)`, `clean(text)`; `drill.py now`; `repository()` and the fake tools of `backup_loop_turn()` in the tests
+  - Produces: `cluster.py backup-now`: one backup now, on the primary only; choices 5 and 6 of `health_menu`; image tag `psql-cluster:18.7-21`
+  - Run: sonnet/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: `cluster.py backup-now` ends with the usage text, and 5 and 6 are unknown choices
+  - Acceptance: 5 asks, then runs `cluster.py backup-now` in the container `backup`, through `cleaned`. On a replica it refuses and calls no `pgbackrest backup`
+  - Acceptance: the type is diff. It is full when `next_backup` says so or the newest full backup is damaged. An unmounted repository is refused as in `backup-loop`; nothing is expired by hand, the next scheduled backup does that
+  - Acceptance: in the lab a second `backup-now` during the first, and one during a backup of `backup-loop`, end non-zero with a clear message, and the first backup finishes. They should share pgBackRest's lock in the `/tmp` of the container `backup` (confirm)
+  - Acceptance: the question of 5 says that Ctrl-C leaves the backup running, and that this node must not be updated meanwhile
+  - Acceptance: 6 asks and names the cost (a copy of the data + 1 GB, disk load, best on the asynchronous replica), then runs `drill.py now`. On a terminal it runs without `-T`: in the lab Ctrl-C ends the drill and leaves no copy. Without a terminal it runs with `-T < /dev/null`
+  - Acceptance: an answer other than `y` calls nothing; a failed backup or drill shows its exit code
+  - Acceptance: the three lab nodes get the new tag through `scripts/update-node.sh`; after 5 and 6, 1 of `h` exits 0 on each
+  - Acceptance: `README.md`, `README_TR.md`, and "Yedek" and "Geri yükleme tatbikatı" of `docs/OPERASYON.md` name the choices and the command; `docs/MAP.md` lists `cluster.py backup-now` under Shared helpers
+
+- [ ] The menu hands the primary over
+  - Why: a handover exists only as a part of an update, or as five commands to copy
+  - Uses: `choice`, `run`, `cleaned`; `scripts/update-node.sh`: `ready`, `wait_ready`, `confirm`, `drop_typed`, its second look after the question; `cluster.py role`, `cluster.py sync-standby`; `update_node()`, `FAKE_DOCKER`, `in_terminal()`
+  - Produces: `scripts/update-node.sh --handover-only [--yes]`; menu choice 9
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: `update_node("--handover-only", role="leader", answer="y\n")` exits 2 as an unknown option, and 9 is an unknown choice
+  - Acceptance: it names both nodes, says that all connections to the primary are cut, asks, looks again after the question, switches over to the synchronous standby, waits for a healthy cluster and fails if this node is still the leader
+  - Acceptance: it refuses before the question when the cluster or etcd is not healthy, or this node is not the primary. It never builds, restarts a container or asks `backup-check`: a handover is also a step of the cure for a damaged page. With `--no-build` or `--recreate` it exits 2. The existing tests of `update-node.sh` pass unchanged
+  - Acceptance: 9 runs it through `cleaned`. Because its errors then go to a pipe, `confirm` of `update-node.sh` prints the question as a whole line when stderr is not a terminal; a prompt without a line end would be held back
+  - Acceptance: a test with the real `update-node.sh` behind the menu on a pseudo terminal: what the switchover prints contains ESC and none arrives; the effect and then the question are on the screen before the answer is typed; `n` switches nothing
+  - Acceptance: in the lab: hand over and back while a client writes, healthy each time, no acknowledged row is missing
+  - Acceptance: `README.md`, `README_TR.md`, and "Güncelleme" and "Yedek bozuk sayfa içeriyor" of `docs/OPERASYON.md` name it; "Parolaları değiştirmek" says that it does not fit step 4, because the old primary cannot return with the old password
+
+- [ ] The menu creates the database and roles of an application
+  - Why: today it is two long commands, and a wrong option writes a password hash to the log
+  - Uses: `choice`, `run`, `confirm`, `terminal`, `cleaned`, `ask_db`, `menu()`; `scripts/create-app.sql` (`-v app=NAME`); `cluster.py role`, `cluster.py healthy`; `NOT_LOGGED`, `has_password()`, `CreateApp`, `check_no_core_dump()`
+  - Produces: `create_app` in `scripts/cluster.sh`, menu choice 10; marker `app-passwords`
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: 10 is an unknown choice
+  - Acceptance: the name must match `^[A-Za-z_][A-Za-z0-9_-]{0,56}$` in the C locale; an empty name, `a b`, `$(x)`, `dbname=postgres`, `ç` and 58 letters call nothing. Reserved names and `_owner` are still refused by `create-app.sql`
+  - Acceptance: it goes on only on the primary of a healthy cluster, and only if no database `NAME` and no role `NAME` or `NAME_owner` exists: a second run would set the connection limit back to 60 and ask for new passwords. A failed look is a refusal
+  - Acceptance: the question names the database, both roles, the limit of 60, and that the first run closes `postgres` and `template1` to other roles; without `y` nothing is created
+  - Acceptance: `create-app.sql` runs with a time limit and through `cleaned`; a test puts ESC into its output and none arrives. The questions of the menu and the prompts of psql do not go through the pipe and are seen on a pseudo terminal
+  - Acceptance: both passwords are typed at psql's own prompt: `\password "NAME"` and `\password "NAME_owner"`, with the double quotes, because psql folds an unquoted name to lower case (confirm on 18.7). `PGOPTIONS` is checked against `NOT_LOGGED`
+  - Acceptance: a mixed-case test in `throwaway_postgres()`: with a role `My-Shop` beside a role `my-shop`, the quoted form sets the password of `My-Shop` only (`has_password`); the menu test finds the same quoted form in its call for `My-Shop`
+  - Acceptance: without a terminal the password step is skipped. Skipped or failed, the menu says which step is missing and prints the command with the quoted names and without a password
+  - Acceptance: in the lab neither a typed password nor `SCRAM-SHA-256` is in `docker compose logs db`, nor a password in the process list; `cluster.sh` is in the list of `check_no_core_dump`
+  - Acceptance: in the lab the role `NAME` writes a row through port 5000 into a table of `NAME_owner` and cannot drop that table
+  - Acceptance: the password step carries the marker `app-passwords`, listed in `docs/MAP.md`. The main menu still fits 24 lines and 80 columns
+  - Acceptance: `README.md`, `README_TR.md` and "Bağlanmak" of `docs/OPERASYON.md` name the choice, and their `\password` commands get the quotes
+
+- [ ] Phase closure: security and tests
+  - Run: sonnet/medium
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: the gates of the phase 3 closure box, with the previous `chore: close phase` commit as the start; `image/` is `docker/` in its commands
+  - Acceptance: smoke run of the menu in the lab, on a terminal and through a pipe: `h` 1 exits 0 on all three nodes once no service is `starting`, and non-zero while one node is stopped; handover and back; the application made for the test is dropped again
+  - Acceptance: no secret value of `.env` is in the saved output of every choice of `h` → only the count is printed

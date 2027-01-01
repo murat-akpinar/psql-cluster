@@ -15,6 +15,7 @@
 - Mark the blocks that delete data or grant access
 - Mark the block that removes old backups
 - Mark the remaining blocks and record the limits' exceptions
+- Plan the health, backup and handover menus
 
 ### Features
 
