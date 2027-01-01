@@ -28,10 +28,12 @@ Bookmarks, read in every session: one line per directory, no file or function li
 | `drop-access-check` | `scripts/check-access.sh` |
 | `change-passwords` | `scripts/change-passwords.sql` |
 | `rehearsal-clean-up` | `scripts/update/test-upgrade.sh` |
+| `sample-removal` | `scripts/update/sample-upgrade.sh` |
 
 ## Shared helpers
 | What it does | Where |
 |---|---|
+| `pg_upgrade` adımları ve tablo özeti, provalar için | `scripts/update/steps.sh` |
 | Küme bir düğümü kaybetmeye hazır mı | `docker/cluster.py healthy` |
 | Son yedek yeterince yeni mi, sonrasında WAL boşluğu var mı | `docker/cluster.py backup-check` |
 | Primary'de hemen bir yedek al, türünü kendi seçer | `docker/cluster.py backup-now` |

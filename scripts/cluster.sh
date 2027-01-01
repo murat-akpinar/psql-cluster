@@ -86,15 +86,16 @@ choices() {
   choice 1 "Cluster status" "any node"
   choice 2 "Test the access rules" "the primary's node"
   choice 3 "Update this node" "one at a time, the primary last"
+  choice 4 "Create secrets and certificates" "one machine, after .env is filled in"
   choice 9 "Hand the primary over" "the primary's node; cuts connections"
   choice 10 "Create an application's database" "the primary's node; two passwords"
   choice e "Extensions" "list, install, update, find"
   choice h "Health and backup" "checks, logs, connections, backups"
-  heading "SETUP"
-  choice 4 "Create secrets and certificates" "one machine, after .env is filled in"
   heading "MAJOR UPGRADE" "PostgreSQL 14 to 18"
   choice 5 "Check the old server" "read-only; PGHOST, PGUSER, PGPASSWORD"
   choice 6 "Rehearse it in throwaway containers" "needs the image of compose.yaml"
+  choice 11 "Upgrade sample databases to look at" "downloads them; the server stays up"
+  choice 12 "Remove the sample databases" "the container and the image of 11"
   heading "LAB ONLY"
   choice 7 "Create secrets and certificates" "three nodes on this machine"
   choice 8 "Test a failover" "⚠ kills the primary of the lab" "$red"
@@ -687,6 +688,11 @@ while true; do
     8) run scripts/check-failover.sh ;;
     9) run cleaned scripts/update-node.sh --handover-only ;;
     10) create_app ;;
+    11) run scripts/update/sample-upgrade.sh ;;
+    12)
+      if confirm "Delete the container and the image of the sample databases?"; then
+        run scripts/update/sample-upgrade.sh --remove
+      fi ;;
     e | h)
       clear_screen
       if [ "$choice" = e ]; then extension_menu; else health_menu; fi

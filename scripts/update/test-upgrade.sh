@@ -4,13 +4,12 @@
 # Everything happens in containers, a volume and an image of its own, and they are gone at the end: docs/OPERASYON.md
 # Returns 0 if every step went as it should, 1 at the first one that did not.
 set -euo pipefail
+# shellcheck source=scripts/update/steps.sh
+. "$(dirname "$0")/steps.sh"
 
-# Debian 12 for the server and Debian 13 for the binaries: moving to the target image changes glibc and ICU too.
+# Debian 12 for the server, and Debian 13 for the binaries in steps.sh: moving to the target image changes glibc and ICU too.
 OLD_SERVER=postgres:14.25-bookworm
-BINARIES_14=postgres:14.25-trixie
-BINARIES_16=postgres:16.16-trixie
 ROWS=${ROWS:-10000}
-STEP_SECONDS=${STEP_SECONDS:-1800}
 FRESH_START=500
 
 # What is planted and stops the upgrade: database, name in check-upgrade.sh, words of pg_upgrade --check, and the fix.
@@ -26,11 +25,6 @@ BLOCKERS=(
 # pg_upgrade --check does not see these two. The first stops the step to 16, the second the step to 18.
 GONE_IN_16="CREATE VIEW public.in_backup AS"
 GONE_IN_18="CREATE VIEW public.monitor AS"
-
-die() {
-  printf 'FAILED: %s\n' "$1" >&2
-  exit 1
-}
 
 ok() { printf 'ok  %s\n' "$1"; }
 
@@ -80,21 +74,6 @@ CREATE SEQUENCE fresh START :fresh;
 SQL
 }
 
-# One line for every table with its row count and a checksum of its content in any order, and one for every sequence.
-snapshot_sql() {
-  cat << 'SQL'
-SET TimeZone = 'UTC';
-SELECT format($$SELECT current_database(), %L, count(*), sum(('x' || left(md5(t::text), 16))::bit(64)::bigint::numeric) FROM %s t$$, name, name)
-FROM (SELECT format('%I.%I', nspname, relname) AS name FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace
-      WHERE relkind IN ('r', 'm') AND nspname NOT IN ('pg_catalog', 'information_schema')
-      UNION ALL SELECT 'pg_catalog.pg_largeobject') tables
-ORDER BY name COLLATE "C" \gexec
-SELECT format('SELECT current_database(), %L, last_value, is_called FROM %s', name, name)
-FROM (SELECT format('%I.%I', nspname, relname) AS name FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace WHERE relkind = 'S') sequences
-ORDER BY name COLLATE "C" \gexec
-SQL
-}
-
 # Every line must be t. Without sequential scans the first two are answered by the index.
 shop_works_sql() {
   cat << 'SQL'
@@ -117,13 +96,6 @@ sql() { bench psql -XqAt -v ON_ERROR_STOP=1 -d "$1" -f -; }
 
 old_sql() { docker exec -i "$old" psql -XqAt -U postgres -v ON_ERROR_STOP=1 -v rows="$ROWS" -v fresh="$FRESH_START" -d "$1" -f - > /dev/null; }
 
-start_server() {
-  pg "$1" pg_ctl -w -D "/work/$1" -l "/work/$1.log" -o "-k /tmp -c listen_addresses=" start < /dev/null > /dev/null ||
-    die "PostgreSQL $1 does not start: $(bench tail -n 5 "/work/$1.log" < /dev/null)"
-}
-
-stop_server() { pg "$1" pg_ctl -w -D "/work/$1" -m fast stop < /dev/null > /dev/null; }
-
 snapshot() {
   local database
   sql postgres <<< "SELECT datname FROM pg_database WHERE datallowconn ORDER BY datname COLLATE \"C\"" > "$work/databases"
@@ -134,14 +106,6 @@ snapshot() {
 }
 
 same() { diff "$work/$1" "$work/$2" >&2 || die "$3: rows, content or sequences differ (above)."; }
-
-# Runs pg_upgrade from version $1 to $2, into the data directory $3. More arguments go to pg_upgrade.
-upgrade() {
-  pg "$2" pg_upgrade -b "/usr/lib/postgresql/$1/bin" -B "/usr/lib/postgresql/$2/bin" -d "/work/$1" -D "/work/$3" -s /tmp -U postgres "${@:4}" \
-    < /dev/null > "$work/output" 2>&1
-}
-
-new_directory() { pg "$1" initdb -N -A trust -U postgres --data-checksums -D "/work/$2" < /dev/null > /dev/null; }
 
 milliseconds() { printf '%s' "$((${EPOCHREALTIME/./} / 1000))"; }
 
@@ -168,10 +132,7 @@ build_bench() {
   docker build -q -t "$image" --build-arg "TARGET=$target" - > /dev/null << DOCKERFILE || die "Cannot build the image with all three versions."
 ARG TARGET
 FROM \$TARGET
-COPY --from=$BINARIES_14 /usr/lib/postgresql/14 /usr/lib/postgresql/14
-COPY --from=$BINARIES_14 /usr/share/postgresql/14 /usr/share/postgresql/14
-COPY --from=$BINARIES_16 /usr/lib/postgresql/16 /usr/lib/postgresql/16
-COPY --from=$BINARIES_16 /usr/share/postgresql/16 /usr/share/postgresql/16
+$(copy_binaries)
 DOCKERFILE
 }
 

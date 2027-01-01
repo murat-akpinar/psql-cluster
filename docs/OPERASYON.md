@@ -643,6 +643,31 @@ Kendi kurduğu PostgreSQL 14'e örnek veri ve engeller koyar, 14 → 16 → 18 g
 
 Denedikleri: ön kontrol her engeli yazıyor ve `pg_upgrade --check` aynılarını reddediyor; yarıda kalan adımdan sonra eski sürüm aynı içerikle yeniden açılıyor; her adımda bütün tabloların satır sayısı ve içerik özeti eşit, `pg_amcheck` temiz, sequence'lar kaldığı yerden sürüyor, eklentiler çalışıyor.
 
+### Örnek veritabanlarıyla, sonucu görerek
+
+`scripts/cluster.sh` → `11`, menüsüz `scripts/update/sample-upgrade.sh`. Beş dolu veritabanını 14 → 16 → 18 taşır ve sonunda PostgreSQL 18'i açık bırakır:
+
+```bash
+docker exec -it sample-upgrade psql pagila      # ya da chinook, northwind, search, ledger
+```
+
+Her sürümden sonra veritabanı başına bir satır yazar: sürüm, tablo ve satır sayısı, eklentiler, `✓` ya da `✗`. `✓` şu demektir: her tablonun satırları ve içeriği, view'ların satır sayısı, fonksiyon ve arama sonuçları 14'tekiyle aynı; `pg_amcheck` temiz, index'ler geçerli, sequence'lar kaldığı yerden sürüyor, eklentiler yeni sunucunun sürümünde, yazma çalışıyor.
+
+- **Engel ya da fark çıkarsa** orada durur, nedenini yazar ve `1` döner; o sürümün sunucusu bakman için açık kalır. Başka bir hatada ve Ctrl-C'de her şeyi siler.
+- **Silmek:** `12`, menüsüz `scripts/update/sample-upgrade.sh --remove`. Yalnızca `psql-cluster.sample-upgrade` etiketini taşıyan konteyneri ve imajı siler. Silmeden ikinci kez başlamaz. Docker ya da makine yeniden başlarsa içindeki sunucu kendiliğinden açılmaz; sil, yeniden çalıştır.
+- **Yalıtım:** dump dışarıdan gelen koddur. Ağı, açık portu, proje klasörü ve `.env` sırları olmayan bir konteynerde yüklenir. Ağ yalnızca imaj derlenirken kullanılır (örnekler, PGDG arşivinden pgvector); inen dosyanın SHA-256'sı betiktekiyle aynı değilse hiçbir şey yüklenmez.
+- **pgvector'süz bir hedef** (`scripts/update/sample-upgrade.sh postgres:18.7-trixie`), eksik eklentinin yükseltmeyi nasıl durdurduğunu gösterir: eklentiyi ve veritabanını yazar, 14 açık kalır.
+
+| Veritabanı | Kaynak | Lisans |
+|---|---|---|
+| `pagila` | [devrimgunduz/pagila](https://github.com/devrimgunduz/pagila) 3.1.0 (4.x PostgreSQL 18 ister) | PostgreSQL |
+| `chinook` | [lerocha/chinook-database](https://github.com/lerocha/chinook-database) 1.4.5 | MIT metni |
+| `northwind` | [pthom/northwind_psql](https://github.com/pthom/northwind_psql) `cd0ef28` | Ms-PL |
+| `search` | betik üretir: `pg_trgm` ve `vector` tabloları, index'leriyle | |
+| `ledger` | betik üretir: partition, fonksiyon, view, materialized view, large object | |
+
+`vector` 14'te 0.8.7 (14 için son sürüm), 16'da 1.0.0, 18'de imajdakidir. Pagila'nın `get_customer_balance` fonksiyonu kaynağında bozuktur (`if()` yok), sonuçlara katılmaz. Üç sunucu da Debian 13'tür; glibc değişimini ve `REINDEX`'i yukarıdaki prova dener.
+
 ### Adımlar
 
 Prova bunları bu sırayla yapar. Çalışan Patroni kümesine taşımak ayrı bir iştir (`docs/decisions/007-major-yukseltme.md`). Gerçek veride önce yedek al. 16 durağı zorunlu değildir, `pg_upgrade` 14'ten 18'e doğrudan da geçer.

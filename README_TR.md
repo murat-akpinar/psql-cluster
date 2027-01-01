@@ -55,6 +55,7 @@ HAProxy ve PgBouncer her düğümde çalışır; hangi düğümün adresi verili
 | **Menü** | `scripts/cluster.sh` işletim betiklerini numaralı tek bir menüden açar; üstünde kümenin sağlığı ve primary yazar. Her biri tek başına da çalışır. `9` primary'yi devreder, `10` bir uygulamanın veritabanını ve rollerini açar. `e` eklentileri listeler (`1`), kurar (`2`) ve günceller (`3`). `h` seçeneği ("Health and backup") her şeyi bir kez denetler (`monitor.py check`), konteynerleri ve son log satırlarını (`2`), bağlantıları ve replikasyon gecikmesini (`3`), yedekleri (`4`) gösterir, hemen yedek alır (`5`, `cluster.py backup-now`), geri yükleme tatbikatı yapar (`6`, `drill.py now`) ve deneme bildirimi yollar. |
 | **Major yükseltme ön kontrolü** | `scripts/update/check-upgrade.sh`, PostgreSQL 14'ten 18'e `pg_upgrade`'i neyin durduracağını ve hangi işlerin kalacağını listeler. Salt okunur. |
 | **Major yükseltme provası** | `scripts/update/test-upgrade.sh`, örnek veriyi geçici konteynerlerde 14'ten 16 üzerinden 18'e taşır ve her tabloyu karşılaştırır. |
+| **Gözle bakılan major yükseltme** | `scripts/cluster.sh`, seçenek `11` (`scripts/update/sample-upgrade.sh`), beş dolu örnek veritabanını 14'ten 16 üzerinden 18'e taşır, her sürümden sonra karşılaştırır ve PostgreSQL 18'i bakmanız için açık bırakır. `12` hepsini siler. Kümeye dokunmaz. |
 | **Güvenlik** | Her yerde TLS, etcd için istemci sertifikası, `postgres` ağdan giremez, root olmayan salt okunur container'lar. |
 
 ## Tek Linux makinede denemek

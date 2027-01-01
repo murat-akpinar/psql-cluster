@@ -51,6 +51,7 @@
 - Create the database and roles of an application from the menu
 - List, install and update extensions from the menu
 - Find the package of an extension from the menu and include pgvector
+- Upgrade five sample databases from 14 to 18 from the menu
 
 ### Fixes
 

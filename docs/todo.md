@@ -523,7 +523,7 @@ Rules:
   - Acceptance: Trivy on the new image as in the phase closure
   - Acceptance: `README.md`, `README_TR.md` and `docs/OPERASYON.md` name choice 4 and that pgvector is included
 
-- [ ] The menu upgrades five filled sample databases from 14 to 18, to look at
+- [x] The menu upgrades five filled sample databases from 14 to 18, to look at
   - Why: `test-upgrade.sh` uses data it plants itself and removes everything at the end; the user wants to see real databases after each version. The user asked for this as the last work of the phase
   - Uses: `scripts/update/test-upgrade.sh` (its steps, images and comparison), `scripts/update/check-upgrade.sh`, `choice`, `run`, `confirm`, `cleaned`, `menu()`; decision 007 (only in throwaway containers)
   - Produces: a menu choice under "MAJOR UPGRADE" that runs the upgrade with sample data and keeps the result, and one that removes it

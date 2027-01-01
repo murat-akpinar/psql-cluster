@@ -1,11 +1,13 @@
-"""python3 -B scripts/update/test_check_upgrade.py: check-upgrade.sh and test-upgrade.sh with throwaway servers (needs docker)."""
+"""python3 -B scripts/update/test_check_upgrade.py: the scripts of this directory with throwaway servers (needs docker and the image of compose.yaml)."""
 import collections
 import concurrent.futures
 import contextlib
+import json
 import os
 import pathlib
 import re
 import secrets
+import shutil
 import signal
 import socket
 import socketserver
@@ -18,6 +20,9 @@ import time
 
 SCRIPT = pathlib.Path(__file__).with_name("check-upgrade.sh")
 REHEARSAL = SCRIPT.with_name("test-upgrade.sh")
+SAMPLES = SCRIPT.with_name("sample-upgrade.sh")
+SAMPLE_LABEL = "label=psql-cluster.sample-upgrade"
+SAMPLE_DATABASES = ["pagila", "chinook", "northwind", "search", "ledger"]
 OLD = "postgres:14.25-trixie"
 NEW = "postgres:18.7-trixie"
 OTHER_GLIBC = "postgres:14.25-bookworm"
@@ -1011,6 +1016,165 @@ def check_rehearsal_refuses():
         assert run.returncode == 1 and words in run.stderr, f"{words}: {run.returncode} {run.stderr}"
 
 
+def samples_left():
+    return docker("ps", "-aq", "--filter", SAMPLE_LABEL).split() + docker("images", "-q", "--filter", SAMPLE_LABEL).split()
+
+
+def samples(*arguments, script=SAMPLES, **env):
+    run = subprocess.run([script, *arguments], env={**os.environ, **env}, capture_output=True, text=True, timeout=HANG_SECONDS)
+    return run.returncode, run.stdout + run.stderr
+
+
+def sample_sql(database, text):
+    return docker("exec", "sample-upgrade", "psql", "-XAtd", database, "-c", text).strip()
+
+
+def marks(shown):
+    """Mark, version and database of every line about a database."""
+    return [(mark, version, database) for mark, version, database in re.findall(r"^(\S) PostgreSQL (\d+)  (\w+)", shown, re.M)]
+
+
+def all_well(*versions):
+    return [("✓", version, database) for version in versions for database in SAMPLE_DATABASES]
+
+
+def samples_with_wrong_sum():
+    with tempfile.TemporaryDirectory() as temp:
+        shutil.copytree(SCRIPT.parent.parent, pathlib.Path(temp) / "scripts")
+        copy = pathlib.Path(temp) / "scripts/update/sample-upgrade.sh"
+        text = copy.read_text()
+        # The last digit of the sum of northwind.sql.
+        assert text.count("735e0c ") == 1, "the sum has changed: change this test too"
+        copy.write_text(text.replace("735e0c ", "735e0d "))
+        code, shown = samples(NEW, script=copy)
+    assert code == 1 and "digest mismatch" in shown and not marks(shown), f"a wrong sum: {code} {shown}"
+    assert not samples_left(), "a wrong sum leaves something behind"
+
+
+def samples_without_vector():
+    """The official image has no pgvector."""
+    code, shown = samples(NEW)
+    assert code == 1 and marks(shown) == all_well("14"), f"without vector: {code} {shown}"
+    assert re.search(r"^  ✗ search  public\.vector  .*library", shown, re.M), f"the extension and its database are not named: {shown}"
+    assert sample_sql("search", "SELECT current_setting('server_version_num')::int / 10000, count(*) FROM document") == "14|5000", "14 is not usable"
+    before = samples_left()
+    code, shown = samples(NEW)
+    assert code == 1 and "--remove" in shown and samples_left() == before, f"a second start: {code} {shown}"
+
+
+def samples_removed():
+    """Only what has the label goes: a container with nearly the same name stays."""
+    other = f"sample-upgrade-{secrets.token_hex(4)}"
+    docker("create", "--name", other, "--label", "psql-cluster.sample=1", NEW)
+    try:
+        code, shown = samples("--remove")
+        assert code == 0 and not samples_left(), f"--remove: {code} {shown}"
+        assert docker("ps", "-aq", "--filter", f"name=^{other}$"), "--remove deletes the container of somebody else"
+        assert samples("--remove")[0] == 0, "a second --remove fails"
+    finally:
+        docker("rm", "-fv", other)
+
+
+def samples_without_docker():
+    code, shown = samples("--remove", DOCKER_CONTEXT="default", DOCKER_HOST="unix:///nonexistent")
+    assert code and "No sample databases" not in shown, f"--remove claims success without Docker: {code} {shown}"
+
+
+def samples_behind(before, *arguments):
+    """A docker in front of the real one runs the bash code first, with the real one in $real."""
+    with tempfile.TemporaryDirectory() as temp:
+        wrapper = pathlib.Path(temp) / "docker"
+        wrapper.write_text(f'#!/bin/bash\nreal={shutil.which("docker")}\n{before}\nexec $real "$@"\n')
+        wrapper.chmod(0o755)
+        (pathlib.Path(temp) / "tmp").mkdir()
+        result = samples(*arguments, PATH=f"{temp}:{os.environ['PATH']}", TMPDIR=f"{temp}/tmp")
+        left = os.listdir(f"{temp}/tmp")
+        # What the user of the container made, only that one can delete.
+        docker("run", "--rm", "--network", "none", "--user", "0", "--entrypoint", "find", "-v", f"{temp}/tmp:/left", NEW, "/left", "-mindepth", "1", "-delete")
+    return *result, left
+
+
+def samples_with_changed_row():
+    """In 16, right before pg_upgrade to 18."""
+    code, shown, _ = samples_behind("""if [[ "$*" == *"/18/bin/pg_upgrade "* ]]; then
+  $real exec sample-upgrade sh -ec 'server="/usr/lib/postgresql/16/bin/pg_ctl -w -D /work/16 -l /work/change.log"
+    $server -o "-k /tmp -c listen_addresses=" start; psql -d ledger -c "UPDATE account SET settings = settings || 1::text::jsonb WHERE id = 7"; $server stop' > /dev/null < /dev/null || exit
+fi""")
+    expected = [("✗" if line[1:] == ("18", "ledger") else "✓", *line[1:]) for line in all_well("14", "16", "18")]
+    assert code == 1 and marks(shown) == expected, f"a changed row: {code} {shown}"
+    assert "public.account" in shown, f"the changed table is not named: {shown}"
+
+
+def samples_with_hostile_dump():
+    code, shown, left = samples_behind("""if [[ "$*" == *"/samples/pagila-1.sql "* ]]; then
+  $real exec sample-upgrade sh -c 'mkdir /socket/d && touch /socket/d/f' < /dev/null; exit 1
+fi""", NEW)
+    assert code == 1 and "does not load" in shown, f"{code} {shown}"
+    assert not samples_left() and not left, f"a file in the directory of the socket keeps something there: {samples_left()} {left} {shown}"
+    code, shown, _ = samples_behind("""if [[ "$*" == *"/14/bin/pg_ctl "*" start" ]]; then
+  $real exec sample-upgrade sh -c 'printf "\\033]52;c;eA==\\007 in the log\\n" >> /work/14.log' < /dev/null; printf '\\033[2J on stderr' >&2; exit 1
+fi""", NEW)
+    assert code == 1 and "in the log" in shown and "\x1b" not in shown, f"the server log reaches the terminal as it is: {shown!r}"
+
+
+def samples_without_extension_list():
+    code, shown, _ = samples_behind("""if [[ "$*" == *" psql "*" -d search -f -" ]]; then
+  input=$(cat); [[ $input != *"string_agg(extname"* ]] || { echo "no more processes" >&2; exit 1; }
+  exec $real "$@" <<< "$input"
+fi""", NEW)
+    assert code == 1 and ("✗", "14", "search") in marks(shown) and "no more processes" in shown, f"a failed query is not shown: {code} {shown}"
+
+
+def samples_upgraded():
+    cluster = docker("ps", "-a", "--no-trunc", "--filter", "label=com.docker.compose.config-hash", "--format", "{{.ID}} {{.Names}}")
+    code, shown = samples()
+    assert code == 0 and marks(shown) == all_well("14", "16", "18"), f"{code} {shown}"
+    assert re.search(r"14  search .*vector 0\.8\.7", shown) and re.search(r"18  search .*vector 1\.0\.0", shown), f"vector was not updated: {shown}"
+    assert "docker exec -it sample-upgrade psql pagila" in shown, shown
+    # Counted in the dumps: INSERTs of Northwind's orders, and Chinook's tracks as its README has them.
+    assert sample_sql("northwind", "SELECT current_setting('server_version_num')::int / 10000, count(*) FROM orders") == "18|830"
+    assert sample_sql("chinook", "SELECT count(*) FROM track") == "3503"
+    kept = json.loads(docker("inspect", "sample-upgrade"))[0]
+    assert kept["HostConfig"]["NetworkMode"] == "none" and not kept["HostConfig"]["PortBindings"], "the dumps have a network"
+    project = str(SCRIPT.resolve().parents[2])
+    assert not [mount for mount in kept["Mounts"] if mount["Source"].startswith(project) or project.startswith(mount["Source"] + "/")], kept["Mounts"]
+    assert not [entry for entry in kept["Config"]["Env"] if re.match(r"\w*(PASSWORD|PASS|TOKEN)=", entry)], "a secret is in the container"
+    assert cluster == docker("ps", "-a", "--no-trunc", "--filter", "label=com.docker.compose.config-hash", "--format", "{{.ID}} {{.Names}}"), "other containers changed"
+
+
+def samples_interrupted():
+    for moment, reached, how in (
+            ("while the image is built", lambda temp: list(pathlib.Path(temp).glob("tmp.*")), signal.SIGINT),
+            ("while the samples are loaded", lambda temp: docker("ps", "-q", "--filter", SAMPLE_LABEL), signal.SIGTERM)):
+        with tempfile.TemporaryDirectory() as temp:
+            run = subprocess.Popen([SAMPLES, NEW], env={**os.environ, "TMPDIR": temp}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+            wait_until(lambda: reached(temp), moment)
+            time.sleep(0.5)
+            os.killpg(run.pid, how)
+            run.communicate(timeout=HANG_SECONDS)
+            assert run.returncode == 130 and not os.listdir(temp), f"interrupted {moment}: {run.returncode} {os.listdir(temp)}"
+            assert not samples_left(), f"interrupted {moment}, something stays"
+
+
+def check_samples():
+    """One after the other: there is only one set of samples on a machine."""
+    assert not samples_left(), "there are sample databases on this machine, and this test would remove them: sample-upgrade.sh --remove"
+    try:
+        samples_without_docker()
+        samples_with_wrong_sum()
+        samples_interrupted()
+        samples_with_hostile_dump()
+        samples_without_extension_list()
+        samples_removed()
+        samples_without_vector()
+        samples_removed()
+        samples_with_changed_row()
+        samples_removed()
+        samples_upgraded()
+    finally:
+        samples("--remove")
+
+
 def check_other_version():
     with server(NEW) as new:
         code, shown, errors = new.check()
@@ -1023,8 +1187,8 @@ if __name__ == "__main__":
     # All of them, or the ones that are named: test_check_upgrade.py check_clean
     checks = [value for name, value in list(globals().items()) if name.startswith("check_")
               and (len(sys.argv) == 1 or name in sys.argv[1:])]
-    # By far the longest one: started last, everything would wait for it.
-    checks.sort(key=lambda check: check is not check_rehearsal)
+    # By far the longest ones: started last, everything would wait for them.
+    checks.sort(key=lambda check: check not in (check_rehearsal, check_samples))
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         running = [pool.submit(check) for check in checks]
     failures = [f"{check.__name__}: {done.exception()}" for check, done in zip(checks, running) if done.exception()]
