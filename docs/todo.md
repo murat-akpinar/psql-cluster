@@ -429,7 +429,7 @@ Rules:
   - Acceptance: 7 runs `monitor.py test`; with an empty `NTFY_URL` it fails with that text. `b` returns without the Enter question; the end of the input leaves the whole menu. Both menus fit 24 lines and 80 columns
   - Acceptance: `README.md`, `README_TR.md` and "İzleme ve uyarı" of `docs/OPERASYON.md` name the choice and the command; `docs/MAP.md` lists `monitor.py check` under Shared helpers
 
-- [ ] "Health and backup" shows the logs, the connections and the backups
+- [x] "Health and backup" shows the logs, the connections and the backups
   - Why: after a red line the next look is at a log, the connections or the list of backups, each a command in another container
   - Uses: `health_menu`, `ask_db`, `printable`, `status`, `run`, `menu()` with `STATUS`; `patronictl list main`, `pgbackrest info`
   - Produces: `cleaned COMMAND...` in `scripts/cluster.sh`: output and errors of a command without control characters, its exit code kept; choices 2, 3 and 4 of `health_menu`

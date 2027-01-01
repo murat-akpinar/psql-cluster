@@ -481,7 +481,9 @@ patronictl edit-config main \
 
 ## Log ve sorgu istatistikleri
 
-`docker compose logs db`. İstemci satırları `kullanıcı@veritabanı uygulama` taşır; uygulama adı bağlantıdaki `application_name`'dir.
+`scripts/cluster.sh` → `h` → `2`, bu düğümün konteynerlerini ve durmuş olanlar dahil her servisin son 10 log satırını gösterir; satırlar 500 bayttan sonra kesilir. `3`, bu düğüme veritabanı ve rol başına kaç bağlantı olduğunu, rolün toplamını ve sınırını (`limit`), son satırda düğümün toplamını ve replikasyon gecikmesini gösterir; sorgu metni yazmaz.
+
+Log'un tamamı: `docker compose logs db`. İstemci satırları `kullanıcı@veritabanı uygulama` taşır; uygulama adı bağlantıdaki `application_name`'dir.
 
 - 1 saniyeyi geçen sorgu ve 1 dakikayı geçen autovacuum yazılır. Bağlanan değerler (`$1`) sorguyla birlikte yazılmaz; sorgunun içine gömülen değerler ve türüne uymayan değer (`invalid input syntax for type bigint: "…"`) **yazılır** (`docs/decisions/008-log-kisisel-veri.md`). Parolayı bu yüzden de `\password` ile ver.
 - Hata satırında `DETAIL`, `HINT` ve `CONTEXT` yoktur: `DETAIL` satırdaki değerleri taşır. İstemci hepsini alır. Deadlock incelerken geçici olarak aç: `patronictl edit-config main --pg log_error_verbosity=default`.
@@ -675,6 +677,8 @@ Süreyi `REINDEX` belirler. Kopyalama ve `REINDEX` veriyle büyür; yavaş diskt
 - Primary değişince sıradaki yedeği yeni primary alır, ayar gerekmez.
 - Yeni ya da yeniden kurulan replika verisini yedekten alır, primary'yi yormaz; yedek yoksa primary'den kopyalar.
 - Yarıda kalan yedek 10 dakika sonra yeniden denenir.
+
+Yedeklerin listesi `scripts/cluster.sh` → `h` → `4`; yedek diski 60 saniyede cevap vermezse vazgeçer. Menüsüz:
 
 ```bash
 docker compose exec backup pgbackrest info

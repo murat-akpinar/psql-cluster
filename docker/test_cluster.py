@@ -948,8 +948,8 @@ def menu(typed, exit_code=0, env_file=True, frame="node1\n" + MENU_MEMBERS, fram
                "FOUND_CODE": "0", "FOUND_ERROR": "", **more}
         if not isinstance(typed, str):
             return *in_terminal(str(root / "scripts/cluster.sh"), typed, env), calls.read_text().splitlines()
-        run = subprocess.run([root / "scripts/cluster.sh"], cwd="/", input=typed, text=True, capture_output=True, timeout=30,
-                             env=env)
+        run = subprocess.run([root / "scripts/cluster.sh"], cwd="/", input=typed, text=True, errors="backslashreplace", capture_output=True,
+                             timeout=30, env=env)
         return run.returncode, run.stdout + run.stderr, calls.read_text().splitlines()
 
 
@@ -988,6 +988,12 @@ def check_menu_frame():
         assert "\x1b" not in shown, f"an escape sequence of the cluster reached the screen: {shown!r}"
     _, shown, _ = menu("1\nq\n", STATUS="| no\x1b[2J\x9bde1 |\n")
     assert "| no[2Jde1 |\n" in shown and "\x1b" not in shown, f"the status lets an escape sequence through: {shown!r}"
+    # Bytes of no character are written as \udcXX. ESC between the halves of a C1 character: without it they would form one.
+    _, shown, _ = menu("1\nq\n", STATUS="<\x1b\r\x7f\x9b\udc9b\udcc2\x1b\udc9b\udcc2\x9b\udc9b\udce0\udc82\udc9b>ş✓\t😀<\udcc5\n")
+    assert "<>ş✓\t😀<\n" in shown, f"not exactly the control characters are removed: {shown!r}"
+    # They turn the reading direction, break the line or are invisible.
+    _, shown, _ = menu("1\nq\n", STATUS="<\u202e\u2066\u200b\u2028\u061c\ufeff>–…\n")
+    assert "<>–…\n" in shown, f"a log line can look like another one: {shown!r}"
     _, shown, _ = menu("1\nq\n", STATUS="x" * 100_000)
     assert 0 < shown.count("x" * 100) < 500 and "Failed" in shown, f"an endless status is not cut: {len(shown)} characters"
 
@@ -1060,9 +1066,42 @@ def check_menu_health():
     code, shown, calls = menu("h\n7\nb\nq\n", exit_code=1, STATUS="not sent: NTFY_URL is empty\n")
     assert code == 0 and len(calls) == 1 and calls[0].endswith("monitor.py test"), f"{code} {calls}"
     assert "exec -T monitor" in calls[0] and "NTFY_URL is empty" in shown and "exit code 1" in shown, f"{calls} {shown}"
-    for typed in ("h\n", "h\n1\n", "h\n99\n", "h\n3\n", "h\nq\n"):
+    for typed in ("h\n", "h\n1\n", "h\n99\n", "h\n8\n", "h\nq\n"):
         code, shown, calls = menu(typed)
         assert (code, calls) == (0, []), f"{typed!r} ran {calls} or did not leave cleanly ({code}): {shown}"
+
+
+def check_menu_details():
+    """Choices 2 to 4 of the health menu: logs, connections and backups."""
+    hostile = "ş✓ no\x1b[2J\x9bde1\n"
+    log = "compose logs --no-color --no-log-prefix --tail 10"
+    in_db = "compose exec -T db timeout -k 1 8"
+    for choice, commands in (("2", (f"{log} etcd", f"{log} db")), ("3", (f"{in_db} psql", f"{in_db} patronictl list main")),
+                             ("4", ("compose exec -T backup timeout -k 1 60 pgbackrest info",))):
+        for exit_code, result in ((0, "✓ Done"), (7, "exit code 7")):
+            # Another choice follows: nothing may take it as its input.
+            code, shown, calls = menu(f"h\n{choice}\nb\nq\n", exit_code=exit_code, STATUS=hostile)
+            # A query has several lines.
+            calls = [call for call in calls if call.startswith("docker ")]
+            assert code == 0 and len(calls) == len(commands), f"choice {choice}: {code} {calls} {shown}"
+            assert all(call.startswith(f"docker {command}") for call, command in zip(calls, commands)), f"choice {choice}: {calls}"
+            assert shown.count("ş✓ no[2Jde1\n") == len(commands) and "\x1b" not in shown, f"choice {choice}: {shown!r}"
+            assert result in shown, f"choice {choice} hides its result: {shown}"
+    _, shown, _ = menu("h\n2\nb\nq\n", CONTAINERS="etcd exited\x1b[2J\n")
+    assert "etcd exited[2J\n" in shown, f"the containers are not shown: {shown!r}"
+    _, shown, calls = menu("h\n2\nb\nq\n", SERVICES="")
+    assert calls == [] and "Failed" in shown, f"no list of services, and no failure: {calls} {shown}"
+    _, shown, calls = menu("h\n2\nb\nq\n", STATUS="x" * 100_000 + "\nnewest\n")
+    assert shown.count("newest\n") == 2 and len(shown) < 10_000, f"a long line hides the newer ones: {len(shown)} characters"
+    # Ninety backups of the size that pgbackrest info prints; the newest is the last one.
+    _, shown, _ = menu("h\n4\nb\nq\n", STATUS=("diff backup" + "." * 360 + "\n") * 90 + "newest\n")
+    assert "newest\n" in shown and "✓ Done" in shown, f"a long list hides the newest backup: {shown[-900:]}"
+    _, _, calls = menu("h\n3\nb\nq\n")
+    assert not re.search(r"\bquery\b|\*", " ".join(calls).replace("count(*)", "")), f"query text is asked for: {calls}"
+    for choice in "234":
+        began = time.monotonic()
+        code, shown, _ = menu([("Choice", "h\n"), ("Choice", f"{choice}\n"), ("one line", "\x03")], STATUS="one line\n", SLOW="6")
+        assert code and time.monotonic() - began < 4, f"Ctrl-C waits for choice {choice}: {code} {shown!r}"
 
 
 def check_menu_health_terminal():
@@ -2234,6 +2273,27 @@ def check_app_connection_limit(server):
         server.works("postgres", "postgres", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'shop'")
 
 
+def check_menu_connections(server):
+    """The query of choice 3 of the health menu: a role's own limit counts in all databases together."""
+    calls = "\n".join(menu("h\n3\nb\nq\n")[2])
+    query = calls.split(" psql -XU postgres -c ")[1].split("\ndocker ")[0]
+    server.works("postgres", "postgres", "CREATE ROLE busy LOGIN CONNECTION LIMIT 5")
+    for database in ("one", "two"):
+        server.works("postgres", "postgres", f"CREATE DATABASE {database}")
+    with contextlib.ExitStack() as open_connections:
+        for database in ("one", "one", "two"):
+            sleeper = threading.Thread(target=server.run, args=("busy", database, "SELECT pg_sleep(25)"))
+            sleeper.start()
+            open_connections.callback(sleeper.join)
+        until = time.monotonic() + 10
+        while server.works("postgres", "postgres", "SELECT count(*) FROM pg_stat_activity WHERE usename = 'busy' AND state = 'active'") != "3\n":
+            assert time.monotonic() < until, "the three connections did not open"
+        shown = server.works("postgres", "postgres", query)
+        server.works("postgres", "postgres", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'busy'")
+    # Database, role, connections, active, all of the role, its limit. The last row is the whole server.
+    assert shown == "one|busy|2|2|3|5\ntwo|busy|1|1|3|5\npostgres|postgres|1|1|1|\nall||4|4|4|100\n", shown
+
+
 def check_create_app_again(server):
     state = """SELECT rolname, rolconnlimit FROM pg_roles ORDER BY 1; SELECT datname, datdba, datacl FROM pg_database ORDER BY 1;
         SELECT oid::regclass, relacl FROM pg_class WHERE relname = 't' ORDER BY 1; SELECT defaclrole, defaclnamespace, defaclobjtype, defaclacl FROM pg_default_acl ORDER BY 1, 2, 3"""
@@ -2339,7 +2399,7 @@ def check_create_app():
         assert "database postgres is now closed to somebody" in shown and "shop is now closed" not in shown, shown
         assert "now closed" not in server.create("other")
         server.create("My-Shop")
-        for check in (check_app_permissions, check_app_connection_limit, check_create_app_again, check_create_app_refuses, check_single_role_app):
+        for check in (check_app_permissions, check_app_connection_limit, check_menu_connections, check_create_app_again, check_create_app_refuses, check_single_role_app):
             check(server)
 
 
@@ -2366,6 +2426,7 @@ check_menu()
 check_menu_frame()
 check_menu_terminal()
 check_menu_health()
+check_menu_details()
 check_menu_health_terminal()
 check_update_node()
 check_update_typed_early()

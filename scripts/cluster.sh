@@ -49,7 +49,17 @@ ask() {
 }
 ask_db() { ask 8 db "$@"; }
 ask_compose() { timeout --foreground -k 2 10 docker compose "$@" < /dev/null; }
-printable() { stdbuf -o0 head -c 20000 | LC_ALL=C tr -cd '\11\12\40-\176'; }
+
+output_limit=20000
+# cleaned COMMAND...
+# Its output and errors, at most output_limit bytes, line by line as they come, without control characters. Keeps its exit code.
+# Nor what turns the reading direction, breaks a line or is invisible: a log line could look like another one.
+# One pass keeps whole UTF-8 characters and drops every other byte: removing bytes first could join two halves of a C1 one.
+cleaned() {
+  "$@" 2>&1 | stdbuf -o0 head -c "$output_limit" | LC_ALL=C sed -uE \
+    -e 's/([\t -~]|\xc2[\xa0-\xbf]|[\xc3-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xef][\x80-\xbf]{2}|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2})|./\1/g' \
+    -e 's/\xd8\x9c|\xe2\x80[\x8b-\x8f\xa8-\xae]|\xe2\x81[\xa0-\xaf]|\xef\xbb\xbf//g'
+}
 
 # A name comes from the cluster: nothing but a plain one may reach the terminal.
 plain() { if [[ $1 =~ ^[A-Za-z0-9_-]{1,9}$ ]]; then echo "$1"; else echo unknown; fi; }
@@ -82,7 +92,7 @@ choices() {
   choice 1 "Cluster status" "any node"
   choice 2 "Test the access rules" "the primary's node"
   choice 3 "Update this node" "one at a time, the primary last"
-  choice h "Health and backup" "full check, test alert"
+  choice h "Health and backup" "checks, logs, connections, backups"
   heading "SETUP"
   choice 4 "Create secrets and certificates" "one machine, after .env is filled in"
   heading "MAJOR UPGRADE" "PostgreSQL 14 to 18"
@@ -96,8 +106,8 @@ choices() {
 
 status() {
   local code=0
-  ask_db patronictl list main 2>&1 | printable || code=$?
-  ask_db cluster.py healthy 2>&1 | printable || code=$?
+  cleaned ask_db patronictl list main || code=$?
+  cleaned ask_db cluster.py healthy || code=$?
   return "$code"
 }
 
@@ -122,11 +132,52 @@ services() {
   done <<< "$expected"
   if [ -n "$bad" ]; then mark=✗; elif [ -n "$starting" ]; then mark=–; fi
   bad+=$starting
-  printf '%s services     %s\n' "$mark" "$(printable <<< "${bad#, }")"
+  printf '%s services     %s\n' "$mark" "$(cleaned echo "${bad#, }")"
   [ "$mark" != ✗ ]
 }
 
-test_alert() { ask 30 monitor monitor.py test 2>&1 | printable; }
+test_alert() { cleaned ask 30 monitor monitor.py test; }
+
+# Cut: one long query in a log would hide the lines after it.
+last_lines() { ask_compose logs --no-color --no-log-prefix --tail 10 "$1" 2>&1 | stdbuf -oL cut -b -500; }
+
+logs() {
+  local code=0 expected service
+  cleaned ask_compose ps -a || code=$?
+  expected=$(ask_compose config --services 2> /dev/null) || return
+  [ -n "$expected" ] || return 1
+  while read -r service; do
+    echo
+    heading "$service"
+    cleaned last_lines "$service" || code=$?
+  done <<< "$expected"
+  return "$code"
+}
+
+# Counts only: the text of a query can carry personal data (docs/decisions/008).
+connections_query="
+  SELECT coalesce(a.datname, 'all') AS database, a.usename AS role, count(*) AS connections,
+    count(*) FILTER (WHERE a.state = 'active') AS active,
+    sum(count(*)) OVER (PARTITION BY grouping(a.usename), a.usename) AS role_total,
+    CASE WHEN grouping(a.usename) = 1 THEN current_setting('max_connections')::int ELSE nullif(min(r.rolconnlimit), -1) END AS limit
+  FROM pg_stat_activity a LEFT JOIN pg_roles r ON r.oid = a.usesysid
+  WHERE a.backend_type = 'client backend'
+  GROUP BY GROUPING SETS ((a.datname, a.usename), ())
+  ORDER BY grouping(a.usename), role_total DESC, role, connections DESC, database"
+
+connections() {
+  local code=0
+  echo "Connections to this node. The limit is for role_total; empty: the role has none of its own."
+  cleaned ask_db psql -XU postgres -c "$connections_query" || code=$?
+  cleaned ask_db patronictl list main || code=$?
+  return "$code"
+}
+
+# It reads the backup disk over the network. The newest backup is the last one: a cut list would hide it.
+backups() {
+  local output_limit=200000
+  cleaned ask 60 backup pgbackrest info
+}
 
 # no_answer EXIT_CODE OUTPUT
 # An update is the cure for two causes only.
@@ -137,7 +188,7 @@ no_answer() {
     # The first words of its usage.
     *"Tells a person"*) why="has an older image. Main menu, choice 3 updates this node" ;;
     "124 "* | "137 "*) why="gives no answer in 100 seconds" ;;
-    *) why="gives no answer, exit code $1: $(printable <<< "$2" | awk 'NF { last = $0 } END { print last }')" ;;
+    *) why="gives no answer, exit code $1: $(cleaned echo "$2" | awk 'NF { last = $0 } END { print last }')" ;;
   esac
   echo "✗ monitor      $why"
 }
@@ -192,11 +243,17 @@ health_menu() {
     frame
     heading "HEALTH AND BACKUP" "${COMPOSE_ENV_FILES:-.env}"
     choice 1 "Full check" "every check once, sends nothing"
+    choice 2 "Containers and logs" "the last 10 lines of each service"
+    choice 3 "Connections and replication lag" "per database and role"
+    choice 4 "Backups" "can take 60 seconds"
     choice 7 "Send a test alert" "to NTFY_URL"
     choice b "Back" ""
     read -r -p "${bold}Choice ›$reset " choice || { echo; exit 0; }
     case "$choice" in
       1) run full_check ;;
+      2) run logs ;;
+      3) run connections ;;
+      4) run backups ;;
       7) run test_alert ;;
       b) return ;;
       *) echo "There is no such choice." >&2 ;;
