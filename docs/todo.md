@@ -604,6 +604,14 @@ Rules:
   - Acceptance: exit codes 0, 1 and 2, the first three fields and the number of four fields stay → `scripts/update/test-upgrade.sh` passes and `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`
   - Acceptance: `README.md`, `README_TR.md` and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` describe the loop: check, fix, check again. The latter says, in place of the old mark, that `pg_upgrade --check` does not see a failed statement
 
+- [x] The status frame of the menu shows the running PostgreSQL version
+  - Why: asked by the user (2027-01-01): before an upgrade the menu should say which version runs now
+  - Uses: `frame` of `scripts/cluster.sh`; `menu()`, `check_menu_frame` of `docker/test_cluster.py`
+  - Produces: `╭─ psql-cluster ─ PostgreSQL 18.7 ─…╮`, the version of this node as its server tells it
+  - Run: sonnet/medium
+  - Agents: test-runner
+  - Acceptance: red first: the frame has no version. No answer or an unexpected one leaves the title as it was; the frame keeps its width, also in the C locale
+
 - [ ] The upgrade check does not print the value of a setting
   - Why: all settings of a database are loaded as one command and the report names its first line, so `ALTER DATABASE shop SET "app.jwt_secret" TO '...'` is printed with its value when any later setting fails. Found by the security review of the box before; older than that box
   - Uses: `take_statement`, `load_globals` of `scripts/update/check-upgrade.sh`; `CLUSTER`, `EXPECTED`, `FIXES` of `scripts/update/test_check_upgrade.py`

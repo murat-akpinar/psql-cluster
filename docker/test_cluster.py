@@ -1096,6 +1096,15 @@ def check_menu_frame():
         status, shown, _ = menu("q\n", frame=frame, frame_code=code)
         assert status == 0 and f"╭─ psql-cluster {border}╮\n{expected}\n" in shown, f"{frame!r}, {code}: {shown}"
         assert "\x1b" not in shown, f"an escape sequence of the cluster reached the screen: {shown!r}"
+    for version, title in (("18.7 (Debian 18.7-1.pgdg13+5)", "PostgreSQL 18.7 " + "─" * 23),
+                           ("14.25", "PostgreSQL 14.25 " + "─" * 22),
+                           ("19beta1", "PostgreSQL 19beta1 " + "─" * 20),
+                           ("18\x1b[2J", border[1:]), ("1" * 60, border[1:])):
+        line = f"╭─ psql-cluster {'─ ' if title.startswith('P') else '─'}{title}╮\n│  ● healthy        primary node3    this node: node1    │\n"
+        # In the C locale bash counts the bytes of a line character.
+        for locale in ("C.UTF-8", "C"):
+            _, shown, _ = menu("q\n", frame=f"node1\n{version}\n{MENU_MEMBERS}", LC_ALL=locale)
+            assert line in shown and "\x1b" not in shown, f"the frame does not show the version {version!r} in {locale}: {shown}"
     _, shown, _ = menu("1\nq\n", STATUS="| no\x1b[2J\x9bde1 |\n")
     assert "| no[2Jde1 |\n" in shown and "\x1b" not in shown, f"the status lets an escape sequence through: {shown!r}"
     # Bytes of no character are written as \udcXX. ESC between the halves of a C1 character: without it they would form one.

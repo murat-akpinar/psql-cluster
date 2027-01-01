@@ -59,21 +59,26 @@ ask_compose() { timeout --foreground -k 2 10 docker compose "$@" < /dev/null; }
 plain() { if [[ $1 =~ ^[A-Za-z0-9_-]{1,9}$ ]]; then echo "$1"; else echo unknown; fi; }
 
 frame() {
-  local answer code=0 node primary color=$red text
+  local answer code=0 node version primary color=$red text title="" line
   [ "$terminal" = no ] || printf 'Asking the cluster...'
+  # The server tells its version: an image can hold several, and PG_VERSION names only one of them.
   answer=$(ask_db sh -c \
-    'printenv NODE_NAME; patronictl list main -f tsv; cluster.py healthy' 2> /dev/null) || code=$?
+    'printenv NODE_NAME; PGCONNECT_TIMEOUT=2 timeout 2 psql -XAtqU postgres -d postgres -c "SHOW server_version"
+    patronictl list main -f tsv; cluster.py healthy' 2> /dev/null) || code=$?
   [ "$terminal" = no ] || printf '\r\e[K'
   if [ -z "$answer" ]; then
     text="not reachable"
   else
     node=$(plain "${answer%%$'\n'*}")
+    version=$(sed -n '2{s/ .*//;p;q}' <<< "$answer")
+    if [[ $version =~ ^[0-9][0-9a-z.]{0,11}$ ]]; then title=" PostgreSQL $version "; fi
     primary=$(plain "$(awk -F '\t' '$4 == "Leader" { print $2 }' <<< "$answer")")
     text="not healthy"
     if [ "$code" = 0 ]; then text=healthy color=$green; fi
     text=$(printf '%-14s primary %-8s this node: %s' "$text" "$primary" "$node")
   fi
-  printf '\n%s╭─ psql-cluster ─────────────────────────────────────────╮%s\n' "$blue" "$reset"
+  printf -v line '%*s' $((40 - ${#title})) ""
+  printf '\n%s╭─ psql-cluster ─%s%s╮%s\n' "$blue" "$title" "${line// /─}" "$reset"
   printf '%s│%s  %s●%s %-52s%s│%s\n' "$blue" "$reset" "$color" "$reset" "$text" "$blue" "$reset"
   printf '%s╰────────────────────────────────────────────────────────╯%s\n' "$blue" "$reset"
 }
