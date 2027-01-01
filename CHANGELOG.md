@@ -18,6 +18,7 @@
 - Plan the health, backup and handover menus
 - Plan the upgrade of five sample databases
 - Plan the extension menu and pgvector
+- Plan extensions in the update and upgrade tests
 
 ### Features
 

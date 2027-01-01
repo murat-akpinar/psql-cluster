@@ -519,6 +519,7 @@ Rules:
   - Acceptance: 4 asks for a name of `[a-z0-9-]` only, looks it up in a throwaway container of the base image with a time limit, and prints the exact `EXTENSIONS` line, the tag to raise and the order of the nodes. It changes no file: the Dockerfile comes from git and must be the same on every node. An unknown name or no network says so
   - Acceptance: the image builds with pgvector at a fixed version; the three lab nodes get it through `scripts/update-node.sh` and stay healthy
   - Acceptance: between the first and the last node, choice 2 refuses `vector` and names the nodes that lack it. Afterwards it installs it, and a distance query gives the same answer on all three nodes, also after a failover
+  - Acceptance: update with extensions in use: `pg_trgm` and `vector` are installed in a lab database with filled tables and an index of each. `scripts/update-node.sh --recreate` then runs on all three nodes, the primary last. Afterwards both versions, the row counts and the answers of a search through each index are as before, on every node
   - Acceptance: Trivy on the new image as in the phase closure
   - Acceptance: `README.md`, `README_TR.md` and `docs/OPERASYON.md` name choice 4 and that pgvector is included
 
@@ -530,6 +531,8 @@ Rules:
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: red first: the choice is unknown in the menu test
   - Acceptance: five different filled databases are loaded into PostgreSQL 14. Public samples (candidates: Pagila, Chinook, Northwind; confirm source, licence and that they load into 14) come from a fixed version and are checked against a SHA-256 in the repo; a wrong sum stops before anything is loaded. What cannot be found is generated. No dump is committed
+  - Acceptance: two extensions go along: `pg_trgm` (in the image) and `vector` (a package of its own for 14, 16 and 18), each with a filled table and an index in one of the databases. After each version the extension loads, a search through its index gives the same rows as in 14, and `ALTER EXTENSION ... UPDATE` brings it to the version of the new server
+  - Acceptance: a run without the `vector` package on the new side shows that the upgrade stops, names the extension and the database, and leaves the old server usable
   - Acceptance: a dump is code from outside: it is loaded in a container without a published port, without a mount of the project and without a secret of `.env`; the network is only used for the download
   - Acceptance: after 14 → 16 and again after 16 → 18 the screen shows one line per database with its version, tables, rows and `✓`/`✗`. Checked each time: every table has the same rows and content as in 14, `pg_amcheck` is clean, every index is valid, sequences go on, extensions, views and functions work, and a write succeeds
   - Acceptance: a test changes one row between two versions, and that database is `✗` with a non-zero exit code
