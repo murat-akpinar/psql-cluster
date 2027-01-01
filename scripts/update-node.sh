@@ -107,6 +107,9 @@ hand_over() {
     exit 1
   fi
   wait_ready
+  # A candidate that cannot take over gives the lock back to this node.
+  role=$(in_db cluster.py role) || { cleaned echo "The switchover ran, but the role of $node cannot be read. Nothing else was changed. See: docker compose exec db patronictl list main" >&2; exit 1; }
+  [ "$role" != leader ] || { cleaned echo "$node is the primary again: the other node could not take over. Nothing else was changed. See: docker compose logs db, on $candidate" >&2; exit 1; }
 }
 
 usage() {

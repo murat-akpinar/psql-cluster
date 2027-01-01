@@ -1254,7 +1254,9 @@ def check_menu_health_terminal():
 # an alert cannot be sent.
 # MEMBERS is what etcd answers; LATE=yes: this node's etcd needs a moment after the restart.
 # Like the real one, "exec -T" reads its standard input to the end.
-# SWITCH: "works", "stuck" when this node stays the primary, "slow" when it does so for a while, "breaks" when the cluster is not healthy afterwards.
+# SWITCH: "works", "stuck" when this node stays the primary, "slow" when it does so for a while, "breaks" when the cluster is not healthy afterwards,
+# "returns" when the other node cannot take over and this one, a replica for one look, is the primary again,
+# "silent" when its role cannot be read at the end.
 # BUILD is how long the build takes; "sleep" itself does nothing in these tests.
 FAKE_DOCKER = """#!/bin/sh
 echo "$*" >> "$STATE/calls"
@@ -1274,7 +1276,9 @@ case "$*" in
     [ "$SWITCH" != breaks ] || [ ! -e "$STATE/switched" ] || exit 1
     [ "$LATER" != sick ] || [ "$(grep -c 'cluster.py healthy' "$STATE/calls")" = 1 ] ;;
   *"cluster.py role")
-    if [ -e "$STATE/switched" ] && { [ "$SWITCH" != slow ] || [ "$(grep -c 'cluster.py role' "$STATE/calls")" -gt 5 ]; }; then echo replica
+    if [ "$SWITCH" = silent ] && [ "$(grep -c 'cluster.py role' "$STATE/calls")" -gt 3 ]; then exit 1
+    elif [ "$SWITCH" = returns ] && [ "$(grep -c 'cluster.py role' "$STATE/calls")" -gt 3 ]; then echo leader
+    elif [ -e "$STATE/switched" ] && { [ "$SWITCH" != slow ] || [ "$(grep -c 'cluster.py role' "$STATE/calls")" -gt 5 ]; }; then echo replica
     elif [ "$(grep -c 'cluster.py role' "$STATE/calls")" = 1 ]; then echo "$ROLE"
     else echo "${LATER:-$ROLE}"; fi ;;
   *"cluster.py sync-standby") echo node2 ;;
@@ -1513,6 +1517,10 @@ def check_handover():
     for switch, text in (("stuck", "node1 is still the primary"), ("breaks", "still not healthy")):
         code, shown, _ = update_node("--handover-only", "--yes", role="leader", switch=switch)
         assert code == 1 and text in shown and "Done" not in shown, f"{switch}: {code} {shown}"
+    for switch, text in (("returns", "node1 is the primary again"), ("silent", "role of node1 cannot be read")):
+        for arguments in (("--handover-only", "--yes"), ("--yes",)):
+            code, shown, calls = update_node(*arguments, role="leader", switch=switch)
+            assert code == 1 and text in shown and "Done" not in shown and " up " not in calls, f"{switch}, {arguments}: {code} {shown} {calls}"
     # Patroni stops waiting after 20 seconds; a long checkpoint holds the old primary longer.
     for arguments in (("--handover-only", "--yes"), ("--yes",)):
         code, shown, _ = update_node(*arguments, role="leader", switch="slow")
