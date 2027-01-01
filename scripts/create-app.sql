@@ -88,6 +88,7 @@ SELECT format('Notice: database %I is now closed to %I. If it needs it: GRANT CO
 SELECT format('CREATE DATABASE %I OWNER %I', :'app', :'owner')
   WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'app') \gexec
 
+-- --- START FEATURE: close-databases ---
 -- Every role may connect to every database until this is taken away from PUBLIC.
 BEGIN;
 SELECT format('GRANT CONNECT ON DATABASE postgres TO %I', rolname) FROM pg_roles WHERE rolname IN ('pgbouncer', 'rewind') \gexec
@@ -96,6 +97,7 @@ REVOKE CONNECT, TEMPORARY ON DATABASE :"app" FROM PUBLIC;
 REVOKE ALL ON DATABASE :"app" FROM :"app";
 GRANT CONNECT, TEMPORARY ON DATABASE :"app" TO :"app";
 COMMIT;
+-- --- END FEATURE: close-databases ---
 
 SELECT format('Still open to %s: database %I. To close it, GRANT CONNECT to the roles that use it, then REVOKE CONNECT ON DATABASE %2$I FROM PUBLIC;',
     :'app', datname)
@@ -107,6 +109,8 @@ SELECT format('Still open to %s: database %I. To close it, GRANT CONNECT to the 
 SET search_path = pg_catalog, pg_temp;
 SET client_min_messages = warning;
 BEGIN;
+-- --- START FEATURE: app-rights ---
+-- The application's role only reads and writes rows; it must not own, create or change a table.
 -- PostgreSQL 14 and older let everybody create tables here, and an upgraded database keeps that. There the schema
 -- belongs to postgres, so the owner of the database needs the right.
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
@@ -126,4 +130,5 @@ SELECT format('REVOKE ALL ON %1$s %2$s FROM %4$I; GRANT %3$s ON %1$s %2$s TO %4$
   FROM pg_class CROSS JOIN LATERAL (SELECT CASE relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END,
       CASE relkind WHEN 'S' THEN 'USAGE, SELECT' ELSE 'SELECT, INSERT, UPDATE, DELETE' END) _ (kind, rights)
   WHERE relowner = quote_ident(:'owner')::regrole AND relkind IN ('r', 'p', 'v', 'm', 'f', 'S') \gexec
+-- --- END FEATURE: app-rights ---
 COMMIT;

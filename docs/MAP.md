@@ -14,6 +14,15 @@ Bookmarks, read in every session: one line per directory, no file or function li
 
 | Feature | Where |
 |---|---|
+| `drill-clean-up` | `image/drill.py` |
+| `unfinished-push` | `image/cluster.py` |
+| `client-access` | `image/patroni.yml.tmpl` |
+| `pooler-lookup` | `image/pgbouncer-role.sql` |
+| `close-databases` | `scripts/create-app.sql` |
+| `app-rights` | `scripts/create-app.sql` |
+| `snapshot-retention` | `scripts/snapshot-backup.sh` |
+| `drop-failover-check` | `scripts/check-failover.sh` |
+| `drop-access-check` | `scripts/check-access.sh` |
 
 ## Shared helpers
 | What it does | Where |

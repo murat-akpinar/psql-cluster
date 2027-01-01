@@ -336,7 +336,7 @@ Rules:
 
 ## Phase 4: Follow-ups
 
-- [ ] Important blocks carry their feature markers
+- [x] Important blocks carry their feature markers
   - Why: `CLAUDE.md` asks for markers on blocks for authorization and data deletion; there is none in the project and the feature index of `docs/MAP.md` is empty (phase 3 code review)
   - Uses: `image/drill.py` (`clean_up`), `scripts/create-app.sql`, `docs/MAP.md`
   - Run: sonnet/low

@@ -103,12 +103,15 @@ nothing_lost() {
   ok "$2: all $(count) acknowledged rows are there"
 }
 
+# --- START FEATURE: drop-failover-check ---
+# Irreversible, on a running cluster: drops only what this run created itself.
 drop_created() {
   wait_for 180 "cleanup: a healthy cluster" healthy 1
   find_leader || fail "cleanup: no leader"
   if [ -n "$database_created" ]; then sql "$leader" postgres "DROP DATABASE $NAME WITH (FORCE)"; fi
   if [ -n "$role_created" ]; then sql "$leader" postgres "DROP ROLE $NAME"; fi
 }
+# --- END FEATURE: drop-failover-check ---
 
 start_all() {
   local n

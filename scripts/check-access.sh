@@ -49,12 +49,15 @@ except OSError as error:
 ' "$@"
 }
 
+# --- START FEATURE: drop-access-check ---
+# Irreversible, on a running cluster: main arms each drop only after this run created the thing itself.
 drop_role() { admin "DROP ROLE $ROLE"; }
 
 drop_all() {
   admin "DROP DATABASE $ROLE WITH (FORCE)"
   drop_role
 }
+# --- END FEATURE: drop-access-check ---
 
 # The role was created a moment ago, so the write also shows that a new role needs no PgBouncer change.
 check_pooler() {

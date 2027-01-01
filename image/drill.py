@@ -103,9 +103,12 @@ def scratch_env():
             "PGOPTIONS": NO_LIMITS, "PGBACKREST_LOG_LEVEL_CONSOLE": "warn"}
 
 
+# --- START FEATURE: drill-clean-up ---
+# Deletes a whole restored copy. The path is fixed and takes no input: it must never point at a data directory.
 def clean_up():
     if scratch().exists():
         shutil.rmtree(scratch())
+# --- END FEATURE: drill-clean-up ---
 
 
 def load():

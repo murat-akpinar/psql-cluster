@@ -459,9 +459,12 @@ def send(wal, command):
             # Another node may have sent it before this one got the lock. Only a segment's name shows its content.
             if SEGMENT_FILE.fullmatch(wal.name) and is_archived(wal):
                 return 0
+            # --- START FEATURE: unfinished-push ---
+            # Deletes from the backup repository: only under push.lock, and only the unfinished files of this one segment.
             # A node cut off from NFS in the middle of a push may still write to its file: start with a new one.
             for unfinished in archive_folder().glob(f"{wal.name[:16]}/{wal.name}-*.pgbackrest.tmp") if lock else []:
                 unfinished.unlink(missing_ok=True)
+            # --- END FEATURE: unfinished-push ---
             # pgBackRest inherits the lock, so it stays locked for as long as the push really runs.
             return subprocess.run(command, timeout=PUSH_TIMEOUT, pass_fds=[lock.fileno()] if lock else []).returncode
     except (OSError, subprocess.TimeoutExpired) as error:

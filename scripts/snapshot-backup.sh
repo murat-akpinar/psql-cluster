@@ -25,6 +25,8 @@ compgen -G "$repository/backup/*/*/backup.manifest" > /dev/null || fail "There i
 name=repo-$(date -u +%Y%m%dT%H%M%SZ)
 btrfs subvolume snapshot -r "$repository" "$store/$name"
 
+# --- START FEATURE: snapshot-retention ---
+# Irreversible, and the snapshots are the last copy when a node empties the repository.
 # By number and not by age: a clock that jumps ahead must not delete them all.
 mapfile -t taken < <(find "$store" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
   -regex '.*/repo-[0-9]{8}T[0-9]{6}Z' | sort)
@@ -36,5 +38,6 @@ fi
 for ((i = 0; i < ${#taken[@]} - keep; i++)); do
   btrfs subvolume delete "${taken[i]}"
 done
+# --- END FEATURE: snapshot-retention ---
 
 [ -z "${HEARTBEAT_URL:-}" ] || curl -fsS --max-time 10 --retry 3 -o /dev/null "$HEARTBEAT_URL"

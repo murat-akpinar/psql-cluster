@@ -20,6 +20,8 @@ BEGIN;
 SELECT 'CREATE ROLE pgbouncer' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'pgbouncer') \gexec
 ALTER ROLE pgbouncer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'password';
 CREATE SCHEMA IF NOT EXISTS pgbouncer AUTHORIZATION postgres;
+-- --- START FEATURE: pooler-lookup ---
+-- Reads password hashes with the rights of postgres: only the role pgbouncer may call it.
 -- Left out, so they cannot log in through the pooler: superusers, replication roles, and Patroni's rewind role,
 -- which can read server files.
 CREATE OR REPLACE FUNCTION pgbouncer.user_lookup(name text) RETURNS TABLE (usename name, passwd text)
@@ -34,4 +36,5 @@ REVOKE ALL ON FUNCTION pgbouncer.user_lookup(text) FROM PUBLIC;
 GRANT CONNECT ON DATABASE postgres TO pgbouncer;
 GRANT USAGE ON SCHEMA pgbouncer TO pgbouncer;
 GRANT EXECUTE ON FUNCTION pgbouncer.user_lookup(text) TO pgbouncer;
+-- --- END FEATURE: pooler-lookup ---
 COMMIT;
