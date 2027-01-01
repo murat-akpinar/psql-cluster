@@ -635,7 +635,7 @@ Rules:
   - Acceptance: "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` says that planted code can read the settings and connection strings that are stored in the schema of its own database and put them into its error message; today it says that such code reaches no password
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`
 
-- [ ] `check_control_characters` says what it got when the measured time is missing
+- [x] `check_control_characters` says what it got when the measured time is missing
   - Why: on 2027-01-01 one of four full runs failed with `'NoneType' object is not subscriptable`: the exit code and the finding were right, but the errors had no line `user N`. Not seen again in 52 runs, 25 of them next to the full suite, so the cause is not known, and the failure does not show the text
   - Uses: `check_control_characters` of `scripts/update/test_check_upgrade.py`
   - Produces: an assertion that prints the errors of the script when they have no such line; no expectation changes

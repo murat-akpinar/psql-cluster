@@ -19,6 +19,10 @@
 - Keep the value of a setting out of the upgrade check's report
 - Keep strings of a failed statement out of the upgrade check's report
 
+### Tests
+
+- Show the errors when the upgrade check's time is missing
+
 ## 1.0.0 — 2027-01-01
 
 ### Documentation

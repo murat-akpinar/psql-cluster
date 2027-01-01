@@ -655,7 +655,9 @@ def check_control_characters():
             code, shown, errors = old.check(through=("bash", "-c", 'LC_ALL=C TIMEFORMAT="user %U"; time "$@"', "-"))
         assert code == 1 and "CREATE TABLE public.trap1" in shown, f"{code} {shown[-300:]}{errors}"
         assert "\x01" not in shown + errors
-        seconds.append(float(re.search(r"^user ([\d.]+)$", errors, re.M)[1]))
+        measured = re.search(r"^user ([\d.]+)$", errors, re.M)
+        assert measured, f"no line with the processor time: {errors!r}"
+        seconds.append(float(measured[1]))
     assert seconds[1] < 3 * seconds[0], f"1000 times the text takes {seconds[1]} s of processor time, not about {seconds[0]} s"
 
 
