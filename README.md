@@ -51,7 +51,7 @@ HAProxy and PgBouncer run on every node, so any node's address works. Both can b
 | **Backups a node can't delete** | The machine that holds the repository takes read-only snapshots of it (`scripts/snapshot-backup.sh`, Btrfs). A taken-over node can empty the repository, not the snapshots. |
 | **Alerts** | A failing archive, an old backup, a filling disk, a missing node, replication lag and more reach your phone through [ntfy](https://ntfy.sh). Set `NTFY_URL` in `.env`: [operations](docs/OPERASYON.md). |
 | **Updates** | `scripts/update-node.sh` updates one node and refuses to start if the cluster can't spare it. `--no-build` goes back to the old image. `--handover-only` only hands the primary over to the synchronous standby. |
-| **Menu** | `scripts/cluster.sh` opens the operation scripts from one numbered menu, under a line that shows the health and the primary of the cluster. Each also runs on its own. Choice `9` hands the primary over. Choice `h`, "Health and backup", checks everything once (`monitor.py check`), shows the containers and their last log lines (`2`), the connections and the replication lag (`3`) and the backups (`4`), takes a backup now (`5`, `cluster.py backup-now`), runs a restore drill (`6`, `drill.py now`) and sends a test alert. |
+| **Menu** | `scripts/cluster.sh` opens the operation scripts from one numbered menu, under a line that shows the health and the primary of the cluster. Each also runs on its own. Choice `9` hands the primary over, `10` creates the database and roles of an application. Choice `h`, "Health and backup", checks everything once (`monitor.py check`), shows the containers and their last log lines (`2`), the connections and the replication lag (`3`) and the backups (`4`), takes a backup now (`5`, `cluster.py backup-now`), runs a restore drill (`6`, `drill.py now`) and sends a test alert. |
 | **Major upgrade check** | `scripts/update/check-upgrade.sh` lists what would stop or follow a PostgreSQL 14 to 18 `pg_upgrade`. Read-only. |
 | **Major upgrade rehearsal** | `scripts/update/test-upgrade.sh` takes planted data from 14 over 16 to 18 in throwaway containers and compares every table. |
 | **Security** | TLS everywhere, client certificates for etcd, no network login for `postgres`, non-root read-only containers. |
@@ -79,12 +79,13 @@ One machine is for trying it out; high availability needs three. For those steps
 | `5001` | replicas | reads that may be slightly behind |
 | `6432` | primary, through PgBouncer | many clients or many short connections |
 
-Give each application its own database and two roles. On the primary, for an application called `app`:
+Give each application its own database and two roles: `scripts/cluster.sh`, choice `10`, on the primary's node. It
+refuses a name that exists already. Without the menu, for an application called `app`:
 
 ```bash
 docker compose exec -T db psql -U postgres -X -v app=app < scripts/create-app.sql
 docker compose exec -e PGOPTIONS='-c log_statement=none -c log_min_duration_statement=-1 -c log_min_duration_sample=-1 -c log_transaction_sample_rate=0 -c log_min_error_statement=panic' \
-  db psql -U postgres -c '\password app' -c '\password app_owner'   # keeps the hashes out of the log
+  db psql -U postgres -c '\password "app"' -c '\password "app_owner"'   # keeps the hashes out of the log
 ```
 
 The application connects as `app`, which reads and writes rows but cannot drop a table, open a database made this way

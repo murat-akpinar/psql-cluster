@@ -48,6 +48,7 @@
 - Show logs, connections and backups in the health menu
 - Take a backup and run a restore drill from the health menu
 - Hand the primary over from the menu
+- Create the database and roles of an application from the menu
 
 ### Fixes
 

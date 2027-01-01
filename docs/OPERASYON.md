@@ -220,14 +220,18 @@ Yeni depo bu yedekle başlar. **Daha eski bir ana** dönmek için eski depo ile 
 
 ## Bağlanmak
 
-Her uygulamaya bir veritabanı ve iki rol aç; adı `uygulama` ise primary düğümde:
+Her uygulamaya bir veritabanı ve iki rol aç: primary'nin düğümünde `scripts/cluster.sh` → `10`. Adı sorar, ne yapacağını söyler, onaydan sonra açar ve iki parolayı sorar. Küme sağlıklı değilse ya da o adda bir veritabanı veya rol varsa durur. Parola boş bırakılır ya da iki giriş tutmazsa hangi rolün parolasız kaldığını ve çalıştırılacak komutu yazar.
+
+Menüsüz, adı `uygulama` ise:
 
 ```bash
 docker compose exec -T db psql -U postgres -X -v app=uygulama < scripts/create-app.sql
 # Parolaları sorar. Seçenekler, parolanın özetinin PostgreSQL log'una yazılmasını önler.
 docker compose exec -e PGOPTIONS='-c log_statement=none -c log_min_duration_statement=-1 -c log_min_duration_sample=-1 -c log_transaction_sample_rate=0 -c log_min_error_statement=panic' \
-  db psql -U postgres -c '\password uygulama' -c '\password uygulama_owner'
+  db psql -U postgres -c '\password "uygulama"' -c '\password "uygulama_owner"'
 ```
+
+Rol adının çift tırnağı kalsın: `psql` tırnaksız adı küçük harfe çevirir, `My-Shop` yerine `my-shop` rolünün parolası değişir. İki giriş tutmazsa komut yine 0 ile bitebilir; "Passwords didn't match" yazdıysa yinele.
 
 Ad harf, rakam, `_` ve `-` içerir, en çok 57 karakterdir, `_owner` ile bitmez.
 

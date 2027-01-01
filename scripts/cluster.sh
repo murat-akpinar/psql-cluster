@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # A menu for the scripts in this directory. It starts them unchanged, and asks first where a script writes without asking.
 set -euo pipefail
+# A core dump would hold the passwords.
+ulimit -c 0
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/drop-typed.sh
 . scripts/drop-typed.sh
@@ -42,13 +44,14 @@ logo_fits() {
   [ "${lines:-0}" -ge 40 ]
 }
 
-# ask SECONDS SERVICE COMMAND...
+# send SECONDS SERVICE COMMAND... < INPUT
 # Also inside: ending the client alone leaves the command running in the container. --foreground: Ctrl-C reaches it.
-ask() {
+send() {
   local limit=$1 service=$2
   shift 2
-  timeout --foreground -k 2 $((limit + 2)) docker compose exec -T "$service" timeout -k 1 "$limit" "$@" < /dev/null
+  timeout --foreground -k 2 $((limit + 2)) docker compose exec -T "$service" timeout -k 1 "$limit" "$@"
 }
+ask() { send "$@" < /dev/null; }
 ask_db() { ask 8 db "$@"; }
 ask_compose() { timeout --foreground -k 2 10 docker compose "$@" < /dev/null; }
 
@@ -76,7 +79,7 @@ frame() {
 }
 
 heading() { printf '%s%s%s%s %s%s%s\n' "$bold" "$blue" "$1" "$reset" "$dim" "${2:-}" "$reset"; }
-choice() { printf '  %s%s%s  %-35s %s%s%s\n' "$bold" "$1" "$reset" "$2" "${4:-$dim}" "$3" "$reset"; }
+choice() { printf '%s%3s%s  %-35s %s%s%s\n' "$bold" "$1" "$reset" "$2" "${4:-$dim}" "$3" "$reset"; }
 
 choices() {
   heading "THIS NODE" "${COMPOSE_ENV_FILES:-.env}"
@@ -84,6 +87,7 @@ choices() {
   choice 2 "Test the access rules" "the primary's node"
   choice 3 "Update this node" "one at a time, the primary last"
   choice 9 "Hand the primary over" "the primary's node; cuts connections"
+  choice 10 "Create an application's database" "the primary's node; two passwords"
   choice h "Health and backup" "checks, logs, connections, backups"
   heading "SETUP"
   choice 4 "Create secrets and certificates" "one machine, after .env is filled in"
@@ -214,6 +218,66 @@ full_check() {
   return "$code"
 }
 
+# query_app NAME < SQL
+# As a superuser: without its own search_path an operator that somebody put into the schema public could run.
+query_app() { send 8 db psql -XAtqU postgres -v ON_ERROR_STOP=1 -v app="$1"; }
+
+# A second run of create-app.sql would set the connection limit back to 60.
+can_create() {
+  local role found
+  role=$(ask_db cluster.py role) || role="unknown, no answer"
+  if [ "$role" != leader ]; then echo "This node is not the primary. Its role: $role"; return 1; fi
+  ask_db cluster.py healthy || return
+  found=$(query_app "$1" << 'SQL'
+SET search_path = pg_catalog, pg_temp;
+SELECT 'database ' || datname FROM pg_database WHERE datname = :'app'
+UNION ALL SELECT 'role ' || rolname FROM pg_roles WHERE rolname IN (:'app', :'app' || '_owner') ORDER BY 1;
+SQL
+  ) || { echo "PostgreSQL gives no answer."; return 1; }
+  [ -z "$found" ] || { printf 'It exists already:\n%s\n' "$found"; return 1; }
+}
+
+# --- START FEATURE: app-passwords ---
+# psql sends only the hash; these options keep that out of the log, whatever the settings of the cluster are.
+# The double quotes must stay: without them psql takes My-Shop for my-shop and sets the password of another role.
+NO_STATEMENT_LOG='-c log_statement=none -c log_min_duration_statement=-1 -c log_min_duration_sample=-1 -c log_transaction_sample_rate=0 -c log_min_error_statement=panic'
+
+app_passwords() {
+  local first="\\password \"$1\"" second="\\password \"$1_owner\"" missing
+  if [ "$terminal" = yes ]; then
+    docker compose exec -e PGOPTIONS="$NO_STATEMENT_LOG" db \
+      sh -c 'ulimit -c 0 && exec "$@"' sh psql -XU postgres -c "$first" -c "$second" || true
+  fi
+  # psql ends with 0 also when the two entries differ or are empty: only the server knows.
+  missing=$(query_app "$1" 2> /dev/null << 'SQL'
+SET search_path = pg_catalog, pg_temp;
+SELECT name FROM unnest(ARRAY[:'app', :'app' || '_owner']) name
+  WHERE NOT EXISTS (SELECT FROM pg_authid WHERE rolname = name AND rolpassword IS NOT NULL) ORDER BY length(name);
+SQL
+  ) || missing="unknown"
+  [ -n "$missing" ] || return 0
+  cleaned echo "No password yet: ${missing//$'\n'/, }"
+  echo "Set both with:"
+  echo "docker compose exec -e PGOPTIONS='$NO_STATEMENT_LOG' db psql -XU postgres -c '$first' -c '$second'"
+  return 1
+}
+# --- END FEATURE: app-passwords ---
+
+make_app() {
+  # It prints a line for each role and database: a cut output would end it halfway.
+  local code=0 output_limit=200000
+  # The question may have waited for long.
+  cleaned can_create "$1" || return
+  cleaned send 60 db psql -XqU postgres -v app="$1" < scripts/create-app.sql || code=$?
+  if [ "$code" != 0 ]; then
+    echo "Part of it may exist, and this choice then refuses the name. To finish it, remove the cause and run:"
+    echo "docker compose exec -T db psql -U postgres -X -v app=$1 < scripts/create-app.sql"
+    echo "Then set the passwords: README.md, \"Connect\"."
+    return "$code"
+  fi
+  app_passwords "$1"
+}
+
 run() {
   local code=0
   "$@" || code=$?
@@ -225,6 +289,22 @@ confirm() {
   drop_typed
   read -r -p "$1 [y/N] " answer || true
   [ "$answer" = y ] || { echo "Nothing was done."; return 1; }
+}
+
+# In the C locale: elsewhere a range of letters can hold others too.
+app_name() { (LC_ALL=C; [[ $1 =~ ^[A-Za-z_][A-Za-z0-9_-]{0,56}$ ]]); }
+
+create_app() {
+  local app
+  read -r -p "Name of the application: " app || { echo; exit 0; }
+  if ! app_name "$app"; then
+    echo "A name is 1 to 57 letters, digits, \"_\" or \"-\", and starts with a letter or \"_\"." >&2
+    return
+  fi
+  if ! cleaned can_create "$app"; then echo "Nothing was done."; return; fi
+  echo "Creates the database $app, the role $app for the application (at most 60 connections) and the role ${app}_owner"
+  echo "for its tables and migrations. The first application also closes the databases postgres and template1 to all other roles."
+  if confirm "Create them?"; then run make_app "$app"; fi
 }
 
 secrets_question="Create what is missing of .env and certs/ for the addresses in"
@@ -303,6 +383,7 @@ while true; do
     7) if confirm "$secrets_question lab/common.env?"; then run scripts/init-secrets.sh lab/common.env; fi ;;
     8) run scripts/check-failover.sh ;;
     9) run cleaned scripts/update-node.sh --handover-only ;;
+    10) create_app ;;
     h)
       clear_screen
       health_menu

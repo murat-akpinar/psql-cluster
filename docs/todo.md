@@ -474,7 +474,7 @@ Rules:
   - Acceptance: in the lab: hand over and back while a client writes, healthy each time, no acknowledged row is missing
   - Acceptance: `README.md`, `README_TR.md`, and "Güncelleme" and "Yedek bozuk sayfa içeriyor" of `docs/OPERASYON.md` name it; "Parolaları değiştirmek" says that it does not fit step 4, because the old primary cannot return with the old password
 
-- [ ] The menu creates the database and roles of an application
+- [x] The menu creates the database and roles of an application
   - Why: today it is two long commands, and a wrong option writes a password hash to the log
   - Uses: `choice`, `run`, `confirm`, `terminal`, `cleaned`, `ask_db`, `menu()`; `scripts/create-app.sql` (`-v app=NAME`); `cluster.py role`, `cluster.py healthy`; `NOT_LOGGED`, `has_password()`, `CreateApp`, `check_no_core_dump()`
   - Produces: `create_app` in `scripts/cluster.sh`, menu choice 10; marker `app-passwords`

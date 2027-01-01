@@ -113,11 +113,11 @@ def executable(path, text):
 def check_no_core_dump():
     """A core dump of a script or of what it starts would hold its passwords."""
     source = pathlib.Path(__file__).resolve().parent.parent
-    for name in ("init-secrets.sh", "check-access.sh", "check-failover.sh"):
+    for name in ("init-secrets.sh", "check-access.sh", "check-failover.sh", "cluster.sh"):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             (root / "scripts").mkdir()
-            for needed in (name, "drop-typed.sh"):
+            for needed in (name, "drop-typed.sh", "cleaned.sh"):
                 shutil.copy(source / "scripts" / needed, root / "scripts")
             shutil.copy(source / ".env.example", root)
             executable(root / "docker", f'#!/bin/sh\nulimit -Hc >> {root}/limit\n')
@@ -930,15 +930,28 @@ main\tnode3\t127.0.0.13\tLeader\trunning\t38
 MENU_CONTAINERS = "db|running|healthy|False\netcd|running|healthy|False\n"
 # The questions of the status frame and of the full check are answered here and kept out of the calls.
 # Without -T the input is the terminal, which has no end.
+# For a new application: ROLE is this node's, EXISTING what has the name already, MISSING the roles without a password.
 MENU_DOCKER = """#!/bin/sh
-case "$*" in "compose exec drill"*) ;; *) cat > /dev/null ;; esac
+input=""
+case "$*" in "compose exec drill"*|"compose exec -e"*) ;; *) input=$(cat) ;; esac
 case "$*" in
   *NODE_NAME*) printf '%s' "$FRAME"; exit "$FRAME_CODE" ;;
   "compose config --services") printf '%s' "$SERVICES"; exit ;;
   "compose ps -a"*) printf '%s' "$CONTAINERS"; exit ;;
   *"monitor.py check") printf '%s' "$FOUND"; printf '%s' "$FOUND_ERROR" >&2; exit "$FOUND_CODE" ;;
 esac
-echo "docker $*" >> "$CALLS"
+printf 'docker %s\\n' "$*" >> "$CALLS"
+[ -z "$INPUTS" ] || printf '%s\\0' "$input" >> "$INPUTS"
+case "$*" in
+  *"cluster.py role") printf '%s\\n' "$ROLE"; exit "$LOOK_CODE" ;;
+  *"cluster.py healthy") [ -z "$SICK" ] || { printf '%s\\n' "$SICK"; exit 1; } ;;
+  *'\\password'*) printf 'Enter new password: '; read -r password; exit "$PASSWORD_CODE" ;;
+esac
+case "$input" in
+  *"CREATE DATABASE"*) echo create >> "$CALLS"; printf '%s' "$CREATED"; exit "$CREATED_CODE" ;;
+  *rolpassword*) printf '%s' "$MISSING"; exit "$MISSING_CODE" ;;
+  *pg_roles*) printf '%s' "$EXISTING"; exit "$EXISTING_CODE" ;;
+esac
 printf '%s' "$STATUS"
 sleep "${SLOW:-0}"
 exit "$EXIT_CODE"
@@ -987,12 +1000,14 @@ def menu(typed, exit_code=0, env_file=True, frame="node1\n" + MENU_MEMBERS, fram
             (root / ".env").touch()
         calls = root / "calls"
         calls.touch()
+        shutil.copy(source / "scripts/create-app.sql", root / "scripts")
         for name in {call.split()[0] for call in MENU.values()}:
             executable(root / "scripts" / name, f'#!/bin/bash\nread -r answer\necho "{name}${{*:+ $*}} [$answer]" >> {calls}\nexit {exit_code}\n')
         executable(root / "docker", MENU_DOCKER)
         env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TERM": "xterm-256color", "CALLS": str(calls),
                "EXIT_CODE": str(exit_code), "STATUS": "", "FRAME": frame, "FRAME_CODE": str(frame_code), "SERVICES": "etcd\ndb\n", "CONTAINERS": MENU_CONTAINERS, "FOUND": "✓ etcd\n",
-               "FOUND_CODE": "0", "FOUND_ERROR": "", **more}
+               "FOUND_CODE": "0", "FOUND_ERROR": "", "INPUTS": "", "CREATED": "", "CREATED_CODE": "0", "ROLE": "leader", "LOOK_CODE": "0", "SICK": "", "EXISTING": "", "EXISTING_CODE": "0",
+               "MISSING": "", "MISSING_CODE": "0", "PASSWORD_CODE": "0", **more}
         if not isinstance(typed, str):
             return *in_terminal(str(root / "scripts/cluster.sh"), typed, env), calls.read_text().splitlines()
         run = subprocess.run([root / "scripts/cluster.sh"], cwd="/", input=typed, text=True, errors="backslashreplace", capture_output=True,
@@ -1328,6 +1343,95 @@ def check_update_typed_early():
                 f"{role}: {early[:9]!r} typed during the build was taken as the answer: {shown!r}"
         code, shown, calls = update_node(role=role, answer=[("2/5 build", "n\n"), ("Continue?", "y\n")], build="1")
         assert code == 0 and "up -d" in calls, f"{role}: a y typed at the question was not taken: {shown!r}"
+
+
+def check_menu_app_refused():
+    """Nothing is created, and nothing is asked of the cluster for a name that cannot be one."""
+    for name in ("", "a b", "$(x)", "dbname=postgres", "ç", "x" * 58, "1a", "-a", 'a"b', "a\x1b[2J"):
+        code, shown, calls = menu(f"10\n{name}\ny\nq\n")
+        assert (code, calls) == (0, []) and "1 to 57 letters" in shown, f"{name!r}: {calls} {shown}"
+        assert "\x1b" not in shown, f"{name!r}: {shown!r}"
+    code, shown, calls = menu("10\n")
+    assert (code, calls) == (0, []), f"the end of the input at the name: {code} {calls} {shown}"
+    refused = {"a replica": ({"ROLE": "replica"}, "not the primary"), "an invented role": ({"ROLE": "od\x1b[2Jd"}, "not the primary"),
+               "no role": ({"ROLE": "", "LOOK_CODE": "1"}, "not the primary"), "a failed look": ({"LOOK_CODE": "1"}, "not the primary"),
+               "a sick cluster": ({"SICK": "node3 is st\x1b[2Jopped"}, "node3 is st[2Jopped"),
+               "a database": ({"EXISTING": "database shop\n"}, "database shop"), "a role": ({"EXISTING": "role shop_owner\n"}, "role shop_owner"),
+               "a failed query": ({"EXISTING_CODE": "2"}, "PostgreSQL gives no answer")}
+    for reason, (fake, text) in refused.items():
+        code, shown, calls = menu("10\nshop\ny\nq\n", **fake)
+        assert code == 0 and "create" not in calls and "password" not in "".join(calls), f"{reason}: {calls} {shown}"
+        assert text in shown and "Nothing was done" in shown and "[y/N]" not in shown and "✓ Done" not in shown, f"{reason}: {shown}"
+        assert "\x1b" not in shown, f"{reason}: {shown!r}"
+    for answer in ("", "n\n", "yes\n"):
+        code, shown, calls = menu(f"10\nshop\n{answer}")
+        assert code == 0 and "create" not in calls, f"{answer!r} created it: {calls} {shown}"
+
+
+APP_PASSWORDS = "db psql -XU postgres -c '\\password \"My-Shop\"' -c '\\password \"My-Shop_owner\"'"
+
+
+def check_menu_app():
+    code, shown, calls = menu("10\nMy-Shop\ny\nq\n", MISSING="My-Shop\nMy-Shop_owner\n", CREATED="Still open to My-Shop: \x1b[2Jold\n")
+    assert code == 0 and calls.count("create") == 1, f"{code} {calls} {shown}"
+    assert any(call.endswith("psql -XqU postgres -v app=My-Shop") for call in calls), calls
+    for text in ("the database My-Shop,", "the role My-Shop ", "role My-Shop_owner", "60", "postgres and template1", "Still open to My-Shop: [2Jold\n"):
+        assert text in shown, f"{text!r} is not said: {shown}"
+    assert shown.index("template1") < shown.index("Still open"), f"the effect is said too late: {shown}"
+    assert "\x1b" not in shown, f"an escape sequence of the script reached the screen: {shown!r}"
+    assert "\\password" not in "".join(calls), f"passwords were asked without a terminal: {calls}"
+    assert "No password yet: My-Shop, My-Shop_owner" in shown and APP_PASSWORDS in shown and "✓ Done" not in shown, shown
+    # A line for each role and database: cut off, it would end the script halfway.
+    code, shown, calls = menu("10\nshop\ny\nq\n", CREATED="is now closed to somebody\n" * 4000)
+    assert shown.count("is now closed to somebody\n") == 4000 and "Failed" not in shown, f"a long output ended the script: {shown[-300:]}"
+    code, shown, calls = menu("10\nshop\ny\nq\n", CREATED_CODE="3")
+    assert "exit code 3" in shown and "scripts/create-app.sql" in shown and "Done" not in shown, f"a failed script: {shown}"
+
+
+def check_menu_app_passwords():
+    steps = [("Choice", "10\n"), ("Name", "My-Shop\n"), ("template1", ""), ("[y/N]", "y\n"), ("Enter new password", "x\n"), ("Enter: back", "\n"), ("Choice", "q\n")]
+    code, shown, calls = menu(steps)
+    assert code == 0 and "✓ Done" in shown and "No password yet" not in shown, f"{code} {shown!r}"
+    asked = [call for call in calls if "\\password" in call]
+    assert len(asked) == 1 and asked[0].endswith(' psql -XU postgres -c \\password "My-Shop" -c \\password "My-Shop_owner"'), asked
+    for name, value in NOT_LOGGED.items():
+        assert f"-c {name}={value}" in asked[0].split(" db ")[0], f"{name} can write the password's hash to the log: {asked}"
+    assert " db sh -c ulimit -c 0 && exec " in asked[0], f"Ctrl-\\ at the question leaves the password in a core dump: {asked}"
+    # psql ends with 0 when the two passwords differ or are empty: only the server knows.
+    for fake, missing in (({"MISSING": "My-Shop\n"}, "My-Shop"), ({"MISSING_CODE": "2"}, "unknown"), ({"PASSWORD_CODE": "1", "MISSING": "My-Shop_owner\n"}, "My-Shop_owner")):
+        code, shown, _ = menu(steps, **fake)
+        assert code == 0 and f"No password yet: {missing}\r\n" in shown and APP_PASSWORDS in shown and "✓ Done" not in shown, f"{fake}: {shown!r}"
+    steps[1:4] = [("Name", "My-Shop\ny\n"), ("[y/N]", "n\n")]
+    code, shown, calls = menu([step for step in steps if step[0] != "Enter new password"])
+    assert code == 0 and "create" not in calls, f"a y typed before the question created it: {calls} {shown!r}"
+
+
+def check_menu_app_queries(server):
+    """What the menu sends to PostgreSQL, in a real one: a name keeps its case, and a look finds what has it."""
+    with tempfile.NamedTemporaryFile("r") as inputs:
+        menu("10\nMy-Shop\ny\nq\n", INPUTS=inputs.name)
+        sent = inputs.read().split("\0")
+    look = next(sql for sql in sent if "pg_roles" in sql)
+    missing = next(sql for sql in sent if "rolpassword" in sql)
+    for name, found in {"shop": "database shop\nrole shop\nrole shop_owner\n", "My-Shop": "database My-Shop\nrole My-Shop\nrole My-Shop_owner\n",
+                        "old_one": "database old_one\n", "somebody": "role somebody\n", "nothing": ""}.items():
+        assert server.works("postgres", "postgres", look, "-v", f"app={name}") == found, name
+    # PostgreSQL 14 and older let everybody create in public, and the menu asks as a superuser.
+    server.works("postgres", "postgres", """CREATE FUNCTION public.planted(name, name) RETURNS text LANGUAGE plpgsql
+        AS $$ BEGIN RAISE EXCEPTION 'the planted function ran as %', current_user; END $$;
+        CREATE OPERATOR public.|| (LEFTARG = name, RIGHTARG = name, FUNCTION = public.planted)""")
+    for sql in (look, missing):
+        server.works("postgres", "postgres", sql, "-v", "app=shop")
+    server.works("postgres", "postgres", "DROP FUNCTION public.planted CASCADE")
+    server.works("postgres", "postgres", 'CREATE ROLE "my-shop" LOGIN')
+    quoted = re.search(r"-c '(\\password \"My-Shop\")'", menu("10\nMy-Shop\ny\nq\n", MISSING="My-Shop\n")[1])[1]
+    server.works("postgres", "postgres", "typed-here\ntyped-here\n", "-c", quoted)
+    stored = dict(row.split("|") for row in server.works("postgres", "postgres", "SELECT rolname, rolpassword FROM pg_authid WHERE lower(rolname) = 'my-shop'").splitlines())
+    assert has_password(stored["My-Shop"], "typed-here") and stored["my-shop"] == "", f"{quoted} set the password of another role"
+    assert server.works("postgres", "postgres", missing, "-v", "app=My-Shop") == "My-Shop_owner\n"
+    assert server.works("postgres", "postgres", missing, "-v", "app=shop") == "shop\nshop_owner\n"
+    assert server.works("postgres", "postgres", missing, "-v", "app=gone") == "gone\ngone_owner\n", "a role that was dropped counts as one with a password"
+    server.works("postgres", "postgres", 'DROP ROLE "my-shop"')
 
 
 def check_handover():
@@ -2523,7 +2627,7 @@ def check_create_app():
         assert "database postgres is now closed to somebody" in shown and "shop is now closed" not in shown, shown
         assert "now closed" not in server.create("other")
         server.create("My-Shop")
-        for check in (check_app_permissions, check_app_connection_limit, check_menu_connections, check_create_app_again, check_create_app_refuses, check_single_role_app):
+        for check in (check_app_permissions, check_app_connection_limit, check_menu_connections, check_menu_app_queries, check_create_app_again, check_create_app_refuses, check_single_role_app):
             check(server)
 
 
@@ -2553,6 +2657,9 @@ check_menu_terminal()
 check_menu_health()
 check_menu_details()
 check_menu_backup_and_drill()
+check_menu_app_refused()
+check_menu_app()
+check_menu_app_passwords()
 check_menu_health_terminal()
 check_update_node()
 check_update_typed_early()

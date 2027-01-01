@@ -52,7 +52,7 @@ HAProxy ve PgBouncer her düğümde çalışır; hangi düğümün adresi verili
 | **Düğümün silemediği yedek** | Deponun durduğu makine salt okunur snapshot alır (`scripts/snapshot-backup.sh`, Btrfs). Ele geçirilen bir düğüm depoyu boşaltabilir, snapshot'ları silemez. |
 | **Uyarı** | Takılan arşiv, eski yedek, dolan disk, kayıp düğüm, replikasyon gecikmesi ve başkaları [ntfy](https://ntfy.sh) ile telefonunuza gelir. `.env`'de `NTFY_URL`'i doldurun: [operasyon](docs/OPERASYON.md). |
 | **Güncelleme** | `scripts/update-node.sh` tek düğümü günceller; küme o düğümü kaybetmeye hazır değilse başlamaz. `--no-build` eski imaja döner. `--handover-only` yalnızca primary'yi senkron replikaya devreder. |
-| **Menü** | `scripts/cluster.sh` işletim betiklerini numaralı tek bir menüden açar; üstünde kümenin sağlığı ve primary yazar. Her biri tek başına da çalışır. `9` primary'yi devreder. `h` seçeneği ("Health and backup") her şeyi bir kez denetler (`monitor.py check`), konteynerleri ve son log satırlarını (`2`), bağlantıları ve replikasyon gecikmesini (`3`), yedekleri (`4`) gösterir, hemen yedek alır (`5`, `cluster.py backup-now`), geri yükleme tatbikatı yapar (`6`, `drill.py now`) ve deneme bildirimi yollar. |
+| **Menü** | `scripts/cluster.sh` işletim betiklerini numaralı tek bir menüden açar; üstünde kümenin sağlığı ve primary yazar. Her biri tek başına da çalışır. `9` primary'yi devreder, `10` bir uygulamanın veritabanını ve rollerini açar. `h` seçeneği ("Health and backup") her şeyi bir kez denetler (`monitor.py check`), konteynerleri ve son log satırlarını (`2`), bağlantıları ve replikasyon gecikmesini (`3`), yedekleri (`4`) gösterir, hemen yedek alır (`5`, `cluster.py backup-now`), geri yükleme tatbikatı yapar (`6`, `drill.py now`) ve deneme bildirimi yollar. |
 | **Major yükseltme ön kontrolü** | `scripts/update/check-upgrade.sh`, PostgreSQL 14'ten 18'e `pg_upgrade`'i neyin durduracağını ve hangi işlerin kalacağını listeler. Salt okunur. |
 | **Major yükseltme provası** | `scripts/update/test-upgrade.sh`, örnek veriyi geçici konteynerlerde 14'ten 16 üzerinden 18'e taşır ve her tabloyu karşılaştırır. |
 | **Güvenlik** | Her yerde TLS, etcd için istemci sertifikası, `postgres` ağdan giremez, root olmayan salt okunur container'lar. |
@@ -80,12 +80,13 @@ Tek makine yalnızca denemek içindir; yüksek erişilebilirlik üç makine iste
 | `5001` | replikalar | biraz geriden gelebilen okumalar |
 | `6432` | PgBouncer üzerinden primary | çok sayıda istemci ya da kısa bağlantı |
 
-Her uygulamaya kendi veritabanını ve iki rol açın. Adı `app` olan uygulama için, primary'de:
+Her uygulamaya kendi veritabanını ve iki rol açın: primary'nin düğümünde `scripts/cluster.sh`, seçenek `10`. Var olan bir adı
+reddeder. Menüsüz, adı `app` olan uygulama için:
 
 ```bash
 docker compose exec -T db psql -U postgres -X -v app=app < scripts/create-app.sql
 docker compose exec -e PGOPTIONS='-c log_statement=none -c log_min_duration_statement=-1 -c log_min_duration_sample=-1 -c log_transaction_sample_rate=0 -c log_min_error_statement=panic' \
-  db psql -U postgres -c '\password app' -c '\password app_owner'   # özetler log'a düşmez
+  db psql -U postgres -c '\password "app"' -c '\password "app_owner"'   # özetler log'a düşmez
 ```
 
 Uygulama `app` ile bağlanır; satır okur ve yazar, ama tablo silemez, başka bir uygulamanın böyle açılmış

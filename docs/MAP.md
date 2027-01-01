@@ -22,6 +22,7 @@ Bookmarks, read in every session: one line per directory, no file or function li
 | `pooler-lookup` | `docker/pgbouncer-role.sql` |
 | `close-databases` | `scripts/create-app.sql` |
 | `app-rights` | `scripts/create-app.sql` |
+| `app-passwords` | `scripts/cluster.sh` |
 | `snapshot-retention` | `scripts/snapshot-backup.sh` |
 | `drop-failover-check` | `scripts/check-failover.sh` |
 | `drop-access-check` | `scripts/check-access.sh` |
