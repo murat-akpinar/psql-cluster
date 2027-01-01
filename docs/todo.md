@@ -375,7 +375,7 @@ Rules:
   - Acceptance: no live file names the old path; decision records and finished boxes keep it, they are history
   - Acceptance: the Test and lint commands of `CLAUDE.md`, the hooks and the phase closure box use the new path
 
-- [ ] Phase closure: security and tests
+- [x] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: the gates of the phase 3 closure box, with the previous `chore: close phase` commit as the start; `image/` is `docker/` in its commands
