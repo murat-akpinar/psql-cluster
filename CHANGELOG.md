@@ -6,6 +6,7 @@
 
 - Announce v1.0.0 and link the READMEs to the exact sections
 - Plan phase 7, the upgrade check says what to fix
+- Plan the upgrade check's summary per database
 
 ### Features
 

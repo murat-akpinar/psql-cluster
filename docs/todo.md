@@ -701,6 +701,26 @@ Rules:
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
   - Acceptance: both READMEs and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` name this form, the pull and the longer time
 
+- [ ] The upgrade check ends with one line per database: ready or not, for 16 and for 18
+  - Why: the user wants a plain yes or no before the upgrade, and which database is in the way. Today only databases with a finding are named, so a clean one and a forgotten one look the same. Decided 2027-01-01: the check says no, it does not run or lock the real upgrade (decision 007)
+  - Uses: `main`, `answer`, `check_database`, `show_row` and the joined rows of both steps in `scripts/update/check-upgrade.sh`; `run` and choice 5 of `scripts/cluster.sh`; `check_both_steps`, `check_terminal` of the tests; `menu()` of `docker/test_cluster.py`
+  - Produces: `summary` in `scripts/update/check-upgrade.sh`, printed on a terminal between the findings and the last lines; `check_summary` in the tests; choice 5 tells "blockers found" from "the check failed"
+  - Layout: `             16            18`
+    `✓ crm        ready         ready`
+    `✗ sales      1 blocker     2 blockers`
+  - Run: sonnet/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: a server with one clean database, one with a blocker for 16 only and one with a blocker for 18 only gives no line for the clean one. Then each has its line with the right count under each version
+  - Acceptance: every database of the server is listed, also one closed to connections; `template0` only if it has a blocker. Blockers with the database `-` stand in a line `server`, which is left out when there are none
+  - Acceptance: a database that could not be checked to the end says `not checked` under that version, never `ready`. Without the image of 16 the whole column says `not checked`, and the last line does not say yes for 16
+  - Acceptance: an extension that the image of 16 or of 18 lacks counts as a blocker of its database under that version only
+  - Acceptance: the last line names the databases to fix, at most three and then `and N more`. One blocker anywhere means no for the whole server, because `pg_upgrade` moves all databases together
+  - Acceptance: ACTION lines do not change `ready`; they are counted below as today. With an image as argument there is one column
+  - Acceptance: names are cleaned; at 40 columns no line is longer than the terminal; the piped output and the exit codes stay as before this box
+  - Acceptance: after choice 5 the menu does not say `✗ Failed: exit code 1.` when the check worked and found blockers; exit code 2 still counts as failed, and every other choice stays as it is
+  - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
+  - Acceptance: both READMEs and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` show the summary and say that `ready` means no known blocker was found: take a backup and run `pg_upgrade --check` all the same
+
 - [ ] Choice 5 asks for the old server, and the password does not travel without TLS unnoticed
   - Why: today choice 5 works only if `PGHOST`, `PGUSER` and `PGPASSWORD` were exported before the menu started. libpq's default `prefer` falls back to a connection without TLS and says nothing
   - Uses: `run`, `choice`, `drop_typed` of the menu; `start_reader` and `main` of `scripts/update/check-upgrade.sh`; `menu()`, `in_terminal()`, `check_menu`, `check_no_core_dump` of `docker/test_cluster.py`; `check_wrong_target` of `scripts/update/test_check_upgrade.py`
