@@ -541,9 +541,33 @@ Rules:
   - Acceptance: the running cluster, its volumes and its images are not touched: its containers are the same before and after
   - Acceptance: `README.md`, `README_TR.md` and the upgrade section of `docs/OPERASYON.md` name both choices; a deletion marker goes to `docs/MAP.md`
 
-- [ ] Phase closure: security and tests
+- [x] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: the gates of the phase 3 closure box, with the previous `chore: close phase` commit as the start; `image/` is `docker/` in its commands
   - Acceptance: smoke run of the menu in the lab, on a terminal and through a pipe: `h` 1 exits 0 on all three nodes once no service is `starting`, and non-zero while one node is stopped; handover and back; the application made for the test is dropped again
   - Acceptance: no secret value of `.env` is in the saved output of every choice of `h` → only the count is printed
+
+## Phase 6: One confirmation
+
+- [ ] Every confirmation goes through one shared function
+  - Why: twice in phase 5 a confirmation was wrong: an early `y` was accepted, and `--remove` did not ask. The question is written four times, so a fix in one place misses the others; `.claude/rules/scripts.md` asks for one confirm function
+  - Uses: `drop_typed [fd]` of `scripts/drop-typed.sh`; `confirm` of `scripts/cluster.sh`, `scripts/update-node.sh` (reads fd 3) and `scripts/check-failover.sh`; the question of `--remove` at the end of `scripts/update/sample-upgrade.sh`; `in_terminal(command, typed, env, arguments)`, `menu()`, `update_node()`, `FAKE_LAB`, `check_no_core_dump()` of `docker/test_cluster.py`; `samples_removed()` of `scripts/update/test_check_upgrade.py`
+  - Produces: `scripts/confirm.sh`, sourced by the four scripts, with `drop_typed [fd]` (moved, unchanged) and `confirm QUESTION [fd]`: 0 only for `y` or when `assume_yes` is `yes`, otherwise 1, and no text of its own after the answer. Sourcing it sets `assume_yes=no`; only the `--yes` of a script changes that. `scripts/drop-typed.sh` is gone
+  - Run: sonnet/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: no red first, the behaviour stays. What no test covers yet is pinned before the change, green before and after: on a terminal, `sample-upgrade.sh --remove` with `y` typed before the question and `n` at it calls no `docker` (a fake one, in `docker/test_cluster.py`); `check-failover.sh` takes a `y` from a pipe, refuses `yes` and an empty input, and asks nothing with `--yes`; `assume_yes=yes` in the environment skips no question of the four scripts
+  - Acceptance: `check_menu`, `check_menu_terminal`, `check_update_node`, `check_update_typed_early`, `check_failover_typed_early`, `check_handover`, `check_handover_in_menu` and `samples_removed` pass with their expectations unchanged. Only the file lists in `menu()` and `check_no_core_dump()` name `confirm.sh` instead of `drop-typed.sh`
+  - Acceptance: with the call of `drop_typed` taken out of `confirm` in a copy, the early `y` tests of all four scripts go red
+  - Acceptance: one place asks → `git grep -nF '[y/N]' -- scripts` finds only `scripts/confirm.sh`, and `git grep -n 'drop-typed' -- . ':!docs/todo.md' ':!CHANGELOG.md'` finds nothing
+  - Acceptance: each script keeps its own text after a no: `Nothing was done.` (menu), `Nothing was changed on the running node.`, `Nothing was changed.` and `Nothing was deleted.`, with the same exit codes. In the menu one small wrapper around `confirm` prints it for all its questions. `--yes` exists where it does today and nowhere else
+  - Acceptance: when stderr is not a terminal, `update-node.sh` still prints the question as a whole line, after `drop_typed`. Ask the user before writing code: with one rule for all, the other three would print that line too when their errors go to a pipe or a file, the only visible change. Without a yes only `update-node.sh` does it
+  - Acceptance: `python3 -B scripts/update/test_check_upgrade.py check_samples` ends with `ok`; it is not part of the Test command and needs a machine without sample databases
+  - Acceptance: in the lab `scripts/check-failover.sh` changes nothing after `n`, and after `y` ends with `No acknowledged row was lost.`
+  - Acceptance: the lint command of `CLAUDE.md` is clean without a new suppression
+  - Acceptance: "Shared helpers" of `docs/MAP.md` lists `scripts/confirm.sh` (asks, drops what was typed before the question, honours `--yes`) in place of the line of `scripts/drop-typed.sh`
+
+- [ ] Phase closure: security and tests
+  - Run: sonnet/medium
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: the gates of the phase 3 closure box, with the previous `chore: close phase` commit as the start; `image/` is `docker/` in its commands
