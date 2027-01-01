@@ -12,6 +12,7 @@
 
 - Say how to fix each finding of the upgrade check and whether it may start
 - Show the running PostgreSQL version in the menu
+- Show the upgrade check as a readable list on a terminal
 
 ### Fixes
 

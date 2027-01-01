@@ -618,8 +618,24 @@ PGHOST=10.0.0.5 PGUSER=postgres scripts/update/check-upgrade.sh
 
 Denetle, düzelt, yeniden denetle:
 
-1. Betiği çalıştır. Satırlar sekmeyle ayrılır: sınıf, veritabanı, nesne ya da komut, `neden: çare`.
-2. `BLOCKS` satırlarını çarelerine göre elle düzelt. Çaredeki komut, ikinci sütundaki veritabanında çalıştırılır; `ALTER DATABASE … ALLOW_CONNECTIONS`, `DROP DATABASE` ve `-` satırlarında `postgres`'te. Başarısız bir komutun çaresinde hazır SQL yoktur: komutun ve iletinin metnini eski veritabanındaki kod seçebilir. Bu satırların üçüncü ve dördüncü sütunundaki SQL'i yapıştırma. Betik kendisi hiçbir şeyi düzeltmez.
+1. Betiği çalıştır (ya da `scripts/cluster.sh` → `5`). Terminalde her bulgunun ilk satırında işaret, veritabanı, nesne ve neden, altında çare yazar:
+
+   ```
+   Upgrade check: PostgreSQL 14 → 18
+
+   ! server   role: app                  md5 password, deprecated in 18
+              set it again with password_encryption = scram-sha-256
+   ✗ sales    view: public.monitor       function pg_is_in_backup() does not exist
+              Fix: drop the object, or rewrite it without what 18 refuses (a view
+                on a removed column is dropped and created again without that
+                column)
+
+   1 BLOCKS (✗), 1 ACTION (!)
+   The upgrade must not start. Fix the blockers and run this again.
+   ```
+
+   `✗` `BLOCKS`, `!` `ACTION` demektir; `server` bütün sunucuyu anlatır. Uzun satırlar pencereye göre bölünür ve devamları daha içeriden başlar; `Fix:` ile başlayan gerçek çare her zaman 12. sütundadır. Bölünmüş bir komutu terminalden kopyalama: ad ortasından bölünmüş olabilir, borulu çıktıdan al. `NO_COLOR` yalnızca rengi kapatır. **Boruya ya da dosyaya** (`| less`, `> rapor`) aynı metinler bulgu başına tek satır, sekmeyle ayrılmış gider: sınıf, veritabanı (`server` yerine `-`), nesne ya da komut, `neden: çare`. Aşağıda sütun diye anılanlar bunlardır.
+2. `BLOCKS` satırlarını çarelerine göre elle düzelt. Çaredeki komut, ikinci sütundaki veritabanında çalıştırılır; `ALTER DATABASE … ALLOW_CONNECTIONS`, `DROP DATABASE` ve `-` (`server`) satırlarında `postgres`'te. Başarısız bir komutun çaresinde hazır SQL yoktur: komutun ve iletinin metnini eski veritabanındaki kod seçebilir. Bu satırların üçüncü ve dördüncü sütunundaki SQL'i yapıştırma. Betik kendisi hiçbir şeyi düzeltmez.
 3. Son satır "Nothing that was found stops the upgrade" diyene kadar 1'e dön. `ACTION` satırlarını sakla.
 
 | Dönüş | Son satır | Anlamı |
@@ -628,13 +644,14 @@ Denetle, düzelt, yeniden denetle:
 | `1` | `The upgrade must not start. Fix the blockers and run this again.` | engel var |
 | `2` | `…(This answer is not complete: the upgrade must not start.)` | denetim tamamlanamadı, liste eksik |
 
-- `BLOCKS`: `pg_upgrade`'i durdurur. Üçüncü sütunda bir nesne değil de başarısız olan komut (`CREATE VIEW …`, `ALTER ROLE …`) yazıyorsa `pg_upgrade --check` bunu görmez: temiz der, asıl yükseltme yarıda kalır. Adında satır sonu olan veritabanı da böyledir.
+- `BLOCKS`: `pg_upgrade`'i durdurur. Üçüncü sütunda bir nesne değil de başarısız olan komut (`CREATE VIEW …`, `ALTER ROLE …`) yazıyorsa `pg_upgrade --check` bunu görmez (terminalde view, tablo, fonksiyon ve index için komut yerine türü ve adı yazar): temiz der, asıl yükseltme yarıda kalır. Adında satır sonu olan veritabanı da böyledir.
 - `ACTION`: yükseltmeden önce ya da sonra yapılacak iş.
 
 Bilinmesi gerekenler:
 
 - **Eksik kitaplık ya da eklentinin iki çaresi var:** paketini hedef imaja kur ya da kullanan yoksa `DROP EXTENSION`. `CASCADE` ekleme: eklentinin türündeki kolonları da siler.
 - **Çarede "no command here" yazıyorsa** nesnenin adında ekranda gösterilemeyen karakter var ya da ad çok uzun. Kısaltılmış adla yazılan komut başka nesneye giderdi; gerçek adı `psql`'de bul.
+- **Nedende "the name has invisible characters" yazıyorsa** ad, ekranda aynı görünen başka bir nesneninkiyle karışabilir. Bir şeyi silmeden gerçek adı `psql`'de bul: `SELECT relname, convert_to(relname, 'UTF8') FROM pg_class`.
 - **Aynı veritabanının ayarları ve hakları tek komutta yüklenir.** Üçüncü sütun o komutun ilk satırıdır; asıl sorunlu ayarın ya da fonksiyonun adı iletidedir.
 - **Bir engel başka satırlar da doğurur.** Kitaplığı eksik bir eklentinin türünü kullanan tablolar da hata verir. Önce eklentiyi çöz, yeniden çalıştır.
 - **`search_path` satırları olasılıktır.** Fonksiyonun gerçekten başka şema kullanıp kullanmadığı dışarıdan anlaşılmaz. Kullanıyorsa sonraki `REINDEX` ya da `REFRESH` hata verir. SQL dilindeki bir fonksiyona kurulu index yükseltmeyi de durdurabilir; o zaman ayrıca `BLOCKS` olarak çıkar.

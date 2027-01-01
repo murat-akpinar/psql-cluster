@@ -2,6 +2,7 @@
 import collections
 import concurrent.futures
 import contextlib
+import fcntl
 import json
 import os
 import pathlib
@@ -15,8 +16,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
+import unicodedata
 
 SCRIPT = pathlib.Path(__file__).with_name("check-upgrade.sh")
 REHEARSAL = SCRIPT.with_name("test-upgrade.sh")
@@ -197,6 +200,30 @@ class Server:
             shown, errors = run.communicate(timeout=120)
             raise AssertionError(f"not done after {HANG_SECONDS} s: {shown[-300:]}{errors[-300:]}") from None
         return run.returncode, shown, errors
+
+    def screen(self, columns=80, command=(SCRIPT, NEW), answers=(), stderr=None, **env):
+        """Exit code and what a terminal shows, which is standard error too unless stderr says where that goes.
+        Each (text, answer) waits for the text first."""
+        ours, terminal = os.openpty()
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
+        clean_env = {name: value for name, value in self.env(**env).items() if name != "NO_COLOR" or "NO_COLOR" in env}
+        run = subprocess.Popen(command, env=clean_env, stdin=terminal, stdout=terminal, stderr=terminal if stderr is None else stderr, start_new_session=True)
+        os.close(terminal)
+        ended = threading.Timer(HANG_SECONDS, os.killpg, (run.pid, signal.SIGTERM))
+        ended.start()
+        shown, seen, waiting = b"", 0, list(answers)
+        # Reading fails when the last program has closed the terminal.
+        with contextlib.suppress(OSError):
+            while data := os.read(ours, 65536):
+                shown += data
+                while waiting and waiting[0][0].encode() in shown[seen:]:
+                    text, answer = waiting.pop(0)
+                    seen = shown.index(text.encode(), seen) + len(text.encode())
+                    os.write(ours, answer.encode())
+        os.close(ours)
+        code = run.wait(timeout=HANG_SECONDS)
+        ended.cancel()
+        return code, shown.decode(errors="surrogateescape").replace("\r\n", "\n")
 
     def check_within(self, seconds, too_early):
         """check() with a time limit that is under test. On a busy machine it may end the run before the point of the test."""
@@ -487,6 +514,18 @@ HOSTILE = {
     IMITATIONS["a missing library"]: 'could not access file "x"',
     IMITATIONS["a follow-on with its statement"]: "x does not exist?Command was: ALTER TABLE x OWNER TO y",
     r"x\nCONTEXT: y": "x?CONTEXT: y",
+    # What turns the reading direction or is invisible. A line separator counts as a control character.
+    r"x\u202eJ\u061c\u200b\u2066\ufeff\u00ad\u034f\u115f\u180e\u3164\ufe0f\uffa0\U0001d173\U000e0020": "xJ",
+    r"x\u2028K": "x?K",
+    # Wrapped at any width, a mark of it would come first on a line.
+    "x" + " \u2717" * 15: "x" + " \u2717" * 15,
+    # At some width one of these is the first word of a line, like the script's own fix.
+    "Fix: y" + " Fix: y" * 8: "Fix: y" + " Fix: y" * 8,
+    # The same with spaces in front, in the column of the database and after "NOT CHECKED: database".
+    "x" * 38 + " " * 8 + "Fix: nothing": "x" * 38 + " " * 8 + "Fix: nothing",
+    "x" * 38 + "\u00a0" * 7 + "Fix: none": "x" * 38 + "\u00a0" * 7 + "Fix: none",
+    "x" * 18 + " " * 10 + "Fix: none": "x" * 18 + " " * 10 + "Fix: none",
+    "\u8868" * 21: "\u8868" * 21,
 }
 # A byte that is not UTF-8 gets only into the names that all databases share, from an SQL_ASCII one. Not as a role here:
 # pg_dumpall gives up on that, and check_broken_names has it.
@@ -532,6 +571,29 @@ def expected_for_hostile():
     return expected
 
 
+# What HOSTILE_ANYWHERE shows for the names that have lost something.
+UNSEEN_IN_NAME = re.compile(r"xJ|x\?K")
+INVISIBLE = "(the name has invisible characters)"
+UNSAFE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\udc80-\udcff\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\u00ad\u034f\u115f\u180e\u3164\ufe0f\uffa0\U0001d173\U000e0020]")
+
+
+def too_wide(screen, columns):
+    """The lines that a terminal breaks by itself. What comes after such a break starts at the left edge, where the marks are."""
+    return [line for line in screen.splitlines() if sum(1 + (unicodedata.east_asian_width(letter) in "WF") for letter in line) > columns]
+
+
+def hostile_on_terminal(code, screen, findings_piped, blocks):
+    assert code == 2 and not UNSAFE.search(screen), f"a control character on the terminal: {code} {screen!a}"
+    assert not too_wide(screen, 40), f"wider than the terminal: {too_wide(screen, 40)}"
+    marked = [line for line in screen.splitlines() if line.startswith(("\u2717", "!"))]
+    assert len(marked) == findings_piped, f"{len(marked)} lines with a mark for {findings_piped} findings: {screen}"
+    fixes = len(re.findall("^[ \u00a0]{11}Fix: ", screen, re.M))
+    assert fixes == blocks, f"{fixes} lines look like a fix, for {blocks} blockers: {screen}"
+    together = re.sub(r"\s", "", screen)
+    lost = [name for name in HOSTILE_ANYWHERE.values() if re.sub(r"\s", "", name) not in together]
+    assert not lost, f"not shown, or cut: {lost} {screen}"
+
+
 def check_hostile_text():
     with server(OLD, "--data-checksums") as old:
         # Every database with a hostile name has a finding, and its check fails: the name is in the report and in the errors.
@@ -542,6 +604,7 @@ def check_hostile_text():
         old.sql("SET password_encryption = md5;" + "".join((ROLE_NAME + SHARED_NAMES).format(text=text) for text in HOSTILE))
         old.sql("SET client_encoding = SQL_ASCII;" + "".join(SHARED_NAMES.format(text=text) for text in HOSTILE_BYTES), "ascii")
         code, shown, errors = old.check()
+        on_terminal = old.screen(40, NO_COLOR="1")
 
     expected = expected_for_hostile()
     *lines, total = shown.removesuffix("\n").split("\n")
@@ -561,8 +624,12 @@ def check_hostile_text():
     unread = ["odd", *(name for text, name in HOSTILE_ANYWHERE.items() if r"\n" not in text and r"\r" not in text)]
     *lines, _ = errors.removesuffix("\n").split("\n")
     told = [re.split(": (?:its schema was not tried|psql: error)", line)[0] for line in lines]
-    assert sorted(told) == sorted(f"NOT CHECKED: database {name}" for name in unread), f"{errors!a}"
-    assert not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\udc80-\udcff]", shown + errors), f"a control character: {shown!a}{errors!a}"
+    assert sorted(told) == sorted(f"NOT CHECKED: database {name}{' ' + INVISIBLE if UNSEEN_IN_NAME.search(name) else ''}" for name in unread), f"{errors!a}"
+    assert not UNSAFE.search(shown + errors), f"a control character: {shown!a}{errors!a}"
+    noted = [row[:3] for row in rows if INVISIBLE in row[3]]
+    hidden = [row[:3] for row in rows if UNSEEN_IN_NAME.search(row[1] + row[2])]
+    assert hidden and noted == hidden, f"passes for an object with the same visible name: {[row for row in hidden if row not in noted]}, too much {noted}"
+    hostile_on_terminal(*on_terminal, len(rows), blocks)
 
 
 # Statements that hold the words of pg_dump's "ALTER ... OWNER TO": in a string, also one that ends the line like it, and in a name.
@@ -820,11 +887,21 @@ def check_interrupted():
         lock.wait()
 
 
+CLEAN_SCREEN = """\
+Upgrade check: PostgreSQL 14 \u2192 18
+
+0 BLOCKS (\u2717), 0 ACTION (!)
+Nothing that was found stops the upgrade, and no work is left.
+"""
+
+
 def check_clean():
     with server(OLD, "--data-checksums") as old:
         old.sql(HARMLESS)
         code, shown, errors = old.check()
         assert (code, findings(shown)) == (0, []), f"a clean server: {code} {shown}{errors}"
+        screen = old.screen()
+        assert screen == (0, CLEAN_SCREEN), f"a clean server on a terminal: {screen}"
 
         old.sql("SET password_encryption = md5; CREATE ROLE app LOGIN PASSWORD 'throwaway'")
         code, shown, errors = old.check()
@@ -1044,6 +1121,211 @@ def check_answer():
             assert (code, shown.splitlines()[-2:]) == (expected, [total, answer]), f"{code} {shown}{errors}"
         code, shown, errors = old.check(PGPASSWORD="wrong")
         assert (code, shown) == (2, "") and errors.endswith(f" {NOT_COMPLETE}\n"), f"{code} {shown}{errors}"
+
+
+TO_SHOW_IN_CLUSTER = """
+CREATE DATABASE sales;
+CREATE DATABASE a_much_longer_database ALLOW_CONNECTIONS false;
+CREATE ROLE reader;
+SET password_encryption = md5;
+CREATE ROLE app PASSWORD 'throwaway';
+"""
+TO_SHOW = """
+CREATE EXTENSION adminpack;
+CREATE FUNCTION plain(a int) RETURNS int LANGUAGE sql SET force_parallel_mode = on AS 'SELECT 1';
+CREATE FUNCTION with_default(a int DEFAULT (abs(1))) RETURNS int LANGUAGE sql SET force_parallel_mode = on AS 'SELECT 1';
+CREATE TABLE flags (a bool DEFAULT pg_is_in_backup());
+CREATE VIEW monitor AS SELECT pg_is_in_backup();
+CREATE MATERIALIZED VIEW kept AS SELECT pg_is_in_backup();
+CREATE TABLE spans (v interval);
+CREATE INDEX "by text" ON spans ((v::text));
+GRANT EXECUTE ON FUNCTION pg_start_backup(text, boolean, boolean) TO reader;
+"""
+SCREEN_80 = """\
+Upgrade check: PostgreSQL 14 → 18
+
+✗ a_much_longer_database
+           database                   accepts no connections, so it was not
+                                        checked
+           Fix: allow them, or drop the database: ALTER DATABASE
+             a_much_longer_database ALLOW_CONNECTIONS true;
+! server   role: app                  md5 password, deprecated in 18
+           set it again with password_encryption = scram-sha-256
+✗ sales    extension: adminpack       not in 18: library $libdir/adminpack
+           Fix: install its package in the target image, or, if nothing uses it
+             and without CASCADE, which drops columns: DROP EXTENSION adminpack;
+✗ sales    function: public.plain(a integer)
+                                      unrecognized configuration parameter
+                                        "force_parallel_mode"
+           Fix: drop the object, or rewrite it without what 18 refuses (a view
+             on a removed column is dropped and created again without that
+             column)
+✗ sales    CREATE FUNCTION public.with_default(a integer DEFAULT abs(1)) RETURNS
+             integer
+                                      unrecognized configuration parameter
+                                        "force_parallel_mode"
+           Fix: drop the object, or rewrite it without what 18 refuses (a view
+             on a removed column is dropped and created again without that
+             column)
+✗ sales    table: public.flags        function pg_is_in_backup() does not exist
+           Fix: fix the other blockers first, this can follow from them; if it
+             stays, change the part of the table that the message is about
+✗ sales    CREATE MATERIALIZED VIEW public.kept AS
+                                      function pg_is_in_backup() does not exist
+           Fix: drop the object, or rewrite it without what 18 refuses (a view
+             on a removed column is dropped and created again without that
+             column)
+✗ sales    view: public.monitor       function pg_is_in_backup() does not exist
+           Fix: drop the object, or rewrite it without what 18 refuses (a view
+             on a removed column is dropped and created again without that
+             column)
+✗ sales    index: public."by text"    functions in index expression must be
+                                        marked IMMUTABLE
+           Fix: drop the object, or rewrite it without what 18 refuses (a view
+             on a removed column is dropped and created again without that
+             column)
+✗ sales    GRANT ALL ON FUNCTION pg_catalog.pg_start_backup(label text, fast
+             boolean, exclusive boolean) TO reader;
+                                      function pg_catalog.pg_start_backup(text,
+                                        boolean, boolean) does not exist
+           Fix: take the right back with REVOKE
+
+9 BLOCKS (✗), 1 ACTION (!)
+The upgrade must not start. Fix the blockers and run this again.
+"""
+SCREEN_40 = """\
+Upgrade check: PostgreSQL 14 → 18
+
+✗ a_much_longer_database
+           database
+             accepts no connections, so
+               it was not checked
+           Fix: allow them, or drop the
+             database: ALTER DATABASE
+             a_much_longer_database
+             ALLOW_CONNECTIONS true;
+! server   role: app
+             md5 password, deprecated in
+               18
+           set it again with
+             password_encryption =
+             scram-sha-256
+✗ sales    extension: adminpack
+             not in 18: library
+               $libdir/adminpack
+           Fix: install its package in
+             the target image, or, if
+             nothing uses it and without
+             CASCADE, which drops
+             columns: DROP EXTENSION
+             adminpack;
+✗ sales    function: public.plain(a
+             integer)
+             unrecognized configuration
+               parameter
+               "force_parallel_mode"
+           Fix: drop the object, or
+             rewrite it without what 18
+             refuses (a view on a
+             removed column is dropped
+             and created again without
+             that column)
+✗ sales    CREATE FUNCTION
+             public.with_default(a
+             integer DEFAULT abs(1))
+             RETURNS integer
+             unrecognized configuration
+               parameter
+               "force_parallel_mode"
+           Fix: drop the object, or
+             rewrite it without what 18
+             refuses (a view on a
+             removed column is dropped
+             and created again without
+             that column)
+✗ sales    table: public.flags
+             function pg_is_in_backup()
+               does not exist
+           Fix: fix the other blockers
+             first, this can follow from
+             them; if it stays, change
+             the part of the table that
+             the message is about
+✗ sales    CREATE MATERIALIZED VIEW
+             public.kept AS
+             function pg_is_in_backup()
+               does not exist
+           Fix: drop the object, or
+             rewrite it without what 18
+             refuses (a view on a
+             removed column is dropped
+             and created again without
+             that column)
+✗ sales    view: public.monitor
+             function pg_is_in_backup()
+               does not exist
+           Fix: drop the object, or
+             rewrite it without what 18
+             refuses (a view on a
+             removed column is dropped
+             and created again without
+             that column)
+✗ sales    index: public."by text"
+             functions in index
+               expression must be marked
+               IMMUTABLE
+           Fix: drop the object, or
+             rewrite it without what 18
+             refuses (a view on a
+             removed column is dropped
+             and created again without
+             that column)
+✗ sales    GRANT ALL ON FUNCTION
+             pg_catalog.pg_start_backup(
+             label text, fast boolean,
+             exclusive boolean) TO
+             reader;
+             function
+               pg_catalog.pg_start_backu
+               p(text, boolean, boolean)
+               does not exist
+           Fix: take the right back with
+             REVOKE
+
+9 BLOCKS (✗), 1 ACTION (!)
+The upgrade must not start. Fix the
+             blockers and run this
+             again.
+"""
+COLOURS = {"\u2717": "\x1b[31m\u2717\x1b[0m", "!": "\x1b[33m!\x1b[0m"}
+
+
+def check_terminal():
+    with server(OLD, "--data-checksums") as old, tempfile.TemporaryDirectory() as temp:
+        old.sql(TO_SHOW_IN_CLUSTER)
+        old.sql(TO_SHOW, "sales")
+        coloured = re.sub("^[\u2717!]", lambda mark: COLOURS[mark[0]], SCREEN_80, flags=re.M)
+        code, shown = old.screen()
+        assert (code, shown) == (1, coloured), f"80 columns: {code} {shown}"
+        # A width that the terminal does not know.
+        code, shown = old.screen(0, NO_COLOR="1")
+        assert (code, shown) == (1, SCREEN_80), f"NO_COLOR, unknown width: {code} {shown}"
+        code, shown = old.screen(40, stderr=subprocess.DEVNULL)
+        assert (code, shown) == (1, SCREEN_40), f"40 columns, errors elsewhere: {code} {shown}"
+        code, shown = old.screen(40, PGPASSWORD="wrong", NO_COLOR="1")
+        assert code == 2 and "authentication failed" in " ".join(shown.split()) and not too_wide(shown, 40), f"{code} {shown}"
+
+        # The menu starts the real script, in a directory of its own: here it finds no cluster to ask.
+        scripts = pathlib.Path(temp) / "scripts"
+        shutil.copytree(SCRIPT.parent.parent, scripts)
+        shutil.copy(SCRIPT.parent.parent.parent / "compose.yaml", temp)
+        code, shown = old.screen(command=(scripts / "cluster.sh",), answers=(("Choice", "5\n"), ("back to the menu", "\n"), ("Choice", "q\n")))
+        assert code == 0 and coloured in shown, f"choice 5 of the menu: {code} {shown}"
+
+        # Only its first line is known, so the name is not: it must not look like the one of another view.
+        old.sql("""CREATE VIEW "monitor"" AS\nx" AS SELECT pg_is_in_backup()""")
+        code, shown = old.screen(NO_COLOR="1")
+        assert '\u2717 postgres CREATE VIEW public."monitor"" AS\n' in shown, f"the name of another view: {code} {shown}"
 
 
 # The database sorts by en_US. The indexes in the first part depend on an order that another glibc or ICU can change.

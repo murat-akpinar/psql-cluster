@@ -40,4 +40,4 @@ Bookmarks, read in every session: one line per directory, no file or function li
 | Bütün izleme denetimlerinin şu anki sonucu, grup başına bir satır | `docker/monitor.py check` |
 | Son yedek gerçekten açılıyor mu | `docker/drill.py now` |
 | Onay sorar: önceden yazılanı atar, yalnızca `y` kabul eder, `--yes`'e uyar | `scripts/confirm.sh` |
-| Bir komutun çıktısını kontrol karakterlerinden arındırır, çıkış kodunu korur | `scripts/cleaned.sh` |
+| Bir komutun çıktısını kontrol karakterlerinden arındırır, çıkış kodunu korur; görünmeyen ve yazı yönünü çeviren karakterlerin `sed` ifadesi (`unseen`) | `scripts/cleaned.sh` |

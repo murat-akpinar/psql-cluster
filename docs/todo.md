@@ -644,7 +644,7 @@ Rules:
   - Acceptance: with a `TIMEFORMAT` without `user` the failure shows the whole errors
   - Acceptance: if the text then shows a cause in `check-upgrade.sh`, that is fixed too, red first
 
-- [ ] On a terminal the upgrade check is a readable list
+- [x] On a terminal the upgrade check is a readable list
   - Why: the user confirmed this layout (the real text is English): one line with mark, database, object and short reason, and below it what to do
     `✗ sales    extension: adminpack       not in 18: library $libdir/adminpack`
     `           Fix: if nothing uses it: DROP EXTENSION adminpack;`
@@ -770,6 +770,16 @@ Rules:
   - Acceptance: both menus still fit 24 lines and 80 columns
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
   - Acceptance: `README.md`, `README_TR.md` and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` name the choice; the marker is in `docs/MAP.md`
+
+- [ ] The upgrade check says when a name has bytes that are not UTF-8
+  - Why: in an SQL_ASCII database a name can have any bytes, such as `müşteri` in LATIN1. They are lost before the script gets the name, so the transaction `p\xffay` is shown as `pay`, and the fix would end another one. Found by the security review of the terminal layout; older than that box
+  - Uses: `cluster_sql`, `database_sql`, `collation_sql`, `UNSEEN_NOTE`, `show_row` of `scripts/update/check-upgrade.sh`; `HOSTILE_BYTES`, `UNSEEN_IN_NAME`, `check_broken_names` of the tests
+  - Produces: the note `(the name has invisible characters)` also for such a name
+  - Run: sonnet/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: prepared transactions `pay` and `p\xffay`, and a role and a database with such a name, give lines without a note. Then only the ones with the byte have it. The server has to tell, psql drops the byte
+  - Acceptance: the piped output of all other lines is byte for byte as before this box
+  - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
 
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium
