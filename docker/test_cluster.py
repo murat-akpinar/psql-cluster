@@ -31,7 +31,7 @@ from unittest import mock
 
 import drill
 import monitor
-from cluster import DAY, backup_is_fresh, backup_loop, due, main, pool_target, problems
+from cluster import DAY, backup_is_fresh, due, main, pool_target, problems
 
 OK = {"members": [
     {"name": "node1", "role": "leader", "state": "running"},
@@ -340,8 +340,9 @@ EMPTY_REPOSITORY = [{"backup": [], "db": [], "status": {"code": 1, "message": "m
 NEW_CLUSTER = (FIRST_SEGMENT, f"archive_status/{FIRST_SEGMENT}.ready")
 
 
-def backup_loop_turn(psql, pgbackrest="exit 0", info=EMPTY_REPOSITORY, pg_wal=NEW_CLUSTER, turns=1):
-    """Turns of the backup loop with fake tools: seconds until the next turn, the pgbackrest calls and the log."""
+def backup_loop_turn(psql, pgbackrest="exit 0", info=EMPTY_REPOSITORY, pg_wal=NEW_CLUSTER, turns=1, command="backup-loop"):
+    """Turns of the backup loop with fake tools: seconds until the next turn, the pgbackrest calls and the log.
+    With backup-now its exit code comes first."""
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         (root / "data/pg_wal/archive_status").mkdir(parents=True)
@@ -362,11 +363,12 @@ case "$*" in *info) cat {root}/info ;; *) {pgbackrest} ;; esac
         with mock.patch.dict(os.environ, env), \
                 mock.patch("cluster.time", mock.Mock(time=lambda: NOW, sleep=sleep)), \
                 contextlib.redirect_stderr(io.StringIO()) as shown:
+            code = 0
             try:
-                backup_loop()
-            except SystemExit:
-                pass
-        return sleep.call_args.args[0], (root / "calls").read_text(), shown.getvalue()
+                main(command)
+            except SystemExit as stop:
+                code = stop.code
+        return sleep.call_args.args[0] if sleep.called else code, (root / "calls").read_text(), shown.getvalue()
 
 
 def check_backup_loop():
@@ -375,6 +377,11 @@ def check_backup_loop():
     assert "backup" not in calls
     log = backup_loop_turn("printf 'a\\033[2J\\nb%0999d' 0 >&2; exit 2")[2]
     assert "\x1b" not in log and len(log.splitlines()) == 1 and len(log) < 800, f"not cleaned: {log!r}"
+    # Real: with text=True it still carries bytes.
+    hangs = subprocess.TimeoutExpired("psql", 60, stderr=b"no\x1b[2J server")
+    with mock.patch("cluster.subprocess.run", side_effect=hangs):
+        pause, _, log = backup_loop_turn("")
+    assert pause == 60 and "no [2J server" in log, f"a psql that hangs ended the loop: {pause} {log!r}"
     pause, calls, _ = backup_loop_turn("echo t")
     assert pause == 60 and "backup" not in calls, "a replica took a backup"
     pause, calls, _ = backup_loop_turn("echo f")
@@ -429,6 +436,11 @@ def check_expire_after_backup():
     assert "expire" in calls[taken:], f"the old backup stays until the next one is due: {calls}"
     calls = backup_loop_turn("echo f", info=repository(("1F", 0.5, False)), turns=3)[1].splitlines()
     assert calls.count("expire") == 1, f"expire runs in every turn: {calls}"
+    by_hand = another_backup(("1F", 0.5, False), ("1F_1D", 0, False))
+    second_turn = f'echo >> "$0.turns"; [ "$(wc -l < "$0.turns")" != 2 ] || {by_hand}; echo f'
+    calls = backup_loop_turn(second_turn, info=repository(("1F", 0.5, False)), turns=4)[1].splitlines()
+    assert [call for call in calls if call != calls[0]] == ["expire", "expire"], \
+        f"with a backup by hand every day none is ever scheduled, and nothing was removed after it: {calls}"
 
 
 def check_unmounted_repository():
@@ -455,6 +467,37 @@ def check_unmounted_repository():
     calls = backup_loop_turn("echo f", info=mounted, pg_wal=archived)[1]
     assert calls.splitlines()[-1] == "--type=full backup", "no backup after the repository came back"
     assert "stanza-create" not in calls, "the disk can be unmounted after the check, so an existing stanza is left alone"
+
+
+def another_backup(*after):
+    """Shell command for the fake tools: from now on the repository has these backups."""
+    return f"""echo '{json.dumps(repository(*after))}' > "$(dirname "$0")/info\""""
+
+
+def backup_now(*taken, psql="echo f", pgbackrest=None, damaged=False):
+    """Exit code of backup-now and its pgbackrest calls other than info."""
+    pgbackrest = pgbackrest or f'case "$*" in *backup) {another_backup(*taken, ("9F", 0, damaged))} ;; esac'
+    code, calls, _ = backup_loop_turn(psql, pgbackrest, repository(*taken), command="backup-now")
+    return code, [call for call in calls.splitlines() if not call.endswith("info")]
+
+
+def check_backup_now():
+    for taken, kind in (([("1F", 0.1, False)], "diff"), ([("1F", 3, False), ("1F_1D", 0.1, False)], "diff"),
+                        ([("1F", 3, False), ("1F_1D", 0.1, True)], "diff"), ([("1F", 8, False), ("1F_1D", 0.1, False)], "full"),
+                        ([("1F", 3, False), ("2F", 0.1, True)], "full"), ([], "full")):
+        assert backup_now(*taken) == (0, ["check", f"--type={kind} backup"]), f"{taken}: {backup_now(*taken)}"
+    code, calls = backup_now(("1F", 3, False), psql="echo t")
+    assert "not the primary" in str(code) and calls == [], f"a replica: {code} {calls}"
+    code, calls = backup_now(("1F", 3, False), psql="printf 'no\\033[2J server' >&2; exit 2")
+    assert "no [2J server" in str(code) and calls == [], f"PostgreSQL is down: {code!r} {calls}"
+    code, calls, _ = backup_loop_turn("echo f", pg_wal=(FIRST_SEGMENT, f"archive_status/{FIRST_SEGMENT}.done"), command="backup-now")
+    assert "BACKUP_DIR" in str(code) and "backup" not in calls and "stanza-create" not in calls, f"not mounted: {code} {calls}"
+    for exit_code, text in ((50, "another"), (1, "exit status 1")):
+        code, _ = backup_now(("1F", 3, False), pgbackrest=f'case "$*" in *backup) exit {exit_code} ;; esac')
+        assert text in str(code), f"pgbackrest ended with {exit_code}: {code}"
+    # pgBackRest only warns about damaged pages and exits 0.
+    code, calls = backup_now(("1F", 3, False), damaged=True)
+    assert "damaged" in str(code) and calls[-1] == "--type=diff backup", f"a damaged backup passed for a good one: {code} {calls}"
 
 
 # Timeline 2 ended inside segment 0D, timeline 3 exactly where segment 10 begins.
@@ -738,6 +781,8 @@ def check_abandoned_timeline():
         "the abandoned full backup counted as this week's"
     assert restored_run(("full", 3, 2, "0/B000100", False), left, command="backup-loop") == ["--type=full backup"], \
         "a diff would build on the abandoned full backup, which may be damaged"
+    assert restored_run(("full", 3, 2, "0/B000100", False), left, ("diff", 0.1, 4, "1/11000100", False), command="backup-now") == \
+        ["--type=full backup"], "a diff by hand would build on the abandoned full backup"
     weeks = [("full", 27, 2, "0/B000100", False), *(("full", age, 2, "0/E000100", False) for age in (20, 13, 6))]
     assert restored_run(*weeks, ("full", 0.1, 4, "1/11000100", False), command="backup-loop", calls="expire") == \
         ["--repo1-retention-full=7 expire"], "the abandoned backups pushed out the one the restore came from"
@@ -883,8 +928,9 @@ main\tnode3\t127.0.0.13\tLeader\trunning\t38
 # What docker compose 5.5.1 prints for service, state, health and the label of a container made by "compose run".
 MENU_CONTAINERS = "db|running|healthy|False\netcd|running|healthy|False\n"
 # The questions of the status frame and of the full check are answered here and kept out of the calls.
+# Without -T the input is the terminal, which has no end.
 MENU_DOCKER = """#!/bin/sh
-cat > /dev/null
+case "$*" in "compose exec drill"*) ;; *) cat > /dev/null ;; esac
 case "$*" in
   *NODE_NAME*) printf '%s' "$FRAME"; exit "$FRAME_CODE" ;;
   "compose config --services") printf '%s' "$SERVICES"; exit ;;
@@ -1102,6 +1148,26 @@ def check_menu_details():
         began = time.monotonic()
         code, shown, _ = menu([("Choice", "h\n"), ("Choice", f"{choice}\n"), ("one line", "\x03")], STATUS="one line\n", SLOW="6")
         assert code and time.monotonic() - began < 4, f"Ctrl-C waits for choice {choice}: {code} {shown!r}"
+
+
+def check_menu_backup_and_drill():
+    for choice, call, warnings in (("5", "backup cluster.py backup-now", ("Ctrl-C", "update")),
+                                   ("6", "drill drill.py now", ("1 GB", "asynchronous"))):
+        for answer in ("", "n\nb\nq\n", "\nb\nq\n", "yes\nb\nq\n"):
+            code, shown, calls = menu(f"h\n{choice}\n{answer}")
+            assert (code, calls) == (0, []), f"choice {choice} ran {calls} without a yes: {shown}"
+            assert all(text in shown for text in warnings), f"choice {choice} does not say what it costs: {shown}"
+        for exit_code, result in ((0, "✓ Done"), (7, "exit code 7")):
+            code, shown, calls = menu(f"h\n{choice}\ny\nb\nq\n", exit_code=exit_code)
+            assert (code, calls) == (0, [f"docker compose exec -T {call}"]) and result in shown, f"{code} {calls} {shown}"
+    _, shown, _ = menu("h\n5\ny\nb\nq\n", STATUS="ş no\x1b[2Jde1\n")
+    assert "ş no[2Jde1\n" in shown and "\x1b" not in shown, f"the backup lets an escape sequence through: {shown!r}"
+    steps = [("[y/N]", "y\n"), ("Enter", "\n"), ("Choice", "b\n"), ("Choice", "q\n")]
+    code, shown, calls = menu([("Choice", "h\n"), ("Choice", "6\n"), *steps])
+    assert (code, calls) == (0, ["docker compose exec drill drill.py now"]), \
+        f"without a terminal in the container Ctrl-C does not reach the drill: {code} {calls} {shown!r}"
+    code, shown, calls = menu([("Choice", "h\n"), ("Choice", "5\n"), *steps])
+    assert (code, calls) == (0, ["docker compose exec -T backup cluster.py backup-now"]), f"{code} {calls} {shown!r}"
 
 
 def check_menu_health_terminal():
@@ -2411,6 +2477,7 @@ check_backup_loop()
 check_damaged_full()
 check_expire_after_backup()
 check_unmounted_repository()
+check_backup_now()
 check_archive_command()
 check_replica_archive()
 check_one_sender()
@@ -2427,6 +2494,7 @@ check_menu_frame()
 check_menu_terminal()
 check_menu_health()
 check_menu_details()
+check_menu_backup_and_drill()
 check_menu_health_terminal()
 check_update_node()
 check_update_typed_early()

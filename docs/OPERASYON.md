@@ -685,9 +685,21 @@ docker compose exec backup pgbackrest info
 docker compose exec backup cluster.py backup-check
 ```
 
+**Hemen yedek al** (riskli bir işten önce): primary'nin düğümünde `scripts/cluster.sh` → `h` → `5`. Menüsüz:
+
+```bash
+docker compose exec -T backup cluster.py backup-now < /dev/null; echo "çıkış: $?"
+```
+
+- Fark yedeği alır. Tam yedeğin süresi dolduysa ya da son tam yedek bozuksa veya terk edilmiş bir zaman çizgisindeyse tam yedek alır. Replikada yedek almaz, hata verir.
+- Ctrl-C yedeği durdurmaz, konteynerde sürer; bittiğini `4` gösterir. Bitene kadar bu düğümü güncelleme: konteyner yenilenince yedek yarıda kalır.
+- O sırada başka bir yedek sürüyorsa yenisi alınmaz, süren yedek etkilenmez.
+- Yedek bozuk sayfa içeriyorsa hata verir: [Yedek bozuk sayfa içeriyor](#yedek-bozuk-sayfa-içeriyor).
+- Eski yedekleri kendisi silmez; `backup` servisi yeni yedeği görünce saklama süresini uygular.
+
 ### Geri yükleme tatbikatı
 
-`drill` servisi ayda bir, asenkron replikada (`patronictl list`'te `Replica`), son yedeği ayrı bir volume'a geri yükler, açar, `pg_amcheck` ile denetler ve siler. Çalışan kümeye ve depoya yazmaz. Elle, herhangi bir düğümde:
+`drill` servisi ayda bir, asenkron replikada (`patronictl list`'te `Replica`), son yedeği ayrı bir volume'a geri yükler, açar, `pg_amcheck` ile denetler ve siler. Çalışan kümeye ve depoya yazmaz. Elle, herhangi bir düğümde (en iyisi asenkron replika) `scripts/cluster.sh` → `h` → `6`. Menüsüz:
 
 ```bash
 docker compose exec drill drill.py now; echo "çıkış: $?"    # 0: yedek açıldı ve temiz
@@ -789,7 +801,7 @@ Lab'da depo bir düğümden tamamen silindi, küme yalnızca snapshot ve `.env` 
 - Bozuk tam yedek ertesi gün yeniden alınır. Eski temiz tam yedekler ve WAL'ları bu sürede silinmez; bozuk tam yedekler ise yenisi alınınca silinir (en eski yedek olan ya da üzerinde temiz fark yedeği duran kalır).
 - Son temiz yedek 30 saati geçince `backup-check` hata verir ve `update-node.sh` durur.
 - Bozuk tam yedeğe dayanan fark yedeği de bozuk sayılabilir; pgBackRest bunu log'a yazmaz, yalnızca `info` gösterir.
-- Eski yedekleri `backup` servisi, yedek denemesinden 10 dakika sonra siler; son tam yedek bozukken hiçbir temiz yedek silinmez. Bu sürede `pgbackrest expire`'ı elle çalıştırma: bozukları da sayar ve temiz tam yedekleri siler.
+- Eski yedekleri `backup` servisi, kendi yedek denemesinden 10 dakika, elle alınan yedekten yaklaşık bir dakika sonra siler; son tam yedek bozukken hiçbir temiz yedek silinmez. Bu sürede `pgbackrest expire`'ı elle çalıştırma: bozukları da sayar ve temiz tam yedekleri siler.
 
 Yeniden denemek sayfayı onarmaz. Hangi tablo olduğunu, log'daki yolun son iki sayısıyla (`base/<veritabanı>/<dosya>`) bul:
 

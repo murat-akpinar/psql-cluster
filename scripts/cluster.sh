@@ -179,6 +179,21 @@ backups() {
   cleaned ask 60 backup pgbackrest info
 }
 
+# No time limit: a full backup can take hours. A cut output would end in a failure while the backup goes on.
+backup_now() {
+  local output_limit=200000
+  cleaned docker compose exec -T backup cluster.py backup-now < /dev/null
+}
+
+# drill.py cleans its output itself. Only with a terminal in the container does Ctrl-C reach it: it then deletes the copy.
+drill_now() {
+  if [ "$terminal" = yes ]; then
+    docker compose exec drill drill.py now
+  else
+    docker compose exec -T drill drill.py now < /dev/null
+  fi
+}
+
 # no_answer EXIT_CODE OUTPUT
 # An update is the cure for two causes only.
 no_answer() {
@@ -246,6 +261,8 @@ health_menu() {
     choice 2 "Containers and logs" "the last 10 lines of each service"
     choice 3 "Connections and replication lag" "per database and role"
     choice 4 "Backups" "can take 60 seconds"
+    choice 5 "Take a backup now" "the primary's node; can take hours"
+    choice 6 "Restore drill" "proves that the last backup opens"
     choice 7 "Send a test alert" "to NTFY_URL"
     choice b "Back" ""
     read -r -p "${bold}Choice ›$reset " choice || { echo; exit 0; }
@@ -254,6 +271,14 @@ health_menu() {
       2) run logs ;;
       3) run connections ;;
       4) run backups ;;
+      5)
+        echo "A full backup when one is due or the last one is damaged, otherwise only what changed since the last full one."
+        echo "Ctrl-C does not stop it: the backup goes on in the container. Do not update this node before it has finished."
+        if confirm "Take a backup now?"; then run backup_now; fi ;;
+      6)
+        echo "Restores the last backup on this node, checks it and deletes the copy. The cluster is not touched."
+        echo "It needs room for a copy of the data + 1 GB and loads the disk: best on the asynchronous replica. Ctrl-C ends it."
+        if confirm "Run the drill now?"; then run drill_now; fi ;;
       7) run test_alert ;;
       b) return ;;
       *) echo "There is no such choice." >&2 ;;

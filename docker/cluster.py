@@ -6,6 +6,7 @@
   role          role of this node
   sync-standby  name of the synchronous standby
   backup-loop   take backups while this node is the primary
+  backup-now    take one backup now, on the primary only
   backup-check  exit 0 when the last good backup is recent and no WAL after it is lost
   restore       fill the empty data directory of a new cluster from the repository, up to RESTORE_TO
   archive       archive_command: run the given command on a WAL file; on a replica wait until the primary has sent it
@@ -45,6 +46,8 @@ MOMENT = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?[+-]\d\d(:\d\d)?")
 BACKUP_LABEL = re.compile(r"\d{8}-\d{6}F(_\d{8}-\d{6}[DI])?")
 # pgBackRest: the archive already has this file with a different checksum.
 ARCHIVED_DIFFERENTLY = 45
+# pgBackRest: another process holds the lock.
+LOCKED = 50
 # pgBackRest: status of a repository that "info" could not read.
 REPOSITORY_ERROR = 99
 # Seconds a replica gives the primary to archive a new segment. There is no wait for older ones: after an outage
@@ -384,22 +387,51 @@ def primary_turn(info, reported, expire_next):
     return next_backup(info, known), report_gap(known, reported), expire_next
 
 
+def failure(error):
+    """An error as one line, with what the failed program said."""
+    said = getattr(error, "stderr", None) or ""
+    # After a timeout these are bytes, whatever was asked for.
+    return f"backup: {error} {clean(said.decode(errors='replace') if isinstance(said, bytes) else said)}".strip()
+
+
+def backup_now():
+    """Removes nothing: backup_loop does that once it sees the new backup."""
+    try:
+        if not is_primary():
+            sys.exit("backup: this node is not the primary, and only the primary takes backups. Nothing was done")
+        info = backup_info()
+        known = without_abandoned(info) or info
+        full = newest(full_backups(info))
+        # A diff would build on the newest full backup, also on a damaged or an abandoned one.
+        sound = full in backups(known) and not full.get("error")
+        take_backup("diff" if sound and next_backup(info, known) != "full" else "full", info)
+        if newest(backups(backup_info())).get("error"):
+            sys.exit("backup: taken, but it contains damaged pages and does not count as a good one: docs/OPERASYON.md")
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        if getattr(error, "returncode", None) == LOCKED:
+            sys.exit("backup: another backup or clean-up is running on this node and goes on. No new backup was taken")
+        sys.exit(failure(error))
+
+
 def backup_loop():
     # Runs on every node; only the primary acts, so a failover needs no reconfiguration.
     reported = None
     # Not part of take_backup: a full disk makes that fail, and removing old backups is the cure.
     expire_next = True
+    latest = None
     while True:
         kind = None
         try:
             if is_primary():
                 info = backup_info()
+                # Also after a backup by hand: with one every day none would ever be due here.
+                expire_next = expire_next or newest(backups(info)) != latest
+                latest = newest(backups(info))
                 kind, reported, expire_next = primary_turn(info, reported, expire_next)
             if kind:
                 take_backup(kind, info)
         except (OSError, subprocess.SubprocessError, ValueError) as error:
-            detail = clean(getattr(error, "stderr", None) or "")
-            print(f"backup: {error} {detail}".strip(), file=sys.stderr, flush=True)
+            print(failure(error), file=sys.stderr, flush=True)
         expire_next = expire_next or bool(kind)
         # Only a backup is worth a long wait after an error. On a new cluster PostgreSQL is not up yet,
         # and WAL archiving fails until the first turn that finds it creates the stanza.
@@ -543,6 +575,8 @@ def main(command, *arguments):
         print(next(m["name"] for m in api("/cluster")["members"] if m["role"] == "sync_standby"))
     elif command == "backup-loop":
         backup_loop()
+    elif command == "backup-now":
+        backup_now()
     elif command == "backup-check":
         problem = backup_problem()
         if problem:

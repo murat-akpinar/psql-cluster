@@ -444,7 +444,7 @@ Rules:
   - Acceptance: in the lab no secret value of `.env` is in the saved output of 2 to 4 → each is searched for, only the count is printed
   - Acceptance: `README.md`, `README_TR.md`, and "Log ve sorgu istatistikleri" and "Yedek" of `docs/OPERASYON.md` name the choices
 
-- [ ] "Health and backup" takes a backup and runs a restore drill
+- [x] "Health and backup" takes a backup and runs a restore drill
   - Why: before risky work a fresh backup is wanted now, and a repaired one has to be proven without waiting a month
   - Uses: `health_menu`, `cleaned`, `confirm`, `run`, `terminal`; `cluster.py`: `is_primary()`, `backup_info()`, `without_abandoned(info)`, `next_backup(info, ours)`, `full_backups(info)`, `newest(taken)`, `take_backup(kind, info)`, `clean(text)`; `drill.py now`; `repository()` and the fake tools of `backup_loop_turn()` in the tests
   - Produces: `cluster.py backup-now`: one backup now, on the primary only; choices 5 and 6 of `health_menu`; image tag `psql-cluster:18.7-21`
@@ -452,7 +452,7 @@ Rules:
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: red first: `cluster.py backup-now` ends with the usage text, and 5 and 6 are unknown choices
   - Acceptance: 5 asks, then runs `cluster.py backup-now` in the container `backup`, through `cleaned`. On a replica it refuses and calls no `pgbackrest backup`
-  - Acceptance: the type is diff. It is full when `next_backup` says so or the newest full backup is damaged. An unmounted repository is refused as in `backup-loop`; nothing is expired by hand, the next scheduled backup does that
+  - Acceptance: the type is diff. It is full when `next_backup` says so or the newest full backup is damaged. An unmounted repository is refused as in `backup-loop`; it expires nothing itself, `backup-loop` does that once it sees the new backup
   - Acceptance: in the lab a second `backup-now` during the first, and one during a backup of `backup-loop`, end non-zero with a clear message, and the first backup finishes. They should share pgBackRest's lock in the `/tmp` of the container `backup` (confirm)
   - Acceptance: the question of 5 says that Ctrl-C leaves the backup running, and that this node must not be updated meanwhile
   - Acceptance: 6 asks and names the cost (a copy of the data + 1 GB, disk load, best on the asynchronous replica), then runs `drill.py now`. On a terminal it runs without `-T`: in the lab Ctrl-C ends the drill and leaves no copy. Without a terminal it runs with `-T < /dev/null`
