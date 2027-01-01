@@ -62,6 +62,7 @@
 - Keep a name with an invalid byte from carrying a control sequence to the terminal
 - Let create-app.sql run again while the application holds a temporary table
 - Keep the heartbeat address of the snapshots out of the process list
+- Do not take an answer typed before the question
 
 ### Maintenance
 

@@ -552,7 +552,7 @@ CREATE TABLE sehir (ad text COLLATE "tr-x-icu");       -- ya da sütunun kendisi
 2. `docker/Dockerfile`'da sürümü, `compose.yaml`'da imaj etiketini değiştir (`18.8-1`), commit et, üç makineye al.
 3. Replikalarda sırayla, en son primary'de: `scripts/update-node.sh`. Lab'da başına `COMPOSE_ENV_FILES=…` gelir.
 
-Betik; küme sağlıklı değilse, etcd'nin oy kullanan üç üyesi yoksa ya da son yedek 30 saatten eskiyse imajı derlemeden, hiçbir şeye dokunmadan durur. Sonra düğümün adını ve rolünü yazıp onay ister; `--yes` soruyu atlar. Primary'yi önce senkron replikaya devreder. HAProxy ve PgBouncer bir dakikada sağlıklı olmazsa durur. `monitor` bir dakikada ayakta kalamazsa da durur (`.env`'de hatalı `NTFY_URL` gibi); ntfy'ye ulaşılamaması güncellemeyi durdurmaz.
+Betik; küme sağlıklı değilse, etcd'nin oy kullanan üç üyesi yoksa ya da son yedek 30 saatten eskiyse imajı derlemeden, hiçbir şeye dokunmadan durur. Sonra düğümün adını ve rolünü yazıp onay ister; `--yes` soruyu atlar. Sorudan önce terminalde yazılan sayılmaz; uzaktan çalıştırırken bunun için `ssh -t` kullan, yoksa girdi terminal değildir. Primary'yi önce senkron replikaya devreder. HAProxy ve PgBouncer bir dakikada sağlıklı olmazsa durur. `monitor` bir dakikada ayakta kalamazsa da durur (`.env`'de hatalı `NTFY_URL` gibi); ntfy'ye ulaşılamaması güncellemeyi durdurmaz.
 
 - Bir etcd üyesi eksikse: "Ölen makineyi değiştirmek", "Bir makine öldü".
 - **Etiketi artırmadan derleme.** Aynı etiketle derlenen imaj eskisinin yerine geçer, geri dönecek imaj kalmaz. Yalnızca `.env` ya da `compose.yaml` ayarı değiştiyse `--no-build` ver.

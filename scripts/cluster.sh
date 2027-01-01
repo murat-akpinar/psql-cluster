@@ -2,6 +2,8 @@
 # A menu for the scripts in this directory. It starts them unchanged, and asks first where a script writes without asking.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/drop-typed.sh
+. scripts/drop-typed.sh
 
 blue="" bold="" dim="" red="" green="" reset=""
 if [ -t 1 ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -99,6 +101,7 @@ run() {
 
 confirm() {
   local answer=""
+  drop_typed
   read -r -p "$1 [y/N] " answer || true
   [ "$answer" = y ] || { echo "Nothing was done."; return 1; }
 }
@@ -109,7 +112,7 @@ secrets_question="Create what is missing of .env and certs/ for the addresses in
 pause() {
   [ "$terminal" = yes ] || return 0
   # Enter pressed while the script was running would clear its result unread.
-  while read -r -s -t 0.05 -n 1000 _; do :; done
+  drop_typed
   read -r -p "${dim}Enter: back to the menu$reset" || { echo; exit 0; }
   printf '\e[H\e[2J'
   if logo_fits; then logo; fi

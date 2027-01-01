@@ -6,6 +6,8 @@ set -euo pipefail
 # A core dump would hold the passwords.
 ulimit -c 0
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/drop-typed.sh
+. scripts/drop-typed.sh
 
 NAME=failover_check
 STOP=/tmp/$NAME.stop
@@ -39,6 +41,7 @@ ok() { echo "ok    $*"; }
 confirm() {
   local answer=""
   [ "$assume_yes" = no ] || return 0
+  drop_typed
   read -r -p "$1 [y/N] " answer || true
   [ "$answer" = y ]
 }

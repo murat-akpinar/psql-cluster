@@ -117,7 +117,8 @@ def check_no_core_dump():
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             (root / "scripts").mkdir()
-            shutil.copy(source / "scripts" / name, root / "scripts")
+            for needed in (name, "drop-typed.sh"):
+                shutil.copy(source / "scripts" / needed, root / "scripts")
             shutil.copy(source / ".env.example", root)
             executable(root / "docker", f'#!/bin/sh\nulimit -Hc >> {root}/limit\n')
             subprocess.run([root / "scripts" / name], env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"}, cwd=root,
@@ -890,14 +891,14 @@ exit "$EXIT_CODE"
 """
 
 
-def in_terminal(command, typed, env):
+def in_terminal(command, typed, env, arguments=()):
     """Exit code and output of a command on a terminal of 24 lines. Each (text, answer) waits for the text first."""
     child, terminal = pty.fork()
     if child == 0:
         os.chdir("/")
         # A job in the background starts with Ctrl-C ignored, and would hand that on.
         signal.signal(signal.SIGINT, signal.SIG_DFL)
-        os.execve(command, [command], env)
+        os.execve(command, [command, *arguments], env)
     fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     shown = ""
     seen = 0
@@ -910,7 +911,7 @@ def in_terminal(command, typed, env):
                 try:
                     shown += os.read(terminal, 65536).decode(errors="replace")
                 except OSError:
-                    assert text is None, f"the menu ended before {text!r}: {shown[seen:]!r}"
+                    assert text is None, f"it ended before {text!r}: {shown[seen:]!r}"
                     break
             seen = len(shown)
             os.write(terminal, answer.encode()) if answer else None
@@ -926,7 +927,8 @@ def menu(typed, exit_code=0, env_file=True, frame="node1\n" + MENU_MEMBERS, fram
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         (root / "scripts/update").mkdir(parents=True)
-        shutil.copy(source / "scripts/cluster.sh", root / "scripts")
+        for name in ("cluster.sh", "drop-typed.sh"):
+            shutil.copy(source / "scripts" / name, root / "scripts")
         if env_file:
             (root / ".env").touch()
         calls = root / "calls"
@@ -999,6 +1001,10 @@ def check_menu_terminal():
     # Enter pressed while the script still runs must not send its result away unread.
     code, shown, _ = menu([("Choice", "3\n"), ("", "y\n\n\n"), ("Enter", "was read\n"), ("Choice", "q\n")])
     assert code == 0 and -1 < shown.find("was read") < shown.index(clear), f"an early Enter cleared the result: {shown!r}"
+    code, shown, calls = menu([("Choice", "4\ny\n"), ("[y/N]", "n\n"), ("Enter", "\n"), ("Choice", "q\n")])
+    assert code == 0 and calls == [], f"a y typed before the question ran {calls}: {shown!r}"
+    code, shown, calls = menu([("Choice", "4\n"), ("[y/N]", "y\n"), ("", "y\n"), ("Enter", "\n"), ("Choice", "q\n")])
+    assert code == 0 and calls == ["init-secrets.sh [y]"], f"a y typed at the question ran {calls}: {shown!r}"
     code, shown, _ = menu([("Choice", "q\n")], NO_COLOR="1")
     assert code == 0 and not re.search("\x1b\\[[0-9;]*m", shown), f"colours although NO_COLOR is set: {shown!r}"
 
@@ -1009,6 +1015,7 @@ def check_menu_terminal():
 # an alert cannot be sent.
 # MEMBERS is what etcd answers; LATE=yes: this node's etcd needs a moment after the restart.
 # Like the real one, "exec -T" reads its standard input to the end.
+# BUILD is how long the build takes; "sleep" itself does nothing in these tests.
 FAKE_DOCKER = """#!/bin/sh
 echo "$*" >> "$STATE/calls"
 case "$*" in *" exec -T "*) cat > /dev/null ;; esac
@@ -1016,6 +1023,7 @@ case "$*" in
   *"config --services") printf 'etcd\\ndb\\nbackup\\nhaproxy\\npgbouncer\\n' ;;
   *"config --images") printf 'psql-cluster:18.7-9\\nhaproxy:3.4.11-alpine\\n' ;;
   "image inspect"*) [ "$IMAGES" != gone ] ;;
+  "compose build"*) /bin/sleep "$BUILD" ;;
   *"etcdctl member list") printf '%s' "$MEMBERS" ;;
   *"endpoint health --cluster")
     if [ "$LATE" = yes ] && grep -q ' up -d$\\| up -d --no-build$' "$STATE/calls" && [ ! -e "$STATE/late" ]; then
@@ -1050,7 +1058,9 @@ ADDED_NOT_STARTED = "3ff332a83e1ce8ff, unstarted, , https://127.0.0.43:2380, , f
 
 
 def update_node(*arguments, role="replica", answer="", nodes=None, members=MEMBERS, **fake):
-    """Exit code, output and docker calls of update-node.sh against a fake docker. Its input is answer or the file nodes."""
+    """Exit code, output and docker calls of update-node.sh against a fake docker.
+
+    Its input is answer or the file nodes; a list of (text, answer) is typed on a terminal."""
     source = pathlib.Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
@@ -1058,8 +1068,10 @@ def update_node(*arguments, role="replica", answer="", nodes=None, members=MEMBE
         executable(root / "sleep", "#!/bin/sh\n")
         (root / "calls").touch()
         env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "STATE": temp, "ROLE": role, "SICK": "none",
-               "LATER": "", "HEALTHY": "yes", "LATE": "no", "IMAGES": "there", "MONITOR": "running", "MEMBERS": "".join(members),
+               "LATER": "", "HEALTHY": "yes", "LATE": "no", "BUILD": "0", "IMAGES": "there", "MONITOR": "running", "MEMBERS": "".join(members),
                **{name.upper(): value for name, value in fake.items()}}
+        if isinstance(answer, list):
+            return *in_terminal(str(source / "scripts/update-node.sh"), answer, env, arguments), (root / "calls").read_text()
         run = subprocess.run([source / "scripts/update-node.sh", *arguments], env=env, text=True, timeout=30,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              **({"stdin": nodes} if nodes else {"input": answer}))
@@ -1123,6 +1135,42 @@ def check_update_node():
     code, shown, _ = update_node("--yes", late="yes")
     assert code == 0, f"did not wait for this node's etcd: {shown}"
     assert update_node("--force")[0] == 2
+
+
+def check_update_typed_early():
+    """What is typed while the image builds does not answer the question that comes after it."""
+    for role in ("replica", "leader"):
+        for early, answer in (("y\n", "n\n"), ("y", "\n"), ("\x04y\n", "n\n"), ("y\n" * 600, "n\n")):
+            code, shown, calls = update_node(role=role, answer=[("2/5 build", early), ("Continue?", answer)], build="1")
+            assert code == 1 and "up -d" not in calls and "switchover" not in calls, \
+                f"{role}: {early[:9]!r} typed during the build was taken as the answer: {shown!r}"
+        code, shown, calls = update_node(role=role, answer=[("2/5 build", "n\n"), ("Continue?", "y\n")], build="1")
+        assert code == 0 and "up -d" in calls, f"{role}: a y typed at the question was not taken: {shown!r}"
+
+
+# The lab before the check: pg1 is the primary. Any statement fails, so a check that goes on ends at once.
+FAKE_LAB = """#!/bin/sh
+echo "$*" >> "$STATE/calls"
+case "$*" in
+  *"config --services") echo haproxy ;;
+  *"cluster.py healthy") sleep "$SLOW" ;;
+  *"-p pg1 "*"cluster.py role") echo leader ;;
+  *"cluster.py role") echo replica ;;
+  *psql*) exit 1 ;;
+esac
+"""
+
+
+def check_failover_typed_early():
+    command = str(pathlib.Path(__file__).resolve().parent.parent / "scripts/check-failover.sh")
+    for early, answer, goes_on in (("y\n", "n\n", False), ("y", "\n", False), ("n\n", "y\n", True)):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            executable(root / "docker", FAKE_LAB)
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "STATE": temp, "TMPDIR": temp, "SLOW": "0.3"}
+            code, shown = in_terminal(command, [("", early), ("[y/N]", answer)], env)
+            calls = (root / "calls").read_text()
+        assert code == 1 and ("psql" in calls) == goes_on, f"{early!r} before the question, {answer!r} at it: {calls} {shown!r}"
 
 
 def exec_lint(script):
@@ -2156,6 +2204,8 @@ check_menu()
 check_menu_frame()
 check_menu_terminal()
 check_update_node()
+check_update_typed_early()
+check_failover_typed_early()
 check_update_refused()
 check_update_from_disk()
 check_exec_lint()

@@ -8,6 +8,8 @@
 # Not for a PostgreSQL major version (docs/OPERASYON.md).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/drop-typed.sh
+. scripts/drop-typed.sh
 # "docker compose exec -T" reads its input to the end: the answer to the question, or the caller's list of nodes.
 exec 3<&0 < /dev/null
 
@@ -64,6 +66,7 @@ wait_monitor() {
 confirm() {
   local answer=""
   [ "$assume_yes" = no ] || return 0
+  drop_typed 3
   read -r -u 3 -p "$1 [y/N] " answer || true
   [ "$answer" = y ]
 }

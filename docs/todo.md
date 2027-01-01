@@ -399,10 +399,10 @@ Rules:
   - Acceptance: a terminal under 40 lines hides the logo, so that the frame and the choices fit 24 lines
   - Acceptance: the menu row of `README.md` and `README_TR.md` names the status line
 
-- [ ] An answer typed before the question is not taken
+- [x] An answer typed before the question is not taken
   - Why: a `y` typed while `scripts/update-node.sh` builds answers the later question unseen, also when the node is the primary
   - Uses: `confirm` of `scripts/update-node.sh` (reads fd 3), `confirm` of `scripts/check-failover.sh`, `confirm` and `pause` of `scripts/cluster.sh` (`pause` already drops what was typed); `in_terminal(command, typed, env)`, `update_node()`, `FAKE_DOCKER`
-  - Produces: `drop_typed`: in `scripts/update-node.sh` for fd 3, in `scripts/cluster.sh` for standard input, called by `pause` and `confirm`; `update_node(..., answer=[(text, answer), ...])` runs on a terminal, like `menu()`
+  - Produces: `drop_typed [fd]` in `scripts/drop-typed.sh`, sourced by the three scripts and called by `pause` and `confirm`; `update_node(..., answer=[(text, answer), ...])` runs on a terminal, like `menu()`
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: red first, on a pseudo terminal, as replica and as leader: `y` and Enter during `2/5 build`, then `n` at `Continue?` → no `switchover` and no `up -d` in the calls. Today both roles are touched. The fake build must last long enough for the `y` to arrive first; `sleep` in that test's `PATH` does nothing
