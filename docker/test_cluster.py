@@ -222,7 +222,7 @@ class SnapshotBackup:
         (self.repository / "backup/main/backup.info").touch()
         self.store.mkdir(mode=0o700)
         executable(root / "btrfs", FAKE_BTRFS)
-        executable(root / "curl", f'#!/bin/sh\nfor last; do :; done\necho "$last" >> {root}/pings\n')
+        executable(root / "curl", f'#!/bin/sh\necho "$@" >> {root}/curl-arguments\ncat >> {root}/pings\n')
 
     def run(self, *arguments, **env):
         script = pathlib.Path(__file__).resolve().parent.parent / "scripts/snapshot-backup.sh"
@@ -233,7 +233,11 @@ class SnapshotBackup:
         return sorted(f.name for f in self.store.iterdir())
 
     def pings(self):
-        return len((self.root / "pings").read_text().split()) if (self.root / "pings").exists() else 0
+        """Heartbeats sent. The address can hold a key, and an argument would show in the process list."""
+        if not (self.root / "pings").exists():
+            return 0
+        assert "ping.example" not in (self.root / "curl-arguments").read_text(), "the heartbeat address was in the process list"
+        return (self.root / "pings").read_text().splitlines().count('url = "https://ping.example/1"')
 
 
 def check_snapshot_refused(snapshots):

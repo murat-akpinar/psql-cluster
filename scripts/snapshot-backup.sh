@@ -40,4 +40,5 @@ for ((i = 0; i < ${#taken[@]} - keep; i++)); do
 done
 # --- END FEATURE: snapshot-retention ---
 
-[ -z "${HEARTBEAT_URL:-}" ] || curl -fsS --max-time 10 --retry 3 -o /dev/null "$HEARTBEAT_URL"
+# On standard input: an argument would show in the process list.
+[ -z "${HEARTBEAT_URL:-}" ] || curl -fsS --max-time 10 --retry 3 -o /dev/null --config - <<< "url = \"$HEARTBEAT_URL\""
