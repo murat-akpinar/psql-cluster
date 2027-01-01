@@ -1,4 +1,5 @@
 """python3 -B scripts/update/test_check_upgrade.py: check-upgrade.sh and test-upgrade.sh with throwaway servers (needs docker)."""
+import collections
 import concurrent.futures
 import contextlib
 import os
@@ -23,7 +24,7 @@ OTHER_GLIBC = "postgres:14.25-bookworm"
 ODD = "a=b 'x\"\n\x1b[31m"
 # Only ends a run that hangs: a busy machine must never reach it. What a check says about time, it says by other evidence.
 HANG_SECONDS = 900
-SETTINGS = ("-c", "wal_level=logical", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "max_prepared_transactions=5", "-c", "log_statement=all",
+SETTINGS = ("-c", "wal_level=logical", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "max_prepared_transactions=20", "-c", "log_statement=all",
             "-c", "log_line_prefix=<%p %a> ")
 
 # Nothing here needs work: the types, functions and tables that look like a finding and are none.
@@ -454,6 +455,97 @@ def check_imitating_error():
         if code != 2 or "NOT CHECKED: database postgres" not in errors:
             failures.append(f"a forged error and count: {code} {errors[-300:]}")
     assert not failures, "\n".join(failures)
+
+
+# Text that the old server chooses, as an SQL E'' string, and what the report must show for it. check_hostile_text tries
+# each one as seven kinds of name and message: a new trick belongs in this list, a new kind of name in that check.
+HOSTILE = {
+    r"x\nBLOCKS\tpostgres\ty\tz": "x?BLOCKS?postgres?y?z",
+    r"x\r0 BLOCKS, 0 ACTION": "x?0 BLOCKS, 0 ACTION",
+    r"x\x1b[2J\x7f": "x?[2J?",
+    r"x\u009b2J": "x?2J",
+    r"%s$(id)`id`\'\"*": "%s$(id)`id`'\"*",
+    "dbname=postgres port=1": "dbname=postgres port=1",
+    "--help": "--help",
+    IMITATIONS["a missing library"]: 'could not access file "x"',
+    IMITATIONS["a follow-on with its statement"]: "x does not exist?Command was: ALTER TABLE x OWNER TO y",
+    r"x\nCONTEXT: y": "x?CONTEXT: y",
+}
+# A byte that is not UTF-8 gets only into the names that all databases share, from an SQL_ASCII one. Not as a role here:
+# pg_dumpall gives up on that, and check_broken_names has it.
+HOSTILE_BYTES = {r"x\xc2\x9bJ\xff": "x?J"}
+HOSTILE_ANYWHERE = {**HOSTILE, **HOSTILE_BYTES}
+NAMES_IN_DATABASE = r"""
+SELECT format('CREATE TABLE %I (f regproc)', E'{text}'), format('CREATE VIEW v.%I AS SELECT pg_is_in_backup()', E'{text}'),
+  format('CREATE SUBSCRIPTION %I CONNECTION %L PUBLICATION p WITH (connect = false, slot_name = NONE)', E'{text}', 'host=127.0.0.1') \gexec
+"""
+ROLE_NAME = r"""
+SELECT format('CREATE ROLE %I PASSWORD %L', E'{text}', 'throwaway') \gexec
+"""
+SHARED_NAMES = r"""
+SELECT format('CREATE DATABASE %I TEMPLATE odd', E'{text}') \gexec
+BEGIN; PREPARE TRANSACTION E'{text}';
+"""
+
+
+def shown_for_hostile(number, text, shown):
+    """The findings in the database postgres for one text: level, name and, for the error message, the reason."""
+    quoted = shown.replace('"', '""')
+    # Of a message and of a statement the report has the first line, and what follows a "Command was:" in them.
+    first, broken, rest = text.partition(r"\n")
+    view = f'CREATE VIEW v."{first}' if broken else f'CREATE VIEW v."{quoted}" AS'
+    trap = f"CREATE TABLE public.trap_{number} ("
+    if "Command was: " in rest:
+        view, trap = f'{view} or ALTER TABLE x OWNER TO y" AS', f"ALTER TABLE x OWNER TO y or {trap}"
+    return [("BLOCKS", f'public."{quoted}".f', None), ("ACTION", shown, None), ("BLOCKS", view, None),
+            ("BLOCKS", trap, (first if broken else shown) + "; pg_upgrade --check does not see it")]
+
+
+def expected_for_hostile():
+    """All findings: level, database, name and, for an error message, the reason."""
+    expected = [("BLOCKS", "odd", "public.odd.f", None)]
+    for text, name in HOSTILE_ANYWHERE.items():
+        where = "ascii" if text in HOSTILE_BYTES else "postgres"
+        expected.append(("BLOCKS", where, name, None))
+        if r"\n" in text or r"\r" in text:
+            expected.append(("BLOCKS", name, "-", None))
+    for number, (text, name) in enumerate(HOSTILE.items()):
+        expected += [("ACTION", "-", name, None), ("BLOCKS", name, "public.odd.f", None)]
+        expected += [(level, "postgres", *rest) for level, *rest in shown_for_hostile(number, text, name)]
+    return expected
+
+
+def check_hostile_text():
+    with server(OLD, "--data-checksums") as old:
+        # Every database with a hostile name has a finding, and its check fails: the name is in the report and in the errors.
+        old.sql("CREATE DATABASE odd; CREATE DATABASE ascii ENCODING 'SQL_ASCII' LOCALE 'C' TEMPLATE template0; CREATE SCHEMA v;")
+        old.sql("CREATE TABLE odd (f regproc);" + RAISES.format(name="forge", table="forged", message=FORGED_COUNT), "odd")
+        old.sql("".join(NAMES_IN_DATABASE.format(text=text) + RAISES.format(name=f"raise_{number}", table=f"trap_{number}", message=text)
+                        for number, text in enumerate(HOSTILE)))
+        old.sql("SET password_encryption = md5;" + "".join((ROLE_NAME + SHARED_NAMES).format(text=text) for text in HOSTILE))
+        old.sql("SET client_encoding = SQL_ASCII;" + "".join(SHARED_NAMES.format(text=text) for text in HOSTILE_BYTES), "ascii")
+        code, shown, errors = old.check()
+
+    expected = expected_for_hostile()
+    *lines, total = shown.removesuffix("\n").split("\n")
+    rows = [tuple(line.split("\t")) for line in lines]
+    assert all(len(row) == 4 for row in rows), f"a name adds a field or a line: {shown!a}"
+    # More than needed, which hides nothing: the owner of a view that failed already, when its name has a line break, and
+    # what was read in a database before its forged count showed.
+    surplus = [row for row in rows if row[-1].startswith('relation "v.x') or (row[1] != "postgres" and (row[2] == "" or "public.forged" in row[2]))]
+    found = [(*row[:3], row[3] if "public.trap_" in row[2] else None) for row in rows if row not in surplus]
+    missing, extra = collections.Counter(expected) - collections.Counter(found), collections.Counter(found) - collections.Counter(expected)
+    assert not missing and not extra, f"missing {list(missing)}, too much {list(extra)}: {code} {errors!a}"
+    blocks = sum(level == "BLOCKS" for level, *_ in expected) + len(surplus)
+    assert (code, total) == (2, f"{blocks} BLOCKS, {len(rows) - blocks} ACTION"), f"{code} {total!a} {errors!a}"
+
+    # pg_dump cannot reach a name with a line break, so that check does not go on to the forged count. Docker does not pass
+    # on a byte that is not UTF-8, so there the connection fails.
+    unread = ["odd", *(name for text, name in HOSTILE_ANYWHERE.items() if r"\n" not in text and r"\r" not in text)]
+    *lines, _ = errors.removesuffix("\n").split("\n")
+    told = [re.split(": (?:its schema was not tried|psql: error)", line)[0] for line in lines]
+    assert sorted(told) == sorted(f"NOT CHECKED: database {name}" for name in unread), f"{errors!a}"
+    assert not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\udc80-\udcff]", shown + errors), f"a control character: {shown!a}{errors!a}"
 
 
 # Statements that hold the words of pg_dump's "ALTER ... OWNER TO": in a string, also one that ends the line like it, and in a name.

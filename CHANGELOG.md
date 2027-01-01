@@ -66,5 +66,6 @@
 - Tell a busy machine from a real failure in the upgrade tests
 - Hold the reader's creation open so that a Ctrl-C always lands in it
 - Split the three test functions over the length limit
+- Try one list of hostile names and messages everywhere in the upgrade check
 
 

@@ -349,6 +349,14 @@ Rules:
   - Agents: test-runner
   - Acceptance: no function in `image/` or `scripts/` is longer than 50 lines; every assertion of the three functions is still there
 
+- [x] One list of hostile texts for the upgrade check
+  - Why: three fixes of phase 3 (`9c5e8cc`, `9d38acf`, `a342ea5`) are of one kind: a name or a message of the old server was tried in one place only, with one example
+  - Uses: `scripts/update/test_check_upgrade.py`
+  - Run: opus/medium
+  - Agents: test-runner
+  - Acceptance: every text of one list is tried as the name of a database, role, table, view, subscription and prepared transaction, and as an error message; the report shows each finding on one line of its own, loses none and lets no control character through
+  - Acceptance: the check goes red when the cleaning of a name or the distrust of an error message is taken out of `check-upgrade.sh`
+
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
