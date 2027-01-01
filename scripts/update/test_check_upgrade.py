@@ -52,6 +52,11 @@ CREATE TABLE parent (a int NOT NULL, b int GENERATED ALWAYS AS (a * 2) STORED);
 CREATE TABLE child () INHERITS (parent);
 CREATE UNLOGGED TABLE unlogged (a int) PARTITION BY RANGE (a);
 CREATE EXTENSION pg_trgm;
+CREATE FUNCTION longer_words() RETURNS text LANGUAGE sql AS 'SELECT ''buffers_backend_like my_pg_start_backup parent domain_default''';
+CREATE FUNCTION kept_column() RETURNS float LANGUAGE sql AS 'SELECT sum(blk_read_time) FROM pg_stat_database';
+CREATE FUNCTION parsed() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS buffers_backend; END;
+CREATE FUNCTION of_extension() RETURNS text LANGUAGE sql AS 'SELECT ''pg_start_backup''';
+ALTER EXTENSION pg_trgm ADD FUNCTION of_extension();
 """
 PLANTED = """
 CREATE SCHEMA s;
@@ -542,7 +547,8 @@ HOSTILE_BYTES = {r"x\xc2\x9bJ\xff": "x?J"}
 HOSTILE_ANYWHERE = {**HOSTILE, **HOSTILE_BYTES}
 NAMES_IN_DATABASE = r"""
 SELECT format('CREATE TABLE %I (f regproc)', E'{text}'), format('CREATE VIEW v.%I AS SELECT pg_is_in_backup()', E'{text}'),
-  format('CREATE SUBSCRIPTION %I CONNECTION %L PUBLICATION p WITH (connect = false, slot_name = NONE)', E'{text}', 'host=127.0.0.1') \gexec
+  format('CREATE SUBSCRIPTION %I CONNECTION %L PUBLICATION p WITH (connect = false, slot_name = NONE)', E'{text}', 'host=127.0.0.1'),
+  format('CREATE FUNCTION %I() RETURNS bool LANGUAGE sql AS %L', E'{text}', 'SELECT pg_is_in_backup()') \gexec
 """
 ROLE_NAME = r"""
 SELECT format('CREATE ROLE %I PASSWORD %L', E'{text}', 'throwaway') \gexec
@@ -562,7 +568,7 @@ def shown_for_hostile(number, text, shown):
     trap = f"CREATE TABLE public.trap_{number} ("
     if "Command was: " in rest:
         view, trap = f'{view} or ALTER TABLE x OWNER TO y" AS', f"ALTER TABLE x OWNER TO y or {trap}"
-    return [("BLOCKS", f'public."{quoted}".f', None), ("ACTION", shown, None), ("BLOCKS", view, None),
+    return [("BLOCKS", f'public."{quoted}".f', None), ("ACTION", shown, None), ("ACTION", f'public."{quoted}"()', None), ("BLOCKS", view, None),
             ("BLOCKS", trap, f"{first if broken else shown}: {PART if trap.startswith('ALTER') else TABLE}")]
 
 
@@ -1902,6 +1908,79 @@ def check_settings_of_command_line():
         code, shown, errors = old.check()
         assert code == 2 and "settings could not be read" in errors, f"a value that the server refuses: {code} {shown}{errors}"
         assert marker not in shown + errors, f"the server's message prints a part of a command: {shown}{errors}"
+
+
+# The bodies hold MARKER: none of their text may be printed.
+NAMING_REMOVED = """
+CREATE SCHEMA s;
+CREATE FUNCTION s.start_it(label text) RETURNS pg_lsn LANGUAGE sql AS 'SELECT pg_start_backup(label) /* MARKER */';
+CREATE FUNCTION s.start_it(label text, n int) RETURNS void LANGUAGE plpgsql AS 'BEGIN PERFORM 1; END';
+CREATE PROCEDURE s."Stop it"() LANGUAGE plpgsql AS 'BEGIN /* MARKER */ EXECUTE ''SELECT PG_STOP_BACKUP()''; END';
+CREATE FUNCTION quoted() RETURNS text LANGUAGE sql AS 'SELECT current_setting($$promote_trigger_file$$)';
+CREATE FUNCTION escaped() RETURNS void LANGUAGE plpgsql AS 'BEGIN EXECUTE E''SELECT\\npg_file_write(1)''; END';
+CREATE FUNCTION written() RETURNS bigint LANGUAGE sql AS 'SELECT buffers_backend + buffers_backend_fsync FROM pg_stat_bgwriter';
+CREATE FUNCTION several() RETURNS bigint LANGUAGE plpgsql AS 'BEGIN
+  SET LOCAL force_parallel_mode = on;
+  RETURN (SELECT checkpoints_timed + buffers_backend FROM pg_stat_bgwriter);
+END';
+CREATE FUNCTION contexts() RETURNS bigint LANGUAGE sql AS 'SELECT count(parent) FROM pg_backend_memory_contexts';
+"""
+NO_PROOF = "(a name search, no proof)"
+READ_IO = "after the upgrade read pg_stat_io"
+HINTS = {
+    "s.start_it(text)": {
+        (f"look at this: names pg_start_backup, removed in 15 {NO_PROOF}", "after the upgrade call pg_backup_start, which has no exclusive mode")},
+    's."Stop it"()': {
+        (f"look at this: names pg_stop_backup, removed in 15 {NO_PROOF}", "after the upgrade call pg_backup_stop, in the session that called pg_backup_start")},
+    "public.quoted()": {(f"look at this: names promote_trigger_file, removed in 16 {NO_PROOF}", "call pg_promote")},
+    "public.escaped()": {(f"look at this: names pg_file_write, removed in 17 {NO_PROOF}", "leave it out, because adminpack is gone")},
+    "public.written()": {(f"look at this: names buffers_backend, buffers_backend_fsync, removed in 17 {NO_PROOF}", READ_IO)},
+    "public.several()": {
+        (f"look at this: names force_parallel_mode, removed in 16 {NO_PROOF}", "after the upgrade use its new name debug_parallel_query"),
+        (f"look at this: names buffers_backend, removed in 17 {NO_PROOF}", READ_IO),
+        (f"look at this: names checkpoints_timed, removed in 17 {NO_PROOF}", "after the upgrade read pg_stat_checkpointer, where the columns have other names")},
+    "public.contexts()": {
+        (f"look at this: names pg_backend_memory_contexts.parent, removed in 18 {NO_PROOF}", "after the upgrade use the column path")},
+}
+
+
+def check_function_hints():
+    marker = secrets.token_hex(8)
+    with server(OLD, "--data-checksums", settings=()) as old:
+        old.sql(NAMING_REMOVED.replace("MARKER", marker))
+        code, shown, errors = old.check()
+        rows = [line.split("\t") for line in shown.splitlines() if "\t" in line]
+        expected = sorted(["ACTION", "postgres", name, f"{reason}: {fix}"] for name, hints in HINTS.items() for reason, fix in hints)
+        assert (code, sorted(rows)) == (0, expected), f"functions that name something removed: {code} {shown}{errors}"
+        terminal = old.screen(200, NO_COLOR="1")
+        assert terminal[0] == 0 and '! postgres function: s."Stop it"()' in terminal[1], f"{terminal}"
+        assert marker not in shown + errors + terminal[1], f"the body is printed: {shown}{errors}{terminal}"
+
+        # It has no body but the name of a C function, which the trial load looks for.
+        old.sql("CREATE FUNCTION built_in(text, bool, bool) RETURNS pg_lsn LANGUAGE internal AS 'pg_start_backup'")
+        code, shown, errors = old.check()
+        about = [line.split("\t")[0] for line in shown.splitlines() if "built_in" in line]
+        assert (code, about) == (1, ["BLOCKS"]), f"{code} {shown}{errors}"
+
+
+# Split into words, the second body does not fit into the memory of a query.
+LONG_BODIES = """
+SET check_function_bodies = off;
+CREATE TABLE reg (f regproc);
+SELECT format('CREATE FUNCTION %I() RETURNS int LANGUAGE plpgsql AS %L', name, repeat('a ', words)) FROM (VALUES ('long', 600000), ('huge', 70000000)) v(name, words) \\gexec
+"""
+
+
+def check_long_bodies():
+    with server(OLD, "--data-checksums", settings=()) as old:
+        old.sql(LONG_BODIES)
+        code, shown, errors = old.check()
+        assert ("BLOCKS", "public.reg.f") in {(level, name) for level, _, name in findings(shown)}, f"a long body hides a blocker: {code} {shown}{errors}"
+        # The trial load may give up on the huge one.
+        old.sql("DROP FUNCTION huge()")
+        code, shown, errors = old.check()
+        row = "ACTION\tpostgres\tpublic.long()\tlook at this: its body is too long to search for removed names: read it yourself"
+        assert code == 1 and row in shown.splitlines(), f"a body that was not searched: {code} {shown}{errors}"
 
 
 def check_other_version():

@@ -686,7 +686,7 @@ Rules:
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
   - Acceptance: "Ayarlar taşınmaz" of `docs/OPERASYON.md` and the upgrade check row of both READMEs say so
 
-- [ ] The upgrade check points at functions that name something removed
+- [x] The upgrade check points at functions that name something removed
   - Why: the body of a function is text, so the trial load does not see `pg_start_backup` in it; it fails at the first call after the upgrade
   - Uses: `database_sql`, `action`; `PLANTED`, `HARMLESS` of the tests
   - Produces: a list of removed names, each with its release and replacement, in `scripts/update/check-upgrade.sh`; rows `ACTION`, database, function with its arguments; on a terminal `function: NAME`; `check_function_hints` in the tests

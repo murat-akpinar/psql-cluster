@@ -30,6 +30,8 @@ MAX_FILE_MB=50
 MAX_LINE=16000
 # pg_dump's whole statement. The words alone can also be in a string or in a quoted name of another statement.
 OWNER_STATEMENT='^ALTER ([^"'\'']|"([^"]|"")*")* OWNER TO ([a-z_][a-z0-9_$]*|"([^"]|"")*");$'
+# For the body of one function: its words need many times that in the memory of the old server.
+MAX_BODY_BYTES=1000000
 # Up to the value, which may be a secret. " TO " can also be in a quoted name.
 SETTING_STATEMENT='^(ALTER (ROLE|DATABASE) ([^"'\'']|"([^"]|"")*")* SET ([^ "'\'']+|"([^"]|"")*")) TO '
 # Columns on the terminal: where an object starts, and a reason if that leaves it enough room.
@@ -126,7 +128,7 @@ query() {
           SET LOCAL statement_timeout = '5min'; SET LOCAL jit = off; SET LOCAL lock_timeout = '10s';"
     cat
   } | old "$1" psql -XqAtwz0 -v ON_ERROR_STOP=1 -v target="$TARGET" -v libraries="$libraries" -v extensions="$extensions" \
-    -v glibc="$glibc" -v icu="$icu" -v settings="$settings" -f -
+    -v glibc="$glibc" -v icu="$icu" -v settings="$settings" -v max_body_bytes="$MAX_BODY_BYTES" -f -
 }
 
 cluster_sql() {
@@ -258,6 +260,55 @@ finding(level, name, reason, fix, object) AS (
     AND NOT EXISTS (SELECT FROM unnest(proconfig) setting WHERE setting LIKE 'search_path=%')
 )
 SELECT DISTINCT level, current_database(), name, reason, fix, object FROM finding ORDER BY level DESC, name, reason, fix
+SQL
+}
+
+# On its own and last: a body can be made to use up the time or the memory of the query, and then no other finding is lost.
+hints_sql() {
+  cat << 'SQL'
+WITH
+-- From the release notes of 15 to 18: "Migration to Version", and for pg_stat_checkpointer (17) and pg_stat_wal (18) the
+-- monitoring part. The functions of adminpack (17) are from its own files. A name that also means something else counts
+-- only next to the view it was removed from.
+removed(release, names, view, fix) AS (
+  VALUES (15, ARRAY['pg_start_backup'], NULL, 'after the upgrade call pg_backup_start, which has no exclusive mode'),
+    (15, ARRAY['pg_stop_backup'], NULL, 'after the upgrade call pg_backup_stop, in the session that called pg_backup_start'),
+    (15, ARRAY['pg_backup_start_time', 'pg_is_in_backup'], NULL, 'leave it out, because the exclusive backup mode is gone'),
+    (15, ARRAY['plpythonu', 'plpython2u'], NULL, 'use plpython3u'),
+    (15, ARRAY['stats_temp_directory'], NULL, 'leave it out, nothing replaces it'),
+    (16, ARRAY['force_parallel_mode'], NULL, 'after the upgrade use its new name debug_parallel_query'),
+    (16, ARRAY['vacuum_defer_cleanup_age'], NULL, 'use hot_standby_feedback or replication slots'),
+    (16, ARRAY['promote_trigger_file'], NULL, 'call pg_promote'),
+    (16, ARRAY['lc_collate', 'lc_ctype'], NULL, 'read datcollate and datctype of pg_database'),
+    (17, ARRAY['old_snapshot_threshold', 'db_user_namespace', 'trace_recovery_messages'], NULL, 'leave it out, nothing replaces it'),
+    (17, ARRAY['adminpack', 'pg_file_write', 'pg_file_sync', 'pg_file_rename', 'pg_file_unlink', 'pg_logdir_ls'], NULL, 'leave it out, because adminpack is gone'),
+    (17, ARRAY['domain_default'], 'element_types', 'leave it out, nothing replaces it'),
+    (17, ARRAY['buffers_backend', 'buffers_backend_fsync'], NULL, 'after the upgrade read pg_stat_io'),
+    (17, ARRAY['checkpoints_timed', 'checkpoints_req', 'checkpoint_write_time', 'checkpoint_sync_time', 'buffers_checkpoint'], NULL,
+      'after the upgrade read pg_stat_checkpointer, where the columns have other names'),
+    (17, ARRAY['blk_read_time', 'blk_write_time'], 'pg_stat_statements', 'put shared_ before the name once the extension is updated'),
+    (17, ARRAY['max_dead_tuples'], NULL, 'after the upgrade use max_dead_tuple_bytes'),
+    (17, ARRAY['num_dead_tuples'], NULL, 'after the upgrade use num_dead_item_ids'),
+    (18, ARRAY['parent'], 'pg_backend_memory_contexts', 'after the upgrade use the column path'),
+    (18, ARRAY['wal_write', 'wal_sync', 'wal_write_time', 'wal_sync_time'], NULL, 'after the upgrade read pg_stat_io')
+),
+-- The trial load does not look into a body that is text. One that is parsed is not in prosrc. The n of a \n is no part of a word.
+-- Materialized, or each body would be split again for each name.
+body AS MATERIALIZED (
+  SELECT format('%s', p.oid::regprocedure) AS function, CASE WHEN octet_length(prosrc) <= :max_body_bytes THEN regexp_split_to_array(lower(prosrc), '(?:\W|\\[bfnrt])+') END AS words
+  FROM pg_proc p
+  WHERE p.oid >= 16384 AND prolang IN (SELECT oid FROM pg_language WHERE lanname NOT IN ('c', 'internal'))
+    AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+)
+SELECT 'ACTION', current_database(), function,
+  format('look at this: names %s, removed in %s (a name search, no proof)', string_agg(concat_ws('.', view, name), ', ' ORDER BY name), release), fix, 'function: ' || function
+FROM body CROSS JOIN removed CROSS JOIN LATERAL unnest(names) name
+WHERE name = ANY (words) AND (view IS NULL OR view = ANY (words))
+GROUP BY function, release, fix
+UNION ALL
+SELECT 'ACTION', current_database(), function, 'look at this: its body is too long to search for removed names', 'read it yourself', 'function: ' || function
+FROM body WHERE words IS NULL
+ORDER BY 3, 4
 SQL
 }
 
@@ -722,7 +773,7 @@ check_database() {
   report_settings "$1" || return 1
   load_globals || return 1
   try_schema "$1" || return 1
-  read_icu "$1" && report "$1" collation_sql || return 1
+  read_icu "$1" && report "$1" collation_sql && report "$1" hints_sql || return 1
   docker rm -fv "$trial" > /dev/null
 }
 
