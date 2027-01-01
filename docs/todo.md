@@ -493,6 +493,35 @@ Rules:
   - Acceptance: the password step carries the marker `app-passwords`, listed in `docs/MAP.md`. The main menu still fits 24 lines and 80 columns
   - Acceptance: `README.md`, `README_TR.md` and "Bağlanmak" of `docs/OPERASYON.md` name the choice, and their `\password` commands get the quotes
 
+- [ ] Choice `e` lists, installs and updates extensions
+  - Why: `CREATE EXTENSION` reaches the replicas by itself, the files of the extension do not; a node without them cannot run queries that use it after it is promoted
+  - Uses: `heading`, `choice`, `run`, `confirm`, `ask_db`, `cleaned`, `pause`, `menu()`; `cluster.py role`, `cluster.py healthy`; `patronictl list` for the nodes; "Eklenti kurmak" of `docs/OPERASYON.md`
+  - Produces: `extension_menu` in `scripts/cluster.sh` with choices 1 to 3 and `b`
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: `e` is an unknown choice
+  - Acceptance: 1 shows per database the installed extensions with their version, marks those for which the image has a newer one, and lists what is ready to install. It works on every node
+  - Acceptance: 2 asks for the database and the extension, 3 for the database; both only on the primary of a healthy cluster. The names must be in the lists of the server and reach SQL only as quoted psql variables; `a b`, `$(x)`, `"; DROP`, an empty and an unknown name change nothing
+  - Acceptance: 2 asks every node for the extension and its version before the question. A node that lacks it, has another version or does not answer is named and nothing is installed
+  - Acceptance: an extension that needs `shared_preload_libraries` and is not loaded (pg_cron) is refused with PostgreSQL's own reason and the section of `docs/OPERASYON.md`
+  - Acceptance: 3 runs `ALTER EXTENSION ... UPDATE` only for those with a newer version in the image, after a question that names them
+  - Acceptance: there is no choice that drops an extension: `DROP EXTENSION` can take columns with it
+  - Acceptance: in the lab `pg_trgm` installed through the menu answers on all three nodes
+  - Acceptance: `README.md`, `README_TR.md` and "Eklenti kurmak" of `docs/OPERASYON.md` name the choices
+
+- [ ] The menu finds the package of a new extension, and pgvector is in the image
+  - Why: an extension that is not in the image needs an exact package version in `docker/Dockerfile` and a new tag, the same on every node. The user chose pgvector as the example
+  - Uses: `extension_menu`, `run`, `cleaned`, `ARG EXTENSIONS` of `docker/Dockerfile`, `scripts/update-node.sh`
+  - Produces: choice 4 of `extension_menu`; `EXTENSIONS` with pgvector; the next image tag
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: 4 is an unknown choice
+  - Acceptance: 4 asks for a name of `[a-z0-9-]` only, looks it up in a throwaway container of the base image with a time limit, and prints the exact `EXTENSIONS` line, the tag to raise and the order of the nodes. It changes no file: the Dockerfile comes from git and must be the same on every node. An unknown name or no network says so
+  - Acceptance: the image builds with pgvector at a fixed version; the three lab nodes get it through `scripts/update-node.sh` and stay healthy
+  - Acceptance: between the first and the last node, choice 2 refuses `vector` and names the nodes that lack it. Afterwards it installs it, and a distance query gives the same answer on all three nodes, also after a failover
+  - Acceptance: Trivy on the new image as in the phase closure
+  - Acceptance: `README.md`, `README_TR.md` and `docs/OPERASYON.md` name choice 4 and that pgvector is included
+
 - [ ] The menu upgrades five filled sample databases from 14 to 18, to look at
   - Why: `test-upgrade.sh` uses data it plants itself and removes everything at the end; the user wants to see real databases after each version. The user asked for this as the last work of the phase
   - Uses: `scripts/update/test-upgrade.sh` (its steps, images and comparison), `scripts/update/check-upgrade.sh`, `choice`, `run`, `confirm`, `cleaned`, `menu()`; decision 007 (only in throwaway containers)
