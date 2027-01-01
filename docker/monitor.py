@@ -4,6 +4,7 @@
   run    look once a minute; send what lasts to NTFY_URL, and ping HEARTBEAT_URL
   test   send one notification now
   alive  exit 0 when the monitor is running and its alerts get through
+  check  look once at everything, one line per group; exit 1 when a line is ✗. Sends nothing
 """
 import contextlib
 import http.client
@@ -61,6 +62,9 @@ OPTIONAL_PORTS = {6432}
 UNKNOWN = "unknown"
 # Patroni did not say whose turn it is, so nobody looked. The check "patroni" reports that; here nothing changes.
 NOT_ASKED = "not asked"
+# Names of what "check" shows although it is no problem. With a space, so that no node has the same name.
+FINE = "all well"
+NEUTRAL = "no problem"
 
 # No query text and no user data: an alert leaves the cluster (docs/decisions/008).
 SERVER = """
@@ -285,20 +289,47 @@ def drill_age():
         if days >= DRILL_DAYS and not just_come else {}
 
 
+def last_drill():
+    """"drill age" for a person: also when the last one was, and who does the next."""
+    node = drill_node(api("/cluster"))
+    succeeded = json.loads(pathlib.Path(DRILL_FILE).read_text())["succeeded"]
+    last = time.strftime("%Y-%m-%d", time.gmtime(succeeded)) if succeeded else "none"
+    if node != os.environ["NODE_NAME"]:
+        return {NEUTRAL: f"last success on this node: {last}; {node or 'no node'} drills now"}
+    return drill_age() or {FINE if succeeded else NEUTRAL: f"last success: {last}"}
+
+
+# True for the whole cluster: every node can look, and one of them reports it.
+SHARED = {
+    "cluster": cluster_state,
+    "backup disk": lambda: fullness(BACKUP_DISK),
+    "wraparound": ages,
+    "backup": backup_state,
+}
 CHECKS = {
     "patroni": patroni_state,
-    "cluster": by_one_node(cluster_state),
+    "cluster": by_one_node(SHARED["cluster"]),
     "etcd": etcd_state,
     "wal": waiting_wal,
     "disk": data_disks,
-    "backup disk": by_one_node(lambda: fullness(BACKUP_DISK)),
+    "backup disk": by_one_node(SHARED["backup disk"]),
     "postgres": server_state,
-    "wraparound": by_one_node(ages),
+    "wraparound": by_one_node(SHARED["wraparound"]),
     "certificates": certificate_state,
-    "backup": by_one_node(backup_state),
+    "backup": by_one_node(SHARED["backup"]),
     # By the node that has it, whoever drills now: a failure must not go silent when the roles change.
     "drill": drill_failure,
     "drill age": by_one_node(drill_age, drills_here),
+}
+# What "check" shows on one line.
+GROUPS = {
+    "cluster": ("patroni", "cluster"),
+    "etcd": ("etcd",),
+    "backup": ("wal", "backup"),
+    "last drill": ("drill", "last drill"),
+    "certificates": ("certificates",),
+    "disk": ("disk", "backup disk"),
+    "database": ("postgres", "wraparound"),
 }
 
 
@@ -320,12 +351,12 @@ def attempt(check):
     return found if found is None else {name: clean(text) for name, text in found.items()}
 
 
-def look(running):
+def look(running, checks=None):
     """What every check says now. A call to a dead NFS server never returns and cannot be stopped, so each check has a
     thread, and one that hangs is not started again."""
     for name in [name for name, (thread, _) in running.items() if not thread.is_alive()]:
         del running[name]
-    for name, check in CHECKS.items():
+    for name, check in (checks or CHECKS).items():
         if name not in running:
             answer = []
             thread = threading.Thread(target=lambda c=check, a=answer: a.append(attempt(c)), daemon=True)
@@ -336,6 +367,26 @@ def look(running):
         thread.join(max(0, end - time.perf_counter()))
     return {name: answer[0] if answer else {UNKNOWN: "the check gives no answer"}
             for name, (_, answer) in running.items()}
+
+
+def verdict(answers):
+    """Mark and text for the answers of one group."""
+    found = [(name, text or "not everything was checked: a service gives no answer")
+             for answer in answers for name, text in answer.items()]
+    wrong = [text for name, text in found if name not in (FINE, NEUTRAL)]
+    if wrong:
+        # Without Patroni two checks fail with one text.
+        return "✗", "; ".join(dict.fromkeys(wrong))
+    return "–" if any(name == NEUTRAL for name, _ in found) else "✓", "; ".join(text for _, text in found)
+
+
+def check_once():
+    """Shows every group. Whether none has a problem."""
+    answers = look({}, {**CHECKS, **SHARED, "last drill": last_drill})
+    shown = {group: verdict([answers[name] for name in names]) for group, names in GROUPS.items()}
+    for group, (mark, text) in shown.items():
+        print(f"{mark} {group:<12} {text}".rstrip())
+    return all(mark != "✗" for mark, _ in shown.values())
 
 
 def follow(known, answer, now, delay):
@@ -470,6 +521,8 @@ def main(command, *_):
         if time.time() - os.stat(ALIVE_FILE).st_mtime > ALIVE_FOR:
             sys.exit("the monitor hangs or cannot send its alerts: see its log")
         return
+    if command == "check":
+        sys.exit(0 if check_once() else 1)
     if command not in ("run", "test"):
         sys.exit(__doc__)
     try:

@@ -13,7 +13,7 @@ x-service: &service
 
 x-node: &node
   <<: *service
-  image: psql-cluster:18.7-19
+  image: psql-cluster:18.7-20
   build: ./docker
 
 x-pgbackrest: &pgbackrest
@@ -156,6 +156,9 @@ services:
       interval: 10m
       timeout: 10s
       retries: 1
+      # Without these the first look comes after 10 minutes.
+      start_period: 1m
+      start_interval: 5s
 
   # Looks only: everything it reads is mounted read-only (docs/decisions/011).
   monitor:

@@ -410,7 +410,7 @@ Rules:
   - Acceptance: only a terminal is emptied: an answer from a pipe and a list of nodes in a file arrive as before, `--yes` reads nothing. The existing tests of `update-node.sh` and the menu pass unchanged
   - Acceptance: `scripts/check-failover.sh` has the same gap (its checks run before the question that kills the primary) and gets the same line and a test
 
-- [ ] Choice `h` opens "Health and backup" with a full check and a test alert
+- [x] Choice `h` opens "Health and backup" with a full check and a test alert
   - Why: the checks exist, but most are only visible as an alert, and `run` tells only what has lasted for minutes
   - Uses: `frame`, `heading`, `choice`, `run`, `pause`, `printable`, `menu()`; `monitor.py`: `CHECKS`, `look(running)`, `by_one_node(check, ours_in)`, `drill_node(cluster)`, `NOT_ASKED`, `UNKNOWN`, `DRILL_FILE`, `monitor.py test`; `monitor_check()` of the tests
   - Produces: `monitor.py check`: every check once, one line per group, exit 1 if one is `✗`; `health_menu` in `scripts/cluster.sh` with choices 1, 7 and `b`; image tag `psql-cluster:18.7-20`

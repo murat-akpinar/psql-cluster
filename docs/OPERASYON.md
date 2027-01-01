@@ -508,6 +508,18 @@ docker compose up -d --no-deps monitor
 docker compose exec monitor monitor.py test    # telefona "Alerts from this node arrive." gelmeli
 ```
 
+**Şu anki durum.** `scripts/cluster.sh` → `h` → `1`, uyarıyı beklemeden her denetimi bir kez yapar; `7` deneme bildirimini yollar. Aynı denetim menüsüz:
+
+```bash
+docker compose exec monitor monitor.py check    # bir satır ✗ ise çıkış kodu 1; bildirim yollamaz
+```
+
+- `✓` iyi, `✗` sorun (nedeni satırda), `–` sorun değil ama bilinmeli: servis yeni başlıyor ya da tatbikatı başka düğüm yapıyor.
+- Yalnızca liderin uyardığı denetimler de (`cluster`, `backup`, `backup disk`, `wraparound`) hangi düğümde çalıştırırsan orada yapılır. Diğerleri o düğüme bakar; üç düğümde de çalıştır.
+- `services` satırı yalnızca menüdedir: konteyner, başka bir konteynerin çalıştığını göremez.
+- Takılan yedek diski cevabı 90 saniye bekletir.
+- Uyarıdan farkı: sorunun sürmesini beklemez. Yeni kümede ilk yedek bitene kadar `backup`, güncelleme sırasında `cluster` `✗` görünür.
+
 | Uyarı | Ne zaman | Ne yapmalı |
 |---|---|---|
 | `cluster: 2 members instead of 3`, `no leader`, `no synchronous standby` | düğüm kayıp | parantezdeki listede olmayan düğüme bak; [Ölen makineyi değiştirmek](#ölen-makineyi-değiştirmek) |

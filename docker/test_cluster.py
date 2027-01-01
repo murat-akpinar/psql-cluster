@@ -880,10 +880,17 @@ main\tnode1\t127.0.0.11\tSync Standby\tstreaming\t38
 main\tnode2\t127.0.0.12\tReplica\tstreaming\t38
 main\tnode3\t127.0.0.13\tLeader\trunning\t38
 """
-# The question of the status frame is answered here and kept out of the calls.
+# What docker compose 5.5.1 prints for service, state, health and the label of a container made by "compose run".
+MENU_CONTAINERS = "db|running|healthy|False\netcd|running|healthy|False\n"
+# The questions of the status frame and of the full check are answered here and kept out of the calls.
 MENU_DOCKER = """#!/bin/sh
 cat > /dev/null
-case "$*" in *NODE_NAME*) printf '%s' "$FRAME"; exit "$FRAME_CODE" ;; esac
+case "$*" in
+  *NODE_NAME*) printf '%s' "$FRAME"; exit "$FRAME_CODE" ;;
+  "compose config --services") printf '%s' "$SERVICES"; exit ;;
+  "compose ps -a"*) printf '%s' "$CONTAINERS"; exit ;;
+  *"monitor.py check") printf '%s' "$FOUND"; printf '%s' "$FOUND_ERROR" >&2; exit "$FOUND_CODE" ;;
+esac
 echo "docker $*" >> "$CALLS"
 printf '%s' "$STATUS"
 sleep "${SLOW:-0}"
@@ -937,7 +944,8 @@ def menu(typed, exit_code=0, env_file=True, frame="node1\n" + MENU_MEMBERS, fram
             executable(root / "scripts" / name, f'#!/bin/bash\nread -r answer\necho "{name}${{*:+ $*}} [$answer]" >> {calls}\nexit {exit_code}\n')
         executable(root / "docker", MENU_DOCKER)
         env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TERM": "xterm-256color", "CALLS": str(calls),
-               "EXIT_CODE": str(exit_code), "STATUS": "", "FRAME": frame, "FRAME_CODE": str(frame_code), **more}
+               "EXIT_CODE": str(exit_code), "STATUS": "", "FRAME": frame, "FRAME_CODE": str(frame_code), "SERVICES": "etcd\ndb\n", "CONTAINERS": MENU_CONTAINERS, "FOUND": "✓ etcd\n",
+               "FOUND_CODE": "0", "FOUND_ERROR": "", **more}
         if not isinstance(typed, str):
             return *in_terminal(str(root / "scripts/cluster.sh"), typed, env), calls.read_text().splitlines()
         run = subprocess.run([root / "scripts/cluster.sh"], cwd="/", input=typed, text=True, capture_output=True, timeout=30,
@@ -1007,6 +1015,68 @@ def check_menu_terminal():
     assert code == 0 and calls == ["init-secrets.sh [y]"], f"a y typed at the question ran {calls}: {shown!r}"
     code, shown, _ = menu([("Choice", "q\n")], NO_COLOR="1")
     assert code == 0 and not re.search("\x1b\\[[0-9;]*m", shown), f"colours although NO_COLOR is set: {shown!r}"
+
+
+def services_line(containers, **more):
+    code, shown, calls = menu("h\n1\nb\nq\n", CONTAINERS=containers, **more)
+    assert (code, calls) == (0, []), f"{code} {calls} {shown}"
+    line = re.search("^(.) services *(.*)$", shown, re.M)
+    assert line, f"no line for the services: {shown}"
+    assert "\x1b" not in shown, f"an escape sequence of Docker reached the screen: {shown!r}"
+    return line[1], line[2], "✓ Done" in shown
+
+
+def check_menu_health():
+    assert services_line(MENU_CONTAINERS) == ("✓", "", True)
+    for state, mark, text in (("running|starting", "–", "db starting"), ("running|unhealthy", "✗", "db running unhealthy"),
+                              ("exited|", "✗", "db exited"), ("paused|healthy", "✗", "db paused healthy"),
+                              ("running|", "✗", "db running"), ("running|fi\x1b[2Jne", "✗", "db running fi[2Jne")):
+        containers = f"db|{state}|False\netcd|running|healthy|False\n"
+        assert services_line(containers) == (mark, text, mark != "✗"), f"{state}: {services_line(containers)}"
+    assert services_line("etcd|running|healthy|False\n") == ("✗", "db missing", False)
+    both = services_line("db|running|starting|False\netcd|dead||False\n")
+    assert both == ("✗", "etcd dead, db starting", False), both
+    left_over = MENU_CONTAINERS + "db|exited||True\n"
+    assert services_line(left_over)[0] == "✓", "a container of docker compose run counts as the service"
+    assert services_line("", SERVICES="")[0] == "✗", "no service at all is called fine"
+
+    code, shown, _ = menu("h\n1\nb\nq\n", FOUND="✗ etcd: no leader\n", FOUND_CODE="1")
+    assert code == 0 and "✗ etcd: no leader\n" in shown and "exit code 1" in shown and "choice 3" not in shown, shown
+    assert shown.index("90 seconds") < shown.index("services"), f"it does not say first how long it can take: {shown}"
+    for found_code, error, text, update in (
+            ("1", 'service "monitor" is not running\n', "not running", True),
+            ("1", "Tells a person when the cluster needs one (docs/decisions/011).\n\n  run    look once a minute\n", "older", True),
+            ("1", "Traceback (most recent call last):\n  File\nKeyError: 'no\x1b[2Jde'\n", "KeyError: 'no[2Jde'", False),
+            ("124", "", "100 seconds", False), ("137", "", "100 seconds", False),
+            ("1", "", "exit code 1", False), ("0", "", "exit code 0", False)):
+        code, shown, _ = menu("h\n1\nb\nq\n", FOUND="", FOUND_CODE=found_code, FOUND_ERROR=error)
+        line = re.search("^✗ monitor .*$", shown, re.M)
+        assert line and text in line[0] and ("choice 3" in line[0]) == update, f"{found_code} {error!r}: {shown}"
+        assert "once a minute" not in shown and "✓ Done" not in shown and "\x1b" not in shown, f"{error!r}: {shown!r}"
+        assert "✓ services" in shown, f"the services are not shown without the monitor: {shown}"
+    _, shown, _ = menu("h\n1\nb\nq\n", FOUND_ERROR="a warning of Compose\n")
+    assert "✓ etcd" in shown and "✗" not in shown and "✓ Done" in shown, f"a warning hides the answer: {shown}"
+
+    code, shown, calls = menu("h\n7\nb\nq\n", exit_code=1, STATUS="not sent: NTFY_URL is empty\n")
+    assert code == 0 and len(calls) == 1 and calls[0].endswith("monitor.py test"), f"{code} {calls}"
+    assert "exec -T monitor" in calls[0] and "NTFY_URL is empty" in shown and "exit code 1" in shown, f"{calls} {shown}"
+    for typed in ("h\n", "h\n1\n", "h\n99\n", "h\n3\n", "h\nq\n"):
+        code, shown, calls = menu(typed)
+        assert (code, calls) == (0, []), f"{typed!r} ran {calls} or did not leave cleanly ({code}): {shown}"
+
+
+def check_menu_health_terminal():
+    clear = "\x1b[H\x1b[2J"
+    code, shown, _ = menu([("Choice", "h\n"), ("Choice", "1\n"), ("Enter", "\n"), ("Choice", "b\n"), ("Choice", "q\n")],
+                          FOUND="✗ etcd  no leader\n", FOUND_CODE="1")
+    assert code == 0 and "\x1b[32m✓\x1b[0m services" in shown and "\x1b[31m✗\x1b[0m etcd" in shown, f"{code} {shown!r}"
+    assert shown.count("Enter:") == 1, f"b waits for Enter: {shown!r}"
+    screens = shown.split(clear)
+    assert len(screens) == 4, f"{len(screens)} screens: {shown!r}"
+    for screen in (screens[0], screens[2], screens[3]):
+        lines = re.sub("\x1b\\[[0-9;]*[mK]|Asking the cluster...\r", "", screen).replace("\r", "").split("\n")
+        assert len(lines) <= 24 and max(map(len, lines)) <= 80, f"{len(lines)} lines do not fit: {lines}"
+    assert "Full check" in screens[2] and "Full check" not in screens[3], f"b does not go back: {shown!r}"
 
 
 # Answers like a healthy cluster. The switchover makes this node a replica. LATER is what changes while the
@@ -1484,9 +1554,9 @@ def etcd_reply(status, body):
     return urlopen
 
 
-def monitor_check(name, programs=None, cluster=OK, node="node1", waiting=None, disk=(50, 50), etcd=(200, b'{"health":"true","reason":""}'),
-                  whole=False, raw=False):
-    """The answer of one real check; only what is outside the program is replaced."""
+@contextlib.contextmanager
+def monitored_node(programs=None, cluster=OK, node="node1", waiting=None, disk=(50, 50), etcd=(200, b'{"health":"true","reason":""}')):
+    """Replaces what is outside the program, and only that. Gives the directory of the fakes."""
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         status = root / "data/pg_wal/archive_status"
@@ -1504,7 +1574,13 @@ def monitor_check(name, programs=None, cluster=OK, node="node1", waiting=None, d
              mock.patch("socket.create_connection", side_effect=ConnectionRefusedError), \
              mock.patch("shutil.disk_usage", lambda path: usage), \
              mock.patch.object(monitor, "DATA_DISKS", [str(root)], create=True):
-            found = monitor.look({})[name] if whole else monitor.CHECKS[name]()
+            yield root
+
+
+def monitor_check(name, programs=None, whole=False, raw=False, **outside):
+    """The answer of one real check."""
+    with monitored_node(programs, **outside):
+        found = monitor.look({})[name] if whole else monitor.CHECKS[name]()
     return found if raw or found is None else " ".join(found.values())
 
 
@@ -1650,6 +1726,92 @@ def check_node_alerts():
     assert monitor_check("certificates", expires(46)) == ""
     assert "44 days" in monitor_check("certificates", expires(44.5))
     assert "expired" in monitor_check("certificates", expires(-1))
+
+
+DRILLED = {"since": 0, "tried": 0, "succeeded": 1798747678.5, "problem": None}  # 2026-12-31 20:07 UTC
+GROUPS = ["cluster", "etcd", "backup", "last drill", "certificates", "disk", "database"]
+
+
+def full_check(drilled=DRILLED, backup_problem=lambda: None, served="Jan  1 00:00:00 2100 GMT", ages=0, now=DRILLED["succeeded"] + DAY,
+               timeout=monitor.CHECK_TIMEOUT, ntfy=True, **outside):
+    """Exit code of monitor.py check, and its mark and text for each group."""
+    shown = io.StringIO()
+    programs = {"openssl": "echo 'notAfter=Jan  1 00:00:00 2100 GMT'",
+                "psql": f"""case "$*" in *datfrozenxid*) echo '{{"transaction": {ages}, "multixact": 0}}'; exit ;; esac\n"""
+                        + server_values()["psql"]}
+    with web_server() as (address, requests), monitored_node(**{"programs": programs, **outside}) as root:
+        (root / "drill.json").write_text(json.dumps(drilled))
+        end = served if callable(served) else lambda port: served
+        env = {"NTFY_URL": f"{address}/alerts" if ntfy else "", "HEARTBEAT_URL": f"{address}/beat" if ntfy else "", "NTFY_TOKEN": ""}
+        code = 0
+        with mock.patch.dict(os.environ, env), mock.patch("time.time", lambda: now), \
+             mock.patch.object(monitor, "ALIVE_FILE", str(root / "alive")), mock.patch.object(monitor, "CHECK_TIMEOUT", timeout), \
+             mock.patch.object(monitor, "DRILL_FILE", str(root / "drill.json")), mock.patch.object(monitor, "served_end", end), \
+             mock.patch.object(monitor, "backup_problem", backup_problem), mock.patch.object(monitor, "backup_info", lambda: []), \
+             contextlib.redirect_stdout(shown):
+            try:
+                monitor.main("check")
+            except SystemExit as end:
+                assert isinstance(end.code, int), f"it ends with the text {end.code!r}"
+                code = end.code
+        assert not requests and not (root / "alive").exists(), f"a look sends something or passes for the monitor: {requests}"
+    lines = [(line[2:14].strip(), line[0], line[15:]) for line in shown.getvalue().splitlines()]
+    assert [group for group, _, _ in lines] == GROUPS, shown.getvalue()
+    return code, {group: (mark, text) for group, mark, text in lines}
+
+
+def check_full_check():
+    for node in ("node1", "node2", "node3"):
+        for ntfy in (True, False):
+            code, found = full_check(node=node, ntfy=ntfy)
+            drilled = found.pop("last drill")
+            assert code == 0 and set(found.values()) == {("✓", "")}, f"a healthy cluster on {node}: {code} {found}"
+            assert drilled[0] == ("✓" if node == "node3" else "–") and "2026-12-31" in drilled[1], f"{node}: {drilled}"
+    gone = {"members": OK["members"][:2]}
+    # A replica, which leaves these to the leader when it alerts.
+    code, found = full_check(node="node2", cluster=gone, disk=(81, 19), ages=500_000_000, backup_problem=lambda: "no good backup")
+    assert code == 1, f"exit code {code} in spite of {found}"
+    for group, text in {"cluster": "2 members", "backup": "no good backup", "disk": "/backup is 81%", "database": "transaction ID age"}.items():
+        assert found[group][0] == "✗" and text in found[group][1], f"{group}: {found[group]}"
+    assert found["disk"][1].count("81% full") == 2, f"several problems do not stand on one line: {found['disk']}"
+    code, found = full_check(disk=(81, 19))
+    assert code == 1 and [group for group, (mark, _) in found.items() if mark == "✗"] == ["disk"], f"{code} {found}"
+
+    # Nobody looked, or there was no answer: never fine, and never without a word.
+    def refused(port):
+        raise ConnectionRefusedError("refused")
+
+    found = full_check(served=refused)[1]
+    assert found["certificates"][0] == "✗" and found["certificates"][1], f"{found['certificates']}"
+    release = threading.Event()
+    try:
+        code, found = full_check(backup_problem=lambda: release.wait(20), timeout=2)
+    finally:
+        release.set()
+    assert code == 1 and found["backup"] == ("✗", "the check gives no answer") and found["etcd"][0] == "✓", f"{code} {found}"
+    found = full_check(backup_problem=mock.Mock(side_effect=OSError("no\x1b[2J disk")))[1]
+    assert found["backup"] == ("✗", "the check failed: no [2J disk"), f"{found['backup']}"
+    assert set(monitor.CHECKS) - {"drill age"} == {name for names in monitor.GROUPS.values() for name in names} - {"last drill"}, \
+        "a check is in no group, so the full check never shows it"
+
+
+def check_last_drill():
+    def line(node="node3", **more):
+        code, found = full_check(node=node, **more)
+        assert code == (found["last drill"][0] == "✗"), f"{code} {found}"
+        return found["last drill"]
+
+    never = {**DRILLED, "since": DRILLED["succeeded"], "succeeded": None}
+    failed = {**DRILLED, "problem": "pg_amcheck failed"}
+    assert line(drilled=never)[0] == "–" and "none" in line(drilled=never)[1], line(drilled=never)
+    for node in ("node2", "node3"):
+        assert line(node, drilled=failed)[0] == "✗" and "pg_amcheck failed" in line(node, drilled=failed)[1], line(node, drilled=failed)
+    late = DRILLED["succeeded"] + 41 * DAY
+    assert line(now=late)[0] == "✗" and "41 days" in line(now=late)[1], line(now=late)
+    assert line(now=late, drilled=never)[0] == "✗", "a drill that never ran in 41 days is neutral"
+    other = line("node2", now=late)
+    assert other[0] == "–" and "2026-12-31" in other[1] and "node3" in other[1], other
+    assert "none" in line("node2", drilled=never)[1], line("node2", drilled=never)
 
 
 def issue_certificate(folder, name, days):
@@ -2203,6 +2365,8 @@ check_haproxy_health()
 check_menu()
 check_menu_frame()
 check_menu_terminal()
+check_menu_health()
+check_menu_health_terminal()
 check_update_node()
 check_update_typed_early()
 check_failover_typed_early()
@@ -2221,6 +2385,8 @@ check_served_certificates()
 check_alert_text()
 check_changing_problems()
 check_backup_alerts()
+check_full_check()
+check_last_drill()
 check_drill()
 check_drill_turns()
 check_drill_stopped_twice()

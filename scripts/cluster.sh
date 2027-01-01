@@ -40,8 +40,15 @@ logo_fits() {
   [ "${lines:-0}" -ge 40 ]
 }
 
+# ask SECONDS SERVICE COMMAND...
 # Also inside: ending the client alone leaves the command running in the container. --foreground: Ctrl-C reaches it.
-ask_db() { timeout --foreground -k 2 10 docker compose exec -T db timeout -k 1 8 "$@" < /dev/null; }
+ask() {
+  local limit=$1 service=$2
+  shift 2
+  timeout --foreground -k 2 $((limit + 2)) docker compose exec -T "$service" timeout -k 1 "$limit" "$@" < /dev/null
+}
+ask_db() { ask 8 db "$@"; }
+ask_compose() { timeout --foreground -k 2 10 docker compose "$@" < /dev/null; }
 printable() { stdbuf -o0 head -c 20000 | LC_ALL=C tr -cd '\11\12\40-\176'; }
 
 # A name comes from the cluster: nothing but a plain one may reach the terminal.
@@ -75,6 +82,7 @@ choices() {
   choice 1 "Cluster status" "any node"
   choice 2 "Test the access rules" "the primary's node"
   choice 3 "Update this node" "one at a time, the primary last"
+  choice h "Health and backup" "full check, test alert"
   heading "SETUP"
   choice 4 "Create secrets and certificates" "one machine, after .env is filled in"
   heading "MAJOR UPGRADE" "PostgreSQL 14 to 18"
@@ -93,6 +101,61 @@ status() {
   return "$code"
 }
 
+paint() { sed "s/^✓/$green✓$reset/; s/^✗/$red✗$reset/"; }
+
+# From the host: a container cannot see whether another one runs.
+services() {
+  local expected containers service state mark=✓ bad="" starting=""
+  if ! expected=$(ask_compose config --services 2> /dev/null) || [ -z "$expected" ] ||
+    ! containers=$(ask_compose ps -a \
+      --format '{{.Service}}|{{.State}}|{{.Health}}|{{.Label "com.docker.compose.oneoff"}}' 2> /dev/null); then
+    echo "✗ services     Docker Compose gives no answer: is Docker running, and .env complete?"
+    return 1
+  fi
+  while read -r service; do
+    state=$(awk -F '|' -v service="$service" '$1 == service && $4 != "True" { print $2 ($3 == "" ? "" : " " $3) }' <<< "$containers")
+    case "$state" in
+      "running healthy") ;;
+      "running starting") starting+=", $service starting" ;;
+      *) bad+=", $service ${state:-missing}" ;;
+    esac
+  done <<< "$expected"
+  if [ -n "$bad" ]; then mark=✗; elif [ -n "$starting" ]; then mark=–; fi
+  bad+=$starting
+  printf '%s services     %s\n' "$mark" "$(printable <<< "${bad#, }")"
+  [ "$mark" != ✗ ]
+}
+
+test_alert() { ask 30 monitor monitor.py test 2>&1 | printable; }
+
+# no_answer EXIT_CODE OUTPUT
+# An update is the cure for two causes only.
+no_answer() {
+  local why
+  case "$1 $2" in
+    *"is not running"*) why="is not running. Main menu, choice 3 updates this node" ;;
+    # The first words of its usage.
+    *"Tells a person"*) why="has an older image. Main menu, choice 3 updates this node" ;;
+    "124 "* | "137 "*) why="gives no answer in 100 seconds" ;;
+    *) why="gives no answer, exit code $1: $(printable <<< "$2" | awk 'NF { last = $0 } END { print last }')" ;;
+  esac
+  echo "✗ monitor      $why"
+}
+
+full_check() {
+  local code=0 answered=0 output
+  echo "Looking at everything once. A backup disk that hangs can take 90 seconds."
+  services | paint || code=1
+  output=$(ask 100 monitor monitor.py check 2>&1) || answered=$?
+  # Its texts are cleaned in monitor.py. What else is there comes from Docker or Python.
+  if ! grep -E '^(✓|✗|–) ' <<< "$output" | paint; then
+    no_answer "$answered" "$output" | paint
+    code=1
+  fi
+  [ "$answered" = 0 ] || code=1
+  return "$code"
+}
+
 run() {
   local code=0
   "$@" || code=$?
@@ -108,14 +171,38 @@ confirm() {
 
 secrets_question="Create what is missing of .env and certs/ for the addresses in"
 
+clear_screen() {
+  [ "$terminal" = yes ] || return 0
+  printf '\e[H\e[2J'
+  if logo_fits; then logo; fi
+}
+
 # The result stays on the screen until it was read.
 pause() {
   [ "$terminal" = yes ] || return 0
   # Enter pressed while the script was running would clear its result unread.
   drop_typed
   read -r -p "${dim}Enter: back to the menu$reset" || { echo; exit 0; }
-  printf '\e[H\e[2J'
-  if logo_fits; then logo; fi
+  clear_screen
+}
+
+health_menu() {
+  local choice
+  while true; do
+    frame
+    heading "HEALTH AND BACKUP" "${COMPOSE_ENV_FILES:-.env}"
+    choice 1 "Full check" "every check once, sends nothing"
+    choice 7 "Send a test alert" "to NTFY_URL"
+    choice b "Back" ""
+    read -r -p "${bold}Choice ›$reset " choice || { echo; exit 0; }
+    case "$choice" in
+      1) run full_check ;;
+      7) run test_alert ;;
+      b) return ;;
+      *) echo "There is no such choice." >&2 ;;
+    esac
+    pause
+  done
 }
 
 if logo_fits; then logo; fi
@@ -141,6 +228,11 @@ while true; do
     6) run scripts/update/test-upgrade.sh ;;
     7) if confirm "$secrets_question lab/common.env?"; then run scripts/init-secrets.sh lab/common.env; fi ;;
     8) run scripts/check-failover.sh ;;
+    h)
+      clear_screen
+      health_menu
+      clear_screen
+      continue ;;
     q) exit 0 ;;
     *) echo "There is no such choice." >&2 ;;
   esac

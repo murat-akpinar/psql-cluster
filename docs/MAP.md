@@ -33,5 +33,6 @@ Bookmarks, read in every session: one line per directory, no file or function li
 |---|---|
 | Küme bir düğümü kaybetmeye hazır mı | `docker/cluster.py healthy` |
 | Son yedek yeterince yeni mi, sonrasında WAL boşluğu var mı | `docker/cluster.py backup-check` |
+| Bütün izleme denetimlerinin şu anki sonucu, grup başına bir satır | `docker/monitor.py check` |
 | Son yedek gerçekten açılıyor mu | `docker/drill.py now` |
 | Sorudan önce terminale yazılanı atar | `scripts/drop-typed.sh` |
