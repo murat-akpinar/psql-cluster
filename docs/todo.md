@@ -277,7 +277,7 @@ Rules:
   - Agents: test-runner
   - Acceptance: with a refused setting the script stops and names `monitor`; an ntfy server that cannot be reached does not stop the update
 
-- [ ] Lint catches a `docker exec` that reads the caller's input
+- [x] Lint catches a `docker exec` that reads the caller's input
   - Why: `docker exec -T` and `-i` read standard input to the end; this bug was found and fixed in more than one script in Phase 2
   - Run: sonnet/medium
   - Agents: test-runner
@@ -309,7 +309,7 @@ Rules:
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: tests pass → `python3 -B image/test_cluster.py`
   - Acceptance: smoke run in the lab: set up, shut the primary down, bring it back → `cluster.py healthy` on all three nodes
-  - Acceptance: format and lint clean → `shellcheck scripts/*.sh scripts/update/*.sh image/entrypoint.sh`
+  - Acceptance: format and lint clean → `shellcheck scripts/*.sh scripts/update/*.sh image/entrypoint.sh && scripts/lint-exec-input.py scripts/*.sh scripts/update/*.sh image/entrypoint.sh`
   - Acceptance: image scan clean → `trivy image --ignore-unfixed --severity CRITICAL,HIGH <image>` for both images; exceptions are in `docs/decisions/009-imaj-taramasi.md`
   - Acceptance: no secret leaks → every match is looked at and none is a real value (code such as `password=payload.password` matches too; name the matches in **Verification**, a secret's value is never printed there) (Phase 1 scans the whole history, later phases start at the previous `chore: close phase` commit):
     `r=$(git log --grep='^chore: close phase' -1 --format=%H); [ -n "$r" ] && r="$r..HEAD"; git log -p $r -- . ':!.env.example' | grep -nEi "^\+.*(password|secret|token|api[_-]?key)[a-z_]*[[:space:]]*[:=][[:space:]]*[\"']?[^\$\"'[:space:]<{][^[:space:]]{5,}" | grep -vE 'environ|getenv|process\.env'`

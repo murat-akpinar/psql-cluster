@@ -918,6 +918,85 @@ def check_update_node():
     assert update_node("--force")[0] == 2
 
 
+def exec_lint(script):
+    """Exit code and output of lint-exec-input.py for the text of one script."""
+    lint = pathlib.Path(__file__).resolve().parent.parent / "scripts/lint-exec-input.py"
+    with tempfile.TemporaryDirectory() as temp:
+        path = pathlib.Path(temp, "x.sh")
+        path.write_text(script)
+        run = subprocess.run([lint, path], capture_output=True, text=True, timeout=30)
+        return run.returncode, run.stdout + run.stderr
+
+
+def check_exec_lint():
+    """A docker exec that would read the caller's input is found, on its line; one whose input is stated is not."""
+    bad = {
+        "docker exec -i c psql": 1,
+        "true\ndocker compose exec -T db psql": 2,
+        "docker exec -it c psql": 1,
+        "docker exec --interactive c psql": 1,
+        "docker exec -e A=b -u root -i c psql": 1,
+        "docker exec \\\n  -i c psql": 1,
+        "x=$(docker exec -i c psql)": 1,
+        'echo "$(docker exec -i c psql)" < f': 1,
+        "docker exec -i c psql; cat < f": 1,
+        "docker exec -i c psql | cat": 1,
+        "docker exec -i c psql || cat < f": 1,
+        "docker exec -i c psql 3< f": 1,
+        "docker exec -i c diff <(ls)": 1,
+        "docker exec -i c echo '< f'": 1,
+        "docker exec -i c ls # < f": 1,
+        "while read -r n; do\n  docker exec -i c psql\ndone < nodes": 2,
+        "(exec < /dev/null)\ndocker exec -i c psql": 2,
+        "docker exec -i c psql\nexec < /dev/null": 1,
+        "cat << 'END'\n(\nEND\ndocker exec -i c psql": 4,
+        'in_db() { docker exec -i c "$@"; }\nin_db ls < /dev/null\nin_db ls': 3,
+        'a() { docker exec -i c "$@"; }\nb() {\n  a "$@"\n}\nb ls': 5,
+        'in_db() { docker exec -i c "$@"; }\ntimed 5 in_db ls': 2,
+        "never_called() {\n  docker exec -i c ls\n}": 2,
+        "exec < nodes\ndocker exec -i c ls": 2,
+        "exec 3<&0 < /dev/null\nexec 0<&3\ndocker exec -i c ls": 3,
+        "exec 3<&0 < /dev/null\nexec <&3\ndocker exec -i c ls": 3,
+        "exec < /dev/null\nexec < nodes\ndocker exec -i c ls": 3,
+        "exec 3<&0 < /dev/null\nin_db() { docker exec -i c ls; }\nin_db\nexec <&3\nin_db": 5,
+        'in_db() { docker exec -i c "$@"; }\nin_db < /dev/null\nin_db>log': 3,
+        "exec < /dev/null\nwhile read -r n; do\n  docker exec -i c ls\ndone < nodes": 3,
+        "exec < /dev/null\ncat nodes | while read -r n; do\n  docker exec -i c ls\ndone": 3,
+        "exec < /dev/null\nin_db() { docker exec -i c ls; }\nwhile read -r n; do\n  for i in 1 2; do true; done\n  in_db\ndone <<< x": 5,
+        "docker exec --interactive=true c psql": 1,
+        "docker compose exec --no-tty=true db psql": 1,
+        'docker exec "${opts[@]}" -i c psql': 1,
+        "docker exec $flags -i c psql": 1,
+        'docker compose exec -u root "${opts[@]}" -T db psql': 1,
+        "docker exec -tiu root c psql": 1,
+    }
+    for script, line in bad.items():
+        code, shown = exec_lint(script + "\n")
+        assert code == 1 and f"x.sh:{line}: " in shown, f"not found on line {line}: {script!r}: {code} {shown}"
+    code, shown = exec_lint('a() { docker exec -i c "$@"; }\nmain() {\n  a ls\n  a ls < f\n  a id\n}\nmain\n')
+    assert "x.sh:7: " in shown and "line 1, 3)" in shown and "line 1, 5)" in shown, f"the calls in between are not named: {shown}"
+    good = [
+        "docker exec c ls", "docker exec c grep -i x f", "docker exec -d c ls",
+        "docker exec -i c psql < f", "docker exec -i c psql <<< 'SELECT 1'", "docker exec -i c psql 0< f",
+        "docker exec -i c psql << SQL\nSELECT 1;\nSQL", "docker exec -i c ls \\\n  < /dev/null",
+        "echo x | docker exec -i c cat", "echo x |\n  docker exec -i c cat", "{ echo x; } | docker exec -i c cat",
+        "exec 3<&0 < /dev/null\ndocker exec -i c ls", "# docker exec -i c ls", "echo 'docker exec -i c ls'",
+        'in_db() { docker exec -i c "$@"; }\nin_db ls < /dev/null\necho x | in_db cat\nin_db_old=1',
+        "case $1 in\n  a) docker exec -i c ls < f ;;\nesac", "x=${1#*|}; docker exec -i c ls < f",
+        "exec 3<&0 < /dev/null\nexec 3<&-\ndocker exec -i c ls", "exec < /dev/null\nnever_called() { docker exec -i c ls; }",
+        "exec < /dev/null\nfor i in 1 2; do docker exec -i c ls; done\nwhile read -r n; do true; done < nodes\ndocker exec -i c ls",
+        "exec < /dev/null\nwhile read -r n <&3; do docker exec -i c ls; done 3< nodes",
+        'docker exec "$c" grep -i x f', 'docker exec -u root "$c" grep -i x f', 'exec "$shell" -i',
+        "docker exec -t c ls", "docker exec -upostgres c psql", "docker exec -uadmin c psql", "docker exec --interactive=false c ls",
+        "(( a << 2 ))", 'echo "$((1<<2))"', "echo $(( (1 + 2) << 3 ))", "x=$(echo $((2 * (1 + 2)))); docker exec -i c ls < f",
+    ]
+    for script in good:
+        code, shown = exec_lint(script + "\n")
+        assert code == 0, f"its input is stated: {script!r}: {shown}"
+    code, shown = exec_lint("cat << END\ndocker exec -i c ls\n")
+    assert code == 1 and "x.sh" in shown, f"a script that cannot be read to its end passes: {shown}"
+
+
 SERVER = "18.7-1.pgdg13+1"
 # Lists what is installed; what an extension brings along is there once apt-get was called with EXTENSIONS.
 FAKE_DPKG_QUERY = """#!/bin/sh
@@ -1849,6 +1928,7 @@ check_profiles()
 check_update_node()
 check_update_refused()
 check_update_from_disk()
+check_exec_lint()
 check_extension_versions()
 check_notifications()
 check_alert_not_lost()

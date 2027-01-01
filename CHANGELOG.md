@@ -33,6 +33,7 @@
 - Replace the CA node by node without an outage
 - Change the passwords and the backup cipher without an outage
 - Stop a node update when the monitor does not keep running
+- Fail the lint on a docker exec that reads the caller's input
 
 ### Fixes
 
