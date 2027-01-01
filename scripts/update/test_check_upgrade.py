@@ -749,8 +749,9 @@ done
 kill -STOP "$pid" """
 
 
-def interrupt(old, temp, through, held, moment, again):
+def interrupt(old, temp, creation, moment, again):
     """Runs the check with a Ctrl-C at the moment: its exit code and the name of its temporary directory."""
+    through, held = creation
     env = old.env(TMPDIR=temp, **(through if moment == "the creation" else {}))
     run = subprocess.Popen([SCRIPT, NEW], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     name = temporary_name(temp)
@@ -787,8 +788,8 @@ def check_interrupted():
                                  "-c", r"\warn locked", "-c", "SELECT pg_sleep(100000)"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         assert lock.stderr.readline() == b"locked\n"
         for moment, again in (("the creation", False), (0.3, False), (0.6, True), ("the lock", True)):
-            with tempfile.TemporaryDirectory() as beside, held_creation(beside) as (through, held):
-                code, name = interrupt(old, temp, through, held, moment, again)
+            with tempfile.TemporaryDirectory() as beside, held_creation(beside) as creation:
+                code, name = interrupt(old, temp, creation, moment, again)
             assert code == 130, f"Ctrl-C at {moment} does not stop the check, it went on to its own end: {code}"
             assert not list(pathlib.Path(temp).iterdir()), f"Ctrl-C at {moment} leaves files behind"
             time.sleep(1)

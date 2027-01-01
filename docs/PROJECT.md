@@ -54,3 +54,4 @@ Type: service, scripts
 - 015-watchdog.md — watchdog yok; donan ya da ağı kopan primary üç sanal makinede denendi
 - 016-etcd-diski.md — etcd PostgreSQL ile aynı diskte; bir saatlik yükte lider değişmedi
 - 017-sertifika-denetimi.md — monitor, sertifikada dosyaya ek olarak servislerin sunduğuna da bakar
+- 018-fonksiyon-siniri.md — tek SQL sorgusu olan fonksiyon ve varsayılan değerli test yardımcısı uzunluk ve parametre sınırından muaf

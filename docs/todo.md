@@ -347,7 +347,7 @@ Rules:
   - Why: `.claude/rules/security.md` allows 50 lines; `check_init_secrets`, `check_snapshot_backup` and `check_exec_lint` of `image/test_cluster.py` are longer (phase 3 security review)
   - Run: sonnet/low
   - Agents: test-runner
-  - Acceptance: no function in `image/` or `scripts/` is longer than 50 lines; every assertion of the three functions is still there
+  - Acceptance: no function in `image/` or `scripts/` is longer than 50 lines (exceptions: decision 018); every assertion of the three functions is still there
 
 - [x] One list of hostile texts for the upgrade check
   - Why: three fixes of phase 3 (`9c5e8cc`, `9d38acf`, `a342ea5`) are of one kind: a name or a message of the old server was tried in one place only, with one example

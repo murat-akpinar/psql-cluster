@@ -19,8 +19,11 @@ SELECT '' IN (:'superuser', :'replication', :'rewind') AS empty \gset
 \if :empty
   DO $$ BEGIN RAISE EXCEPTION 'POSTGRES_PASSWORD, REPLICATION_PASSWORD or REWIND_PASSWORD is empty'; END $$;
 \endif
+-- --- START FEATURE: change-passwords ---
+-- All three in one transaction: with only some of them changed, nodes could not connect to each other.
 BEGIN;
 ALTER ROLE postgres PASSWORD :'superuser';
 ALTER ROLE replicator PASSWORD :'replication';
 ALTER ROLE rewind PASSWORD :'rewind';
 COMMIT;
+-- --- END FEATURE: change-passwords ---

@@ -14,6 +14,7 @@
 - Record that the certificate check asks the services, and which hosts an alert address may name
 - Mark the blocks that delete data or grant access
 - Mark the block that removes old backups
+- Mark the remaining blocks and record the limits' exceptions
 
 ### Features
 

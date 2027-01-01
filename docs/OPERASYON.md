@@ -566,7 +566,7 @@ Denemede üç düğüm sürekli yazarken yeni etikete, sonra eskisine geçirildi
 
 Aynı major içinde. Eski imaj makinede durduğu için yeniden derlenmez; PGDG eski paketleri kaldırmış olsa da çalışır. etcd ya da Patroni sürümü de değiştiyse önce onların notlarına bak.
 
-1. Üç makinede de eski dosyaları getir: `git checkout <eski commit> -- compose.yaml image haproxy`.
+1. Üç makinede de eski dosyaları getir: `git checkout <eski commit> -- compose.yaml docker haproxy`. Klasörün adı `1358ef6`'dan önceki commit'lerde `image`; orada `docker` yerine onu yaz.
 2. **Düğümler sağlıklıysa** sırayla, primary en son: `scripts/update-node.sh --no-build`. Eski imaj makinede yoksa hiçbir şeye dokunmadan durur.
 3. **Güncellenen düğüm açılmadıysa** betik onu da reddeder, çünkü küme sağlıklı değildir. Öteki **iki** düğümün ikisinde de bak:
 

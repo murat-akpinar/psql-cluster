@@ -18,12 +18,15 @@ Bookmarks, read in every session: one line per directory, no file or function li
 | `backup-retention` | `docker/cluster.py` |
 | `unfinished-push` | `docker/cluster.py` |
 | `client-access` | `docker/patroni.yml.tmpl` |
+| `replica-from-backup` | `docker/patroni.yml.tmpl` |
 | `pooler-lookup` | `docker/pgbouncer-role.sql` |
 | `close-databases` | `scripts/create-app.sql` |
 | `app-rights` | `scripts/create-app.sql` |
 | `snapshot-retention` | `scripts/snapshot-backup.sh` |
 | `drop-failover-check` | `scripts/check-failover.sh` |
 | `drop-access-check` | `scripts/check-access.sh` |
+| `change-passwords` | `scripts/change-passwords.sql` |
+| `rehearsal-clean-up` | `scripts/update/test-upgrade.sh` |
 
 ## Shared helpers
 | What it does | Where |

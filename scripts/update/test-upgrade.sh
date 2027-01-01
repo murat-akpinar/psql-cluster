@@ -308,6 +308,8 @@ step() {
   ok "$from -> $to: $(grep -c . "$work/after") tables and sequences are equal, pg_amcheck is clean, sequences and extensions work"
 }
 
+# --- START FEATURE: rehearsal-clean-up ---
+# Deletes containers, a volume and an image. Their names carry the random id of this run, so nothing else can match.
 cleanup() {
   # A second Ctrl-C must not stop this halfway; setsid keeps it away from docker too.
   trap '' INT TERM HUP
@@ -319,6 +321,7 @@ cleanup() {
     echo "Could not remove everything: docker rm -fv $old $bench; docker volume rm $volume; docker rmi $image" >&2
   fi
 }
+# --- END FEATURE: rehearsal-clean-up ---
 
 main() {
   # A PGSERVICE or PGHOSTADDR in this shell would lead check-upgrade.sh to a real server.

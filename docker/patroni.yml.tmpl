@@ -102,7 +102,7 @@ postgresql:
     restore_command: pgbackrest archive-get %f "%p"
   # --- START FEATURE: client-access ---
   # First match wins. No plain "host" line: connections without TLS are refused.
-  # Clients arrive from HAProxy, so the server sees a node address, not theirs.
+  # Through HAProxy the server sees a node address; a direct client on 5432 is seen with its own.
   pg_hba:
     - local all postgres peer
     - hostssl all postgres all reject
@@ -110,6 +110,9 @@ postgresql:
     - hostssl all all ${CLUSTER_CIDR} scram-sha-256
     - hostssl all all ${CLIENT_CIDR} scram-sha-256
   # --- END FEATURE: client-access ---
+  # --- START FEATURE: replica-from-backup ---
+  # Irreversible: overwrites the data directory and removes what is not in the backup. Patroni runs it only to make a
+  # node a replica.
   create_replica_methods: [pgbackrest, basebackup]
   pgbackrest:
     command: /usr/bin/pgbackrest --delta restore
@@ -117,3 +120,4 @@ postgresql:
     no_params: true
   basebackup:
     checkpoint: fast
+  # --- END FEATURE: replica-from-backup ---
