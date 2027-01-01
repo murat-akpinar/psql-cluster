@@ -56,5 +56,6 @@
 ### Tests
 
 - Fail when a password can reach PostgreSQL's log
+- Leave no core dumps behind
 
 

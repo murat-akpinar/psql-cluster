@@ -1537,7 +1537,8 @@ status: error
   backup: 20261231-144554F, status: invalid, total files checked: 974, total valid files: 973
     checksum invalid: 1"""
 GIB = 2**30
-SERVER_RUNS = 'touch "$PGHOST/up" && exec sleep 60'
+# It is stopped with SIGQUIT, and unlike postgres, sleep would leave a core dump.
+SERVER_RUNS = 'touch "$PGHOST/up" && ulimit -c 0 && exec sleep 60'
 # Waits for the server itself: the first pause of drill.py ends the test's turn.
 SERVER_ANSWERS = 'for _ in $(seq 40); do [ -e "$PGHOST/up" ] && echo f && exit; sleep 0.05; done; exit 2'
 

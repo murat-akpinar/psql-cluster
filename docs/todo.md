@@ -291,7 +291,7 @@ Rules:
   - Agents: test-runner
   - Acceptance: in the lab, five minutes of the primary's `db` log have no such line; a HAProxy that does not listen is still unhealthy
 
-- [ ] The tests leave no core dumps behind
+- [x] The tests leave no core dumps behind
   - Why: the drill tests stop a stand-in for `postgres` with SIGQUIT, and each run leaves about 15 `core.*` files in the current directory (541 in the repository root on 2027-01-01); run from `image/`, they make `check_passwords_not_logged` fail with a `UnicodeDecodeError` until they are deleted
   - Uses: `image/test_cluster.py` (`check_drill` and `Drill`)
   - Run: sonnet/medium
