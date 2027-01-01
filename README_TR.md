@@ -6,7 +6,7 @@ Docker Compose üzerinde üç düğümlü PostgreSQL kümesi: otomatik devralma,
 ve düğüm düğüm güncelleme.<br/>Seçmek zorunda kalırsa veri kaybetmek yerine yazmayı durdurur.
 
 [![License](https://img.shields.io/badge/license-MIT-1e1e2e?style=flat-square&labelColor=1e1e2e&color=94e2d5)](LICENSE)
-[![Status](https://img.shields.io/badge/status-early%20stage-1e1e2e?style=flat-square&labelColor=1e1e2e&color=f38ba8)](docs/todo.md)
+[![Release](https://img.shields.io/github/v/release/murat-akpinar/psql-cluster?style=flat-square&labelColor=1e1e2e&color=f38ba8)](https://github.com/murat-akpinar/psql-cluster/releases/latest)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18.7-1e1e2e?style=flat-square&labelColor=1e1e2e&color=4169E1&logo=postgresql&logoColor=fff)](https://www.postgresql.org)
 [![Patroni](https://img.shields.io/badge/Patroni-4.1.6-1e1e2e?style=flat-square&labelColor=1e1e2e&color=a6e3a1)](https://github.com/patroni/patroni)
 [![etcd](https://img.shields.io/badge/etcd-3.6.18-1e1e2e?style=flat-square&labelColor=1e1e2e&color=419EDA&logo=etcd&logoColor=fff)](https://etcd.io)
@@ -19,9 +19,8 @@ ve düğüm düğüm güncelleme.<br/>Seçmek zorunda kalırsa veri kaybetmek ye
 </div>
 
 > [!WARNING]
-> **Erken aşama: içine veri koymayın.** Üç sanal makinede kuruldu ve devralması denendi; uzun süreli yük altında henüz denenmedi.
-> Geri yükleme yalnızca lab'da, az veriyle denendi.
-> İlerleme: [docs/todo.md](docs/todo.md).
+> [v1.0.0](https://github.com/murat-akpinar/psql-cluster/releases/tag/v1.0.0) yayında. Uzun süreli yük altında ve büyük veriyle geri yükleme denenmedi; önemli veri koymadan önce kendi ortamınızda deneyin.
+> Değişiklikler: [CHANGELOG.md](CHANGELOG.md).
 
 ## Nasıl çalışır
 
@@ -50,7 +49,7 @@ HAProxy ve PgBouncer her düğümde çalışır; hangi düğümün adresi verili
 | **Yedek** | Haftalık tam, günlük fark, sürekli WAL arşivi, AES-256, yaklaşık dört hafta saklanır. |
 | **Geri yükleme tatbikatı** | Ayda bir, bir replika son yedeği ayrı bir volume'a geri yükler, açar ve `pg_amcheck` çalıştırır. Başarısız olursa ya da gecikirse uyarı gelir. |
 | **Düğümün silemediği yedek** | Deponun durduğu makine salt okunur snapshot alır (`scripts/snapshot-backup.sh`, Btrfs). Ele geçirilen bir düğüm depoyu boşaltabilir, snapshot'ları silemez. |
-| **Uyarı** | Takılan arşiv, eski yedek, dolan disk, kayıp düğüm, replikasyon gecikmesi ve başkaları [ntfy](https://ntfy.sh) ile telefonunuza gelir. `.env`'de `NTFY_URL`'i doldurun: [operasyon](docs/OPERASYON.md). |
+| **Uyarı** | Takılan arşiv, eski yedek, dolan disk, kayıp düğüm, replikasyon gecikmesi ve başkaları [ntfy](https://ntfy.sh) ile telefonunuza gelir. `.env`'de `NTFY_URL`'i doldurun: [izleme ve uyarı](docs/OPERASYON.md#i̇zleme-ve-uyarı). |
 | **Güncelleme** | `scripts/update-node.sh` tek düğümü günceller; küme o düğümü kaybetmeye hazır değilse başlamaz. `--no-build` eski imaja döner. `--handover-only` yalnızca primary'yi senkron replikaya devreder. |
 | **Menü** | `scripts/cluster.sh` işletim betiklerini numaralı tek bir menüden açar; üstünde kümenin sağlığı ve primary yazar. Her biri tek başına da çalışır. `9` primary'yi devreder, `10` bir uygulamanın veritabanını ve rollerini açar. `e` eklentileri listeler (`1`), kurar (`2`) ve günceller (`3`). `h` seçeneği ("Health and backup") her şeyi bir kez denetler (`monitor.py check`), konteynerleri ve son log satırlarını (`2`), bağlantıları ve replikasyon gecikmesini (`3`), yedekleri (`4`) gösterir, hemen yedek alır (`5`, `cluster.py backup-now`), geri yükleme tatbikatı yapar (`6`, `drill.py now`) ve deneme bildirimi yollar. |
 | **Major yükseltme ön kontrolü** | `scripts/update/check-upgrade.sh`, PostgreSQL 14'ten 18'e `pg_upgrade`'i neyin durduracağını ve hangi işlerin kalacağını listeler. Salt okunur. |
@@ -71,7 +70,7 @@ docker exec pg1-db-1 patronictl list main   # bir Leader, bir Sync Standby, bir 
 ```
 
 Tek makine yalnızca denemek içindir; yüksek erişilebilirlik üç makine ister. Adımları
-[operasyon](docs/OPERASYON.md) dokümanında.
+[üç makineye kurulum](docs/OPERASYON.md#üretim-üç-makine) bölümünde.
 
 ## Bağlanmak
 
@@ -133,11 +132,11 @@ docker compose rm -sf pgbouncer   # kapattıktan sonra; tek başına "up -d" onu
 ```
 
 Bu anahtardan önceki bir `.env`'de satır yoktur, bu da kapalı demektir. Kurulu bir kümeye PgBouncer eklemek için önce
-bir parola ve bir veritabanı rolü gerekir: [operasyon](docs/OPERASYON.md).
+bir parola ve bir veritabanı rolü gerekir: [PgBouncer eklemek](docs/OPERASYON.md#önceden-kurulmuş-kümeye-eklemek).
 
 - **HAProxy kapalıyken** load balancer'ınız yalnızca portun açık olduğuna değil, `https://<düğüm>:8008/primary`
   adresine bakmalı; yoksa yazmalar replikaya gider. Load balancer da yoksa libpq istemcileri üç düğümü `5432`
-  portuyla ve `target_session_attrs=read-write` ile yazar. Load balancer ayarları: [operasyon](docs/OPERASYON.md).
+  portuyla ve `target_session_attrs=read-write` ile yazar. [Load balancer ayarları](docs/OPERASYON.md#haproxy-yerine-load-balancer).
 - **HAProxy'siz PgBouncer** load balancer'ın adresini `PGBOUNCER_TARGET`'ta ister; yoksa durur ve nedenini yazar.
   HAProxy'yi kaldırmadan önce adresi yazıp `docker compose up -d --no-deps pgbouncer` çalıştırın.
 - **Havuz boyutu** `PGBOUNCER_POOL_SIZE`'dır (20): her düğümde kullanıcı ve veritabanı başına. Bir uygulama 200 bağlantının
@@ -159,7 +158,7 @@ docker compose exec db patronictl edit-config main --pg log_min_duration_stateme
 | `pg_stat_statements.track`: sorgu istatistikleri | `top` | `none` |
 
 `synchronous_mode` ve `synchronous_mode_strict` açık kalsın: commit'lerin kaybolmamasını bunlar sağlar.
-RAM ve diske göre bellek ayarları [operasyon](docs/OPERASYON.md) dokümanında.
+RAM ve diske göre bellek ayarları [donanıma göre ayarlar](docs/OPERASYON.md#donanıma-göre-ayarlar) bölümünde.
 
 ### Eklentiler
 
@@ -175,7 +174,9 @@ Kaldırmak için ters sırayla: `DROP EXTENSION`, sonra `shared_preload_librarie
 
 ## Dokümanlar
 
-[Operasyon](docs/OPERASYON.md) · [araştırma notları](docs/arastirma.md) · [kararlar](docs/decisions/)
+[Operasyon](docs/OPERASYON.md) · [araştırma notları](docs/arastirma.md) · [kararlar](docs/PROJECT.md#decisions)
+
+[Değişiklikler](CHANGELOG.md) · [Sürümler](https://github.com/murat-akpinar/psql-cluster/releases)
 
 ## Lisans
 

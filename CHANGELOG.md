@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- Announce v1.0.0 and link the READMEs to the exact sections
+
 ## 1.0.0 — 2027-01-01
 
 ### Documentation

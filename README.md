@@ -6,7 +6,7 @@ A three-node PostgreSQL cluster on Docker Compose with automatic failover, encry
 and node-by-node updates.<br/>When it has to choose, it stops writes rather than lose data.
 
 [![License](https://img.shields.io/badge/license-MIT-1e1e2e?style=flat-square&labelColor=1e1e2e&color=94e2d5)](LICENSE)
-[![Status](https://img.shields.io/badge/status-early%20stage-1e1e2e?style=flat-square&labelColor=1e1e2e&color=f38ba8)](docs/todo.md)
+[![Release](https://img.shields.io/github/v/release/murat-akpinar/psql-cluster?style=flat-square&labelColor=1e1e2e&color=f38ba8)](https://github.com/murat-akpinar/psql-cluster/releases/latest)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18.7-1e1e2e?style=flat-square&labelColor=1e1e2e&color=4169E1&logo=postgresql&logoColor=fff)](https://www.postgresql.org)
 [![Patroni](https://img.shields.io/badge/Patroni-4.1.6-1e1e2e?style=flat-square&labelColor=1e1e2e&color=a6e3a1)](https://github.com/patroni/patroni)
 [![etcd](https://img.shields.io/badge/etcd-3.6.18-1e1e2e?style=flat-square&labelColor=1e1e2e&color=419EDA&logo=etcd&logoColor=fff)](https://etcd.io)
@@ -19,9 +19,8 @@ and node-by-node updates.<br/>When it has to choose, it stops writes rather than
 </div>
 
 > [!WARNING]
-> **Early stage: don't put data in it.** It was installed on three virtual machines and survived a failover there; it has not run under long load yet.
-> Restore is tested only in the lab, with little data.
-> Progress: [docs/todo.md](docs/todo.md).
+> [v1.0.0](https://github.com/murat-akpinar/psql-cluster/releases/tag/v1.0.0) is out. It has not run under long load, and restore has not been tried with large data: try both in your own environment before you put important data in it.
+> What changed: [CHANGELOG.md](CHANGELOG.md).
 
 ## How it works
 
@@ -49,7 +48,7 @@ HAProxy and PgBouncer run on every node, so any node's address works. Both can b
 | **Backups** | Weekly full, daily differential, continuous WAL archive, AES-256, kept for about four weeks. |
 | **Restore drill** | Once a month a replica restores the last backup into a volume of its own, starts it and runs `pg_amcheck`. An alert comes when it fails or is overdue. |
 | **Backups a node can't delete** | The machine that holds the repository takes read-only snapshots of it (`scripts/snapshot-backup.sh`, Btrfs). A taken-over node can empty the repository, not the snapshots. |
-| **Alerts** | A failing archive, an old backup, a filling disk, a missing node, replication lag and more reach your phone through [ntfy](https://ntfy.sh). Set `NTFY_URL` in `.env`: [operations](docs/OPERASYON.md). |
+| **Alerts** | A failing archive, an old backup, a filling disk, a missing node, replication lag and more reach your phone through [ntfy](https://ntfy.sh). Set `NTFY_URL` in `.env`: [monitoring and alerts](docs/OPERASYON.md#i̇zleme-ve-uyarı). |
 | **Updates** | `scripts/update-node.sh` updates one node and refuses to start if the cluster can't spare it. `--no-build` goes back to the old image. `--handover-only` only hands the primary over to the synchronous standby. |
 | **Menu** | `scripts/cluster.sh` opens the operation scripts from one numbered menu, under a line that shows the health and the primary of the cluster. Each also runs on its own. Choice `9` hands the primary over, `10` creates the database and roles of an application. Choice `e` lists the extensions (`1`), installs one (`2`) and updates them (`3`). Choice `h`, "Health and backup", checks everything once (`monitor.py check`), shows the containers and their last log lines (`2`), the connections and the replication lag (`3`) and the backups (`4`), takes a backup now (`5`, `cluster.py backup-now`), runs a restore drill (`6`, `drill.py now`) and sends a test alert. |
 | **Major upgrade check** | `scripts/update/check-upgrade.sh` lists what would stop or follow a PostgreSQL 14 to 18 `pg_upgrade`. Read-only. |
@@ -70,7 +69,7 @@ docker exec pg1-db-1 patronictl list main   # one Leader, one Sync Standby, one 
 ```
 
 One machine is for trying it out; high availability needs three. For those steps see
-[operations](docs/OPERASYON.md) (Turkish).
+[installing on three machines](docs/OPERASYON.md#üretim-üç-makine) (Turkish).
 
 ## Connect
 
@@ -132,11 +131,11 @@ docker compose rm -sf pgbouncer   # after turning it off; "up -d" alone leaves i
 ```
 
 An `.env` from before this switch has no such line, which means off. Adding PgBouncer to a cluster that is already
-set up takes a password and a database role first: [operations](docs/OPERASYON.md).
+set up takes a password and a database role first: [adding PgBouncer](docs/OPERASYON.md#önceden-kurulmuş-kümeye-eklemek).
 
 - **Without HAProxy**, your load balancer must check `https://<node>:8008/primary`, not just an open port, or
   writes reach a replica. With no load balancer, libpq clients list all three nodes on port `5432` with
-  `target_session_attrs=read-write`. Load balancer settings: [operations](docs/OPERASYON.md).
+  `target_session_attrs=read-write`. [Load balancer settings](docs/OPERASYON.md#haproxy-yerine-load-balancer).
 - **PgBouncer without HAProxy** needs the load balancer's address in `PGBOUNCER_TARGET`; without one it stops and says so.
   Set it and run `docker compose up -d --no-deps pgbouncer` before you remove HAProxy.
 - **Pool size** is `PGBOUNCER_POOL_SIZE` (20) per user and database on each node, so one application uses at most 60 of
@@ -158,7 +157,7 @@ docker compose exec db patronictl edit-config main --pg log_min_duration_stateme
 | `pg_stat_statements.track`: query statistics | `top` | `none` |
 
 Leave `synchronous_mode` and `synchronous_mode_strict` on: they are what keeps commits from being lost.
-Memory settings by RAM and disk are in [operations](docs/OPERASYON.md).
+Memory settings by RAM and disk are in [settings by hardware](docs/OPERASYON.md#donanıma-göre-ayarlar).
 
 ### Extensions
 
@@ -174,7 +173,9 @@ To remove one, go backwards: `DROP EXTENSION`, then `shared_preload_libraries`, 
 
 ## Documentation
 
-In Turkish: [operations](docs/OPERASYON.md) · [research notes](docs/arastirma.md) · [decisions](docs/decisions/)
+In Turkish: [operations](docs/OPERASYON.md) · [research notes](docs/arastirma.md) · [decisions](docs/PROJECT.md#decisions)
+
+[Changelog](CHANGELOG.md) · [Releases](https://github.com/murat-akpinar/psql-cluster/releases)
 
 ## License
 
