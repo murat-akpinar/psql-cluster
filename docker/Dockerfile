@@ -3,9 +3,9 @@
 FROM gcr.io/etcd-development/etcd:v3.6.18 AS etcd
 
 FROM postgres:18.7-trixie
-# Space separated PGDG packages with their exact version, e.g. "postgresql-18-pgvector=1.0.0-1.pgdg13+1".
+# Space separated PGDG packages with their exact version, found with scripts/cluster.sh, choice e, then 4.
 # Must be the same on every node: a promoted replica without the library is broken.
-ARG EXTENSIONS=""
+ARG EXTENSIONS="postgresql-18-pgvector=1.0.0-1.pgdg13+1"
 # EXTENSIONS is unquoted on purpose: it is a word list. The server is named again so that no extension can upgrade it.
 # gosu is only for a start as root, which never happens here.
 RUN for extension in ${EXTENSIONS}; do \

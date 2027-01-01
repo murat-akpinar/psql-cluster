@@ -88,7 +88,7 @@ choices() {
   choice 3 "Update this node" "one at a time, the primary last"
   choice 9 "Hand the primary over" "the primary's node; cuts connections"
   choice 10 "Create an application's database" "the primary's node; two passwords"
-  choice e "Extensions" "list, install, update"
+  choice e "Extensions" "list, install, update, find"
   choice h "Health and backup" "checks, logs, connections, backups"
   heading "SETUP"
   choice 4 "Create secrets and certificates" "one machine, after .env is filled in"
@@ -348,10 +348,10 @@ PGPASSWORD=$PATRONI_REWIND_PASSWORD exec psql -XAtqF ' ' -c 'SELECT name, defaul
 SH
 }
 
-# on_every_node LINES, each with a name and a version
+# on_every_node LINES, each with a name and a version, or a name alone for any version
 # From .env, not from patronictl: a node that is down is missing there after a while.
 on_every_node() {
-  local code=0 advice="" node available name version found
+  local code=0 advice="" anywhere="" node available name version found
   for node in 1 2 3; do
     if ! available=$(node_extensions "$node"); then
       echo "node$node gives no answer."
@@ -360,12 +360,14 @@ on_every_node() {
     fi
     while read -r name version; do
       found=$(awk -v name="$name" '$1 == name { print $2 }' <<< "$available")
-      [ "$found" != "$version" ] || continue
+      [ -z "$found$version" ] || anywhere=yes
+      if [ -n "$found" ] && [ "$found" = "${version:-$found}" ]; then continue; fi
       code=1 advice="Without the same version on every node its queries fail after a handover. Main menu, choice 3 updates a node."
-      if [ -n "$found" ]; then echo "node$node has $name $found, not $version."; else echo "node$node does not have $name $version."; fi
+      if [ -n "$found" ]; then echo "node$node has $name $found, not $version."; else echo "node$node does not have $name${version:+ $version}."; fi
     done <<< "$1"
   done
-  [ -z "$advice" ] || echo "$advice"
+  # An update brings nothing that no node has.
+  [ -z "$anywhere" ] || [ -z "$advice" ] || echo "$advice"
   return "$code"
 }
 
@@ -379,7 +381,11 @@ SET search_path = pg_catalog, pg_temp;
 SELECT default_version, installed_version FROM pg_available_extensions WHERE name::text = :'extension';
 SQL
   ) || { echo "PostgreSQL gives no answer."; return 1; }
-  [ -n "$found" ] || { echo "This extension is not in the image. Choice 1 lists what is."; return 1; }
+  if [ -z "$found" ]; then
+    echo "This extension is not in the image of this node. Choice 1 lists what is, choice 4 finds the package of another."
+    if [[ $2 =~ ^[A-Za-z0-9_-]+$ ]]; then on_every_node "$2" || true; fi
+    return 1
+  fi
   IFS='|' read -r version installed <<< "$found"
   [ -z "$installed" ] || { echo "It is installed already, version $installed."; return 1; }
   on_every_node "$2 $version" || return
@@ -454,6 +460,57 @@ SQL
   return "$code"
 }
 
+# look_up_package IMAGE NAME [PINNED PACKAGE...]
+# The package and what PGDG brings along with it, as NAME=VERSION. Simulated like the build in docker/Dockerfile installs it.
+# The time limit outside is for the download of the image, which BuildKit does not leave behind.
+look_up_package() {
+  local image=$1
+  shift
+  timeout --foreground -k 5 300 docker run --rm -i --quiet --user root --security-opt no-new-privileges "$image" \
+    timeout -k 1 90 sh -s "$@" << 'SH'
+name=$1 package=postgresql-$PG_MAJOR-$1
+shift
+# Without the option it ends with 0 although nothing was loaded.
+apt-get update -qq --error-on=any < /dev/null || { echo "The package lists could not be loaded. Is there a network?"; exit 1; }
+if [ -z "$(apt-cache madison "$package")" ]; then
+  echo "PGDG has no such package: $package. Names that contain it:"
+  apt-cache pkgnames "postgresql-$PG_MAJOR-" | grep -F -e "$name" | grep -v -e '-dbgsym$' | sort || echo "none"
+  exit 1
+fi
+plan=$(apt-get install -s --no-install-recommends "postgresql-$PG_MAJOR=$PG_VERSION" "$@" "$package" < /dev/null) || { printf '%s\n' "$plan"; exit 1; }
+printf '%s\n' "$plan" | sed -nE 's/^Inst ([^ ]+) (\[[^]]*\] )?\(([^ ]*\.pgdg[^ ]*) .*/\1=\3/p'
+SH
+}
+
+# find_package NAME: says what to change and changes nothing, since these files come from git.
+find_package() {
+  local code=0 base pinned known output package image next="a new tag" list
+  base=$(sed -n 's/^FROM \(postgres:[^ ]*\)$/\1/p' docker/Dockerfile)
+  pinned=$(sed -n 's/^ARG EXTENSIONS="\(.*\)"$/\1/p' docker/Dockerfile)
+  image=$(sed -n 's/^ *image: \(psql-cluster:.*\)/\1/p' compose.yaml)
+  known=$(tr ' ' '\n' <<< "$pinned" | grep -E "^postgresql-[0-9]+-$1=") || true
+  if [ -n "$known" ]; then echo "It is in docker/Dockerfile already: $known"; return; fi
+  read -r -a list <<< "$pinned"
+  output=$(cleaned look_up_package "$base" "$1" "${list[@]}") || code=$?
+  if [ "$code" != 0 ]; then
+    printf '%s\n' "$output"
+    case "$code" in 124 | 137) echo "No answer in time." ;; esac
+    return "$code"
+  fi
+  while read -r package; do
+    if [[ $package =~ ^[a-z0-9][a-z0-9.+-]*=[A-Za-z0-9.+:~-]+$ && " $pinned " != *" $package "* ]]; then pinned+=" $package"; fi
+  done <<< "$output"
+  if [[ "$pinned " != *"-$1="* ]]; then printf 'This answer is not understood:\n%s\n' "$output"; return 1; fi
+  if [[ $image =~ ^(.*-)([0-9]+)$ ]]; then next="${BASH_REMATCH[1]}$((10#${BASH_REMATCH[2]} + 1))"; fi
+  cat << TEXT
+1. docker/Dockerfile, the same on every node:
+  ARG EXTENSIONS="${pinned# }"
+2. compose.yaml, the tag of the image: $image → $next
+3. Main menu, choice 3 on one node after the other, the primary last.
+4. Choice 2 here, on the primary's node. Some have to be loaded at the start of the server first: docs/OPERASYON.md, "Eklenti kurmak", step 3.
+TEXT
+}
+
 run() {
   local code=0
   "$@" || code=$?
@@ -518,6 +575,18 @@ ask_update() {
   if confirm "Update them in the database $database?"; then run update_extensions "$database" "$updates"; fi
 }
 
+ask_package() {
+  local name
+  echo "The name of the package without \"postgresql-18-\": pgvector, cron, postgis-3."
+  read -r -p "Package: " name || { echo; exit 0; }
+  if ! (LC_ALL=C; [[ $name =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]); then
+    echo "A name is 1 to 63 lower case letters, digits or \"-\", and does not start with \"-\"." >&2
+    return
+  fi
+  echo "Asking PGDG in a throwaway container. The first time it also downloads the base image."
+  run find_package "$name"
+}
+
 secrets_question="Create what is missing of .env and certs/ for the addresses in"
 
 clear_screen() {
@@ -578,12 +647,14 @@ extension_menu() {
     choice 1 "List" "installed per database, and in the image"
     choice 2 "Install one" "the primary's node"
     choice 3 "Update to the version in the image" "the primary's node"
+    choice 4 "Find the package of a new one" "any node; changes nothing"
     choice b "Back" ""
     read -r -p "${bold}Choice ›$reset " choice || { echo; exit 0; }
     case "$choice" in
       1) run list_extensions ;;
       2) ask_install ;;
       3) ask_update ;;
+      4) ask_package ;;
       b) return ;;
       *) echo "There is no such choice." >&2 ;;
     esac

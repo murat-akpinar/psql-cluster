@@ -50,6 +50,7 @@
 - Hand the primary over from the menu
 - Create the database and roles of an application from the menu
 - List, install and update extensions from the menu
+- Find the package of an extension from the menu and include pgvector
 
 ### Fixes
 

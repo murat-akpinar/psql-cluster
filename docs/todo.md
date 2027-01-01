@@ -509,7 +509,7 @@ Rules:
   - Acceptance: in the lab `pg_trgm` installed through the menu answers on all three nodes
   - Acceptance: `README.md`, `README_TR.md` and "Eklenti kurmak" of `docs/OPERASYON.md` name the choices
 
-- [ ] The menu finds the package of a new extension, and pgvector is in the image
+- [x] The menu finds the package of a new extension, and pgvector is in the image
   - Why: an extension that is not in the image needs an exact package version in `docker/Dockerfile` and a new tag, the same on every node. The user chose pgvector as the example
   - Uses: `extension_menu`, `run`, `cleaned`, `ARG EXTENSIONS` of `docker/Dockerfile`, `scripts/update-node.sh`
   - Produces: choice 4 of `extension_menu`; `EXTENSIONS` with pgvector; the next image tag

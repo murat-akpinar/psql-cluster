@@ -1116,17 +1116,19 @@ etcd çoğunluğu yitirdiği için sağ kalan düğüm yazma kabul etmez. İkisi
 
 ## Eklenti kurmak
 
-Örnek: pgvector. Hangi veritabanında ne kurulu, imajda ne var: herhangi bir düğümde `scripts/cluster.sh` → `e` → `1`. İmajda zaten olanlar (pg_trgm, hstore…) için yalnızca 4. adım yeter.
+pgvector imajda hazır gelir. Hangi veritabanında ne kurulu, imajda ne var: herhangi bir düğümde `scripts/cluster.sh` → `e` → `1`. İmajda zaten olanlar (pgvector, pg_trgm, hstore…) için yalnızca 4. adım yeter. Aşağıdaki örnek: PostGIS.
 
-1. Paketin tam sürümünü bul (ilk satır en yenisi):
+1. Paketi bul: `scripts/cluster.sh` → `e` → `4`, paketin adı `postgresql-18-` olmadan (`cron`, `postgis-3`). Eklentinin adı paketinkinden farklı olabilir (`vector` → `pgvector`); ad tutmazsa menü onu içeren paketleri yazar. PGDG'ye geçici bir konteynerden sorar, hiçbir dosyayı değiştirmez; yazılacak `ARG EXTENSIONS` satırını ve yeni etiketi gösterir.
+
+   Satırı `docker/Dockerfile`'a, etiketi `compose.yaml`'a yaz. İkisi üç düğümde de aynı olsun: bir kez değiştir, commit et, öteki düğümlere git ile al.
+
+   Listedeki bir paketi yeni sürüme geçirirken sürümleri elle bul (ilk satır en yenisi):
 
    ```bash
    docker run --rm --user root postgres:18.7-trixie bash -c 'apt-get update -qq; apt-cache madison postgresql-18-pgvector'
    ```
 
-   `docker/Dockerfile`: `ARG EXTENSIONS="postgresql-18-pgvector=1.0.0-1.pgdg13+1"`, birden çoksa arada boşluk; `compose.yaml`: etiketi artır. Dockerfile üç düğümde de aynı olsun.
-
-   Sürümsüz ya da `*` ile yazılırsa derleme durur: düğümler başka günlerde derlenince aynı etiketle farklı sürüm alırdı. Eklenti PGDG'den başka paket de getiriyorsa (h3 → `libh3-1`; PostGIS → `postgresql-18-postgis-3-scripts`, GDAL, GEOS, PROJ) derleme onları yazıp durur; onları da listeye ekle. Yazılan sürüm apt'ın seçtiği **en yenisidir**: `-scripts` gibi eş paketlere ana paketin sürümünü ver, yoksa kitaplık ile SQL tarafı uyuşmaz ve derleme bunu görmez.
+   Sürümsüz ya da `*` ile yazılırsa derleme durur: düğümler başka günlerde derlenince aynı etiketle farklı sürüm alırdı. Eklenti PGDG'den başka paket de getiriyorsa (h3 → `libh3-1`; PostGIS → `postgresql-18-postgis-3-scripts`, GDAL, GEOS, PROJ) derleme, listede olmayanları yazıp durur. `e` → `4` onları satıra kendisi ekler. Elle ekliyorsan: derlemenin yazdığı sürüm apt'ın seçtiği **en yenisidir**, `-scripts` gibi eş paketlere ana paketin sürümünü ver, yoksa kitaplık ile SQL tarafı uyuşmaz ve derleme bunu görmez.
 
    Eklenti daha yeni bir PostgreSQL istiyorsa derleme yine durur; önce minor güncellemeyi yap.
 2. **Üç düğümde de**, primary en son: `scripts/update-node.sh`.
@@ -1140,11 +1142,13 @@ etcd çoğunluğu yitirdiği için sağ kalan düğüm yazma kabul etmez. İkisi
    Debian'ın kendi deposundan gelen kitaplıklar denetlenmez. PostGIS gibi çok kitaplık getirenlerde imajı bir kez derleyip üç düğüme böyle taşı.
 3. Yalnızca `shared_preload_libraries` isteyenlerde (pg_cron, pgAudit, TimescaleDB):
    `patronictl edit-config main --pg shared_preload_libraries=pg_stat_statements,pg_cron`, sonra yukarıdaki sırayla restart. Komut listeyi baştan yazar: önce `patronictl show-config main` ile bak, var olanları da yaz.
-4. Primary'nin düğümünde `scripts/cluster.sh` → `e` → `2`. Veritabanını ve eklentinin adını (`vector`) sorar, `public` şemasına kurar. Önce üç düğüme de sorar: birinde eklenti yoksa, sürümü farklıysa ya da düğüm cevap vermiyorsa adını yazar ve kurmaz. Başka eklenti isteyeni (earthdistance → cube) PostgreSQL reddeder; önce onu kur.
+
+   pg_cron yalnızca `cron.database_name`'de yazan veritabanına kurulur (varsayılan `postgres`); başkası için aynı komuta `--pg cron.database_name=VERITABANI` ekle.
+4. Primary'nin düğümünde `scripts/cluster.sh` → `e` → `2`. Veritabanını ve eklentinin adını (`postgis`) sorar, `public` şemasına kurar (kendi şemasını belirleyen, örneğin pg_cron, oraya gider). Önce üç düğüme de sorar: birinde eklenti yoksa, sürümü farklıysa ya da düğüm cevap vermiyorsa adını yazar ve kurmaz. Başka eklenti isteyeni (earthdistance → cube) PostgreSQL reddeder; önce onu kur.
 
    Eklentinin betiği superuser olarak çalışır. PostgreSQL'in güvenilir (`trusted`) saymadığı bir eklentide, menü sorudan önce veritabanının sahibini (`UYGULAMA_owner`) ve betiğin baktığı şemalara nesne koyabilen diğer rolleri yazar: kötü yazılmış bir betik onların koyduğu fonksiyonu superuser olarak çalıştırabilir. O rollere güvenmiyorsan kurma.
 
-   Menüsüz, ilgili veritabanında: `CREATE EXTENSION vector;`. Düğümleri bu yol denetlemez.
+   Menüsüz, ilgili veritabanında: `CREATE EXTENSION postgis;`. Düğümleri bu yol denetlemez.
 
 **Güncellemek:** yeni sürümlü imaj üç düğüme de kurulunca `e` → `3`. O veritabanında imajdakinden eski kalan eklentileri sayar, düğümleri denetler, onaydan sonra hepsini tek işlemde günceller (`ALTER EXTENSION ... UPDATE`); biri hata verirse hiçbiri değişmez. 50 saniyede bitmezse sunucu keser; büyük bir eklentiyi o zaman elle güncelle. TimescaleDB kendi dokümanına göre yeni bir oturumun ilk komutu olarak güncellenmek ister; onu `e` → `3`'ten önce elle güncelle: `psql -X -d VERITABANI -c 'ALTER EXTENSION timescaledb UPDATE'` (burada denenmedi). "may still take effect" yazarsa işlem senkron replikayı bekliyor olabilir: `e` → `1`'e bak. Eski sürüme yalnızca geri yüklemeyle dönülür.
 

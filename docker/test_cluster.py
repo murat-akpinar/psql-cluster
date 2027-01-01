@@ -938,6 +938,7 @@ MENU_DOCKER = """#!/bin/sh
 input=""
 case "$*" in "compose exec drill"*|"compose exec -e"*) ;; *) input=$(cat) ;; esac
 case "$*" in
+  "run "*) printf 'docker %s\\n' "$*" >> "$CALLS"; [ -z "$CUT" ] || exit "$CUT"; while [ "$1" != timeout ]; do shift; done; printf '%s' "$input" | PATH="$APT:$PATH" "$@"; exit ;;
   *NODE_NAME*) printf '%s' "$FRAME"; exit "$FRAME_CODE" ;;
   "compose config --services") printf '%s' "$SERVICES"; exit ;;
   "compose ps -a"*) printf '%s' "$CONTAINERS"; exit ;;
@@ -964,6 +965,35 @@ esac
 printf '%s' "$STATUS"
 sleep "${SLOW:-0}"
 exit "$EXIT_CODE"
+"""
+
+
+# What apt 3.0 says in postgres:18.7-trixie, shortened. The versions in the list of packages come from the real one.
+MENU_APT = {"apt-get": """#!/bin/sh
+case "$*" in
+  update*) [ -z "$NO_NETWORK" ] || { echo "E: Failed to fetch http://apt.postgresql.org  Temporary failure\x1b[2J resolving" >&2; case "$*" in *--error-on=any*) exit 100 ;; esac; exit 0; } ;;
+  install*" -s "*) echo "install $*" >> "$CALLS"
+    [ -z "$UNMET" ] || { echo "Inst $UNMET (1.pgdg13+1 PostgreSQL)"; [ "${UNMET_CODE:-100}" != 0 ] || echo "Inst --option-cron (1.pgdg13+1 PostgreSQL)"; exit "${UNMET_CODE:-100}"; }
+    echo "Inst libgmp10 (2:6.3.0+dfsg-3 Debian:13.8/stable [amd64])"
+    for package; do case "$package" in
+      *-pgvector=*|*-pgvector) echo "Inst postgresql-18-pgvector (1.0.0-1.pgdg13+1 PostgreSQL for Debian/Ubuntu repository:trixie-pgdg [amd64])" ;;
+      *-cron) echo "Inst postgresql-18-cron (1.6.8-2.pgdg13+1 PostgreSQL for Debian/Ubuntu repository:trixie-pgdg [amd64])" ;;
+      *-h3) echo "Inst libh3-1 [4.4.1-2.pgdg13+1] (4.5.0-1.pgdg13+1 PostgreSQL for Debian/Ubuntu repository:trixie-pgdg [amd64]) []"
+        echo "Inst postgresql-18-h3 (4.2.3-6.pgdg13+1 PostgreSQL for Debian/Ubuntu repository:trixie-pgdg [amd64])" ;;
+    esac; done ;;
+  *) exit 99 ;;
+esac
+""", "apt-cache": """#!/bin/sh
+packages="postgresql-18-cron postgresql-18-h3 postgresql-18-pgvector postgresql-18-pgvector-dbgsym"
+case "$1" in
+  madison) for package in $packages; do [ "$package" != "$2" ] || echo "$package | 1 | http://apt.postgresql.org/pub/repos/apt trixie-pgdg/main amd64 Packages"; done ;;
+  pkgnames) printf '%s\\n' $packages ;;
+  *) exit 99 ;;
+esac
+"""}
+MENU_DOCKERFILE = """FROM gcr.io/etcd-development/etcd:v3.6.18 AS etcd
+FROM postgres:18.7-trixie
+ARG EXTENSIONS="{}"
 """
 
 
@@ -997,7 +1027,7 @@ def in_terminal(command, typed, env, arguments=()):
     return os.waitstatus_to_exitcode(status), shown
 
 
-def menu(typed, exit_code=0, env_file=True, frame="node1\n" + MENU_MEMBERS, frame_code=0, **more):
+def menu(typed, exit_code=0, env_file=True, frame="node1\n" + MENU_MEMBERS, frame_code=0, pinned="", tag="18.7-9", **more):
     """Exit code, output and calls of cluster.sh, started in another directory, with scripts that only ask and report."""
     source = pathlib.Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory() as temp:
@@ -1012,8 +1042,16 @@ def menu(typed, exit_code=0, env_file=True, frame="node1\n" + MENU_MEMBERS, fram
         shutil.copy(source / "scripts/create-app.sql", root / "scripts")
         for name in {call.split()[0] for call in MENU.values()}:
             executable(root / "scripts" / name, f'#!/bin/bash\nread -r answer\necho "{name}${{*:+ $*}} [$answer]" >> {calls}\nexit {exit_code}\n')
-        executable(root / "docker", MENU_DOCKER)
-        env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TERM": "xterm-256color", "CALLS": str(calls),
+        for folder in ("bin", "apt", "docker"):
+            (root / folder).mkdir()
+        executable(root / "bin/docker", MENU_DOCKER)
+        for name, text in MENU_APT.items():
+            executable(root / "apt" / name, text)
+        kept = {root / "docker/Dockerfile": MENU_DOCKERFILE.format(pinned), root / "compose.yaml": f"x-node:\n  image: psql-cluster:{tag}\n"}
+        for path, text in kept.items():
+            path.write_text(text)
+        env = {**os.environ, "PATH": f"{root}/bin:{os.environ['PATH']}", "TERM": "xterm-256color", "CALLS": str(calls),
+               "APT": str(root / "apt"), "PG_MAJOR": "18", "PG_VERSION": "18.7-1.pgdg13+5", "NO_NETWORK": "", "UNMET": "",
                "EXIT_CODE": str(exit_code), "STATUS": "", "FRAME": frame, "FRAME_CODE": str(frame_code), "SERVICES": "etcd\ndb\n", "CONTAINERS": MENU_CONTAINERS, "FOUND": "✓ etcd\n",
                "FOUND_CODE": "0", "FOUND_ERROR": "", "INPUTS": "", "CREATED": "", "CREATED_CODE": "0", "ROLE": "leader", "LOST_AT": "", "WARNING": "", "CUT": "", "LOOK_CODE": "0", "SICK": "", "EXISTING": "", "EXISTING_CODE": "0",
                "MISSING": "", "MISSING_CODE": "0", "PASSWORD_CODE": "0", **more}
@@ -1021,6 +1059,7 @@ def menu(typed, exit_code=0, env_file=True, frame="node1\n" + MENU_MEMBERS, fram
             return *in_terminal(str(root / "scripts/cluster.sh"), typed, env), calls.read_text().splitlines()
         run = subprocess.run([root / "scripts/cluster.sh"], cwd="/", input=typed, text=True, errors="backslashreplace", capture_output=True,
                              timeout=30, env=env)
+        assert all(path.read_text() == text for path, text in kept.items()), "the menu changed a file that comes from git"
         return run.returncode, run.stdout + run.stderr, calls.read_text().splitlines()
 
 
@@ -2579,6 +2618,11 @@ def check_extension_refused(server):
     for name in ("", "a b", "$(x)", '"; DROP', "nothing", "pg_trg", "x" * 80, "gone"):
         code, shown, _ = server.menu(f"e\n2\nshop\n{name}\ny\nb\nq\n")
         assert code == 0 and "not in the image" in shown and ASKED not in shown and "Nothing was done" in shown, f"{name!r}: {shown}"
+        assert "updates a node" not in shown, f"no node has {name!r}, so an update does not bring it: {shown}"
+    # In the middle of an update the primary lacks it too: it comes last.
+    _, shown, _ = server.menu("e\n2\nshop\nvector\ny\nb\nq\n", IMAGE1=server.image + "vector 1.0.0\n")
+    assert "node2 does not have vector.\nnode3 does not have vector.\n" in shown and "node1 does" not in shown and "choice 3 updates a node" in shown, shown
+    assert ASKED not in shown and "Nothing was done" in shown, shown
     _, shown, _ = server.menu("e\n2\nshop\ndemo\ny\nb\nq\n")
     assert "installed already" in shown and ASKED not in shown, shown
     # Only its library on every node lets a replica take over.
@@ -2624,6 +2668,32 @@ def check_extension_updated(server):
     assert " ".join(server.installed()) == "demo 1.1 gone 1.0 other 3 pg_trgm 1.6 stuck 2.0", server.installed()
     _, shown, _ = server.menu("e\n3\nshop\ny\nb\nq\n")
     assert "Nothing to update" in shown and ASKED not in shown, shown
+
+
+def check_menu_package():
+    vector, cron = "postgresql-18-pgvector=1.0.0-1.pgdg13+1", "postgresql-18-cron=1.6.8-2.pgdg13+1"
+    for pinned, name, line in (("", "pgvector", vector), (vector, "cron", f"{vector} {cron}"),
+                               ("", "h3", "libh3-1=4.5.0-1.pgdg13+1 postgresql-18-h3=4.2.3-6.pgdg13+1")):
+        code, shown, calls = menu(f"e\n4\n{name}\nb\nq\n", pinned=pinned)
+        assert code == 0 and "✓ Done" in shown and f'\n  ARG EXTENSIONS="{line}"\n' in shown, f"{name}: {shown}"
+        assert "psql-cluster:18.7-9 → psql-cluster:18.7-10" in shown and "the primary last" in shown, shown
+        assert " --rm " in calls[0] and " postgres:18.7-trixie " in calls[0] and "-v" not in calls[0].split(), calls
+        # As the build does it: the server stays, and what is pinned already counts.
+        assert "postgresql-18=18.7-1.pgdg13+5" in calls[1] and pinned in calls[1], calls
+    assert "psql-cluster:test → a new tag" in menu("e\n4\ncron\nb\nq\n", tag="test")[1], "a tag without a number"
+    for name in ("", "a b", "$(x)", "pg_cron", "Cron", "-cron", "cron=1", "../x", "ç", "x" * 80):
+        code, shown, calls = menu(f"e\n4\n{name}\nb\nq\n")
+        assert (code, calls) == (0, []) and "lower case letters" in shown and "ARG" not in shown, f"{name!r}: {calls} {shown}"
+    assert menu("e\n4\n")[::2] == (0, []), "the end of the input"
+    _, shown, calls = menu("e\n4\npgvector\nb\nq\n", pinned=f"{cron} {vector}")
+    assert calls == [] and f"already: {vector}" in shown, f"{calls} {shown}"
+    for name, fake, text in (("vector", {}, "postgresql-18-pgvector\n"), ("nothing", {}, "no such package"),
+                             ("cron", {"NO_NETWORK": "1"}, "could not be loaded"), ("cron", {"UNMET": "Unmet dependencies"}, "Unmet dependencies"),
+                             ("cron", {"PG_MAJOR": ""}, "no such package"), ("cron", {"CUT": "124"}, "No answer in time"),
+                             ("cron", {"UNMET": "strange", "UNMET_CODE": "0"}, "not understood")):
+        _, shown, _ = menu(f"e\n4\n{name}\nb\nq\n", **fake)
+        assert text in shown and "Failed" in shown and "ARG" not in shown and "✓ Done" not in shown, f"{name}, {fake}: {shown}"
+        assert "\x1b" not in shown and "dbgsym" not in shown, repr(shown)
 
 
 def check_menu_extensions():
@@ -2861,6 +2931,7 @@ check_drill_stopped_twice()
 check_drill_interrupted(signal.SIGTERM)
 check_drill_interrupted(signal.SIGINT)
 check_create_app()
+check_menu_package()
 check_menu_extensions()
 check_change_passwords()
 check_snapshot_backup()
