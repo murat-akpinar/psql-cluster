@@ -51,7 +51,7 @@ HAProxy and PgBouncer run on every node, so any node's address works. Both can b
 | **Backups a node can't delete** | The machine that holds the repository takes read-only snapshots of it (`scripts/snapshot-backup.sh`, Btrfs). A taken-over node can empty the repository, not the snapshots. |
 | **Alerts** | A failing archive, an old backup, a filling disk, a missing node, replication lag and more reach your phone through [ntfy](https://ntfy.sh). Set `NTFY_URL` in `.env`: [operations](docs/OPERASYON.md). |
 | **Updates** | `scripts/update-node.sh` updates one node and refuses to start if the cluster can't spare it. `--no-build` goes back to the old image. `--handover-only` only hands the primary over to the synchronous standby. |
-| **Menu** | `scripts/cluster.sh` opens the operation scripts from one numbered menu, under a line that shows the health and the primary of the cluster. Each also runs on its own. Choice `9` hands the primary over, `10` creates the database and roles of an application. Choice `h`, "Health and backup", checks everything once (`monitor.py check`), shows the containers and their last log lines (`2`), the connections and the replication lag (`3`) and the backups (`4`), takes a backup now (`5`, `cluster.py backup-now`), runs a restore drill (`6`, `drill.py now`) and sends a test alert. |
+| **Menu** | `scripts/cluster.sh` opens the operation scripts from one numbered menu, under a line that shows the health and the primary of the cluster. Each also runs on its own. Choice `9` hands the primary over, `10` creates the database and roles of an application. Choice `e` lists the extensions (`1`), installs one (`2`) and updates them (`3`). Choice `h`, "Health and backup", checks everything once (`monitor.py check`), shows the containers and their last log lines (`2`), the connections and the replication lag (`3`) and the backups (`4`), takes a backup now (`5`, `cluster.py backup-now`), runs a restore drill (`6`, `drill.py now`) and sends a test alert. |
 | **Major upgrade check** | `scripts/update/check-upgrade.sh` lists what would stop or follow a PostgreSQL 14 to 18 `pg_upgrade`. Read-only. |
 | **Major upgrade rehearsal** | `scripts/update/test-upgrade.sh` takes planted data from 14 over 16 to 18 in throwaway containers and compares every table. |
 | **Security** | TLS everywhere, client certificates for etcd, no network login for `postgres`, non-root read-only containers. |
@@ -165,7 +165,9 @@ PGDG has about 200 packages for PostgreSQL 18 (pgvector, PostGIS, pg_cron…).
 
 1. Add the package with its exact version to `EXTENSIONS` in `docker/Dockerfile`, e.g. `postgresql-18-pgvector=1.0.0-1.pgdg13+1`, and raise the image tag in `compose.yaml`.
 2. Run `scripts/update-node.sh` on all three nodes, the primary last.
-3. Run `CREATE EXTENSION` on the primary. Some, such as pg_cron, must first be added to `shared_preload_libraries`.
+3. On the primary's node: `scripts/cluster.sh`, choice `e`, then `2`. It asks for the database and the extension, and refuses if a node does not have the same version. Some, such as pg_cron, must first be added to `shared_preload_libraries`.
+
+`e` → `1` lists what is installed in each database and what the image has. After an image with a newer version, `e` → `3` updates them. The menu drops none, because that can take columns with it.
 
 To remove one, go backwards: `DROP EXTENSION`, then `shared_preload_libraries`, then the package.
 

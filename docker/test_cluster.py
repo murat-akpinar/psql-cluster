@@ -930,6 +930,9 @@ main\tnode3\t127.0.0.13\tLeader\trunning\t38
 MENU_CONTAINERS = "db|running|healthy|False\netcd|running|healthy|False\n"
 # The questions of the status frame and of the full check are answered here and kept out of the calls.
 # Without -T the input is the terminal, which has no end.
+# WARNING: what Docker Compose says on the way. CUT: the exit code of a change that did not end in time.
+# LOST_AT: 3 makes the third look at the role find a replica.
+# For extensions: IMAGE1 to IMAGE3 are what each node has, without one it does not answer. The rest is asked of the server in CONTAINER.
 # For a new application: ROLE is this node's, EXISTING what has the name already, MISSING the roles without a password.
 MENU_DOCKER = """#!/bin/sh
 input=""
@@ -943,9 +946,15 @@ esac
 printf 'docker %s\\n' "$*" >> "$CALLS"
 [ -z "$INPUTS" ] || printf '%s\\0' "$input" >> "$INPUTS"
 case "$*" in
-  *"cluster.py role") printf '%s\\n' "$ROLE"; exit "$LOOK_CODE" ;;
+  *"cluster.py role") [ "$(grep -c "cluster.py role" "$CALLS")" != "$LOST_AT" ] || ROLE=replica; printf '%s\\n' "$ROLE"; exit "$LOOK_CODE" ;;
   *"cluster.py healthy") [ -z "$SICK" ] || { printf '%s\\n' "$SICK"; exit 1; } ;;
   *'\\password'*) printf 'Enter new password: '; read -r password; exit "$PASSWORD_CODE" ;;
+esac
+case "$input" in *user=rewind*) for node; do :; done; printenv "IMAGE$node"; exit ;; esac
+case "$*" in *" env PGDATABASE="*) printf '%s' "$WARNING" >&2 ;; esac
+case "$input" in *transaction_timeout*) [ -z "$CUT" ] || exit "$CUT" ;; esac
+case "$*" in
+  *" env PGDATABASE="*) shift 4; printf '%s' "$input" | "$DOCKER" exec -i "$CONTAINER" "$@"; exit ;;
 esac
 case "$input" in
   *"CREATE DATABASE"*) echo create >> "$CALLS"; printf '%s' "$CREATED"; exit "$CREATED_CODE" ;;
@@ -1006,7 +1015,7 @@ def menu(typed, exit_code=0, env_file=True, frame="node1\n" + MENU_MEMBERS, fram
         executable(root / "docker", MENU_DOCKER)
         env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TERM": "xterm-256color", "CALLS": str(calls),
                "EXIT_CODE": str(exit_code), "STATUS": "", "FRAME": frame, "FRAME_CODE": str(frame_code), "SERVICES": "etcd\ndb\n", "CONTAINERS": MENU_CONTAINERS, "FOUND": "✓ etcd\n",
-               "FOUND_CODE": "0", "FOUND_ERROR": "", "INPUTS": "", "CREATED": "", "CREATED_CODE": "0", "ROLE": "leader", "LOOK_CODE": "0", "SICK": "", "EXISTING": "", "EXISTING_CODE": "0",
+               "FOUND_CODE": "0", "FOUND_ERROR": "", "INPUTS": "", "CREATED": "", "CREATED_CODE": "0", "ROLE": "leader", "LOST_AT": "", "WARNING": "", "CUT": "", "LOOK_CODE": "0", "SICK": "", "EXISTING": "", "EXISTING_CODE": "0",
                "MISSING": "", "MISSING_CODE": "0", "PASSWORD_CODE": "0", **more}
         if not isinstance(typed, str):
             return *in_terminal(str(root / "scripts/cluster.sh"), typed, env), calls.read_text().splitlines()
@@ -2436,6 +2445,7 @@ def throwaway_postgres():
                               input=sql, capture_output=True, text=True, timeout=30)
         return done.returncode, done.stdout + done.stderr
 
+    run.container = name
     try:
         # The server of the image's first setup does not listen on TCP.
         until = time.monotonic() + 60
@@ -2469,6 +2479,168 @@ class CreateApp:
 
     def create_refused(self, reason, app):
         self.refused(reason, "postgres", "postgres", self.script, "-v", f"app={app}")
+
+
+# What is in the image: name, file and its content.
+EXTENSION_FILES = {
+    "demo.control": "default_version = '1.1'", "demo--1.0.sql": "CREATE TABLE demo_1 ();", "demo--1.0--1.1.sql": "CREATE TABLE demo_2 ();",
+    "other.control": "default_version = '3'", "other--2.sql": "SELECT 1;", "other--2--3.sql": "SELECT 1;",
+    "stuck.control": "default_version = '1.0'", "stuck--1.0.sql": "SELECT 1;", "stuck--2.0.sql": "SELECT 1;",
+    "gone.control": "default_version = '1.0'", "gone--1.0.sql": "SELECT 1;",
+    "apart.control": "default_version = '1.0'\nschema = 'nowhere'", "apart--1.0.sql": "SELECT 1;",
+    "needs.control": "default_version = '1.0'\nrequires = 'cube'", "needs--1.0.sql": "SELECT 1;",
+    # What the scripts of pg_cron and pgAudit for PostgreSQL 18 end with when the library is not loaded.
+    "cron.control": "default_version = '1.0'", "cron--1.0.sql": "SELECT pg_catalog.current_setting('cron.database_name');",
+    "audit.control": "default_version = '1.0'",
+    "audit--1.0.sql": "DO $$ BEGIN RAISE EXCEPTION 'pgaudit must be loaded via shared_preload_libraries'; END $$;",
+}
+
+
+# Said right before the question, which bash shows on a terminal only.
+ASKED = "Every node has"
+
+
+class Extensions(CreateApp):
+    """The menu in front of the throwaway server, and what is installed there afterwards."""
+
+    def __init__(self, run):
+        super().__init__(run)
+        write = "cd /usr/share/postgresql/18/extension && printf '%s\\n' \"$2\" > \"$1\""
+        for name, text in EXTENSION_FILES.items():
+            subprocess.run(["docker", "exec", run.container, "sh", "-c", write, "sh", name, text], check=True, timeout=30)
+        self.image = self.works("postgres", "postgres", "SELECT name || ' ' || default_version FROM pg_available_extensions")
+        self.fake = {"CONTAINER": run.container, "DOCKER": shutil.which("docker"), **{f"IMAGE{node}": self.image for node in (1, 2, 3)}}
+
+    def menu(self, typed, **more):
+        return menu(typed, **{**self.fake, **more})
+
+    def installed(self, database="shop"):
+        return self.works("postgres", f"dbname='{database}'", "SELECT extname, extversion FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1").replace("|", " ").split()
+
+
+def check_extensions_listed(server):
+    # A replica may look too.
+    code, shown, _ = server.menu("e\n1\nb\nq\n", ROLE="replica", SICK="node3 is stopped")
+    assert code == 0 and "✓ Done" in shown, shown
+    shop = shown.split("\nshop \n")[1].split("\n\n")[0]
+    assert [line.split(maxsplit=2) for line in shop.splitlines()] == [
+        ["demo", "1.0", "↑ the image has 1.1: choice 3 updates it"], ["gone", "1.0", "✗ not in the image of this node"],
+        ["other", "2", "↑ the image has 3: choice 3 updates it"],
+        ["plpgsql", "1.0"], ["stuck", "2.0", "✗ the image has 1.0, and no way from 2.0 to it"]], shop
+    for database in ("a=b", "postgres", "template1", "My Shop"):
+        assert f"\n{database} \n  plpgsql " in shown, f"{database} is missing: {shown}"
+    ready = " ".join(shown.split("READY TO INSTALL")[1].split("✓ Done")[0].split())
+    assert "demo 1.1, " in ready and "pg_trgm 1.6, " in ready and "gone" not in ready, ready
+    assert max(map(len, shown.splitlines())) <= 100, "the list is not wrapped"
+    _, shown, _ = server.menu("e\n1\nb\nq\n", CONTAINER="no-such-container")
+    assert "Failed" in shown and "✓ Done" not in shown, f"no answer is shown as an empty list: {shown}"
+
+
+def check_extension_warnings(server):
+    _, shown, _ = server.menu("e\n1\nb\nq\n", WARNING='level=warning msg="no\x1b[2J variable"\n')
+    assert "✓ Done" in shown and 'variable" \n' not in shown and "\x1b" not in shown, f"a warning is taken for a database: {shown!r}"
+    before = server.installed()
+    # The owner of a database can put a function where the script of an extension looks for one.
+    # It may have taken back its own right since, and the schema may not exist yet. What an extension requires is searched too.
+    server.works("postgres", "My Shop", "CREATE ROLE guest LOGIN; CREATE SCHEMA parts; GRANT CREATE ON SCHEMA parts TO guest; CREATE EXTENSION cube SCHEMA parts")
+    for hidden in (False, True):
+        if hidden:
+            server.works("shop_owner", "shop", "REVOKE CREATE ON SCHEMA public FROM pg_database_owner, shop_owner")
+        for typed, warned in (("2\nshop\npageinspect", "shop_owner"), ("2\nshop\npg_trgm", ""), ("2\na=b\npageinspect", ""), ("3\nshop", "shop_owner"),
+                              ("2\nshop\napart", "shop_owner"), ("2\nMy Shop\nneeds", "guest"), ("2\nMy Shop\npageinspect", "")):
+            _, shown, _ = server.menu(f"e\n{typed}\nn\nb\nq\n")
+            named = re.search("Go on only if you trust .*: (.*)", shown)
+            assert ASKED in shown and (named[1] if named else "") == warned, f"{typed!r}, {hidden}: {shown}"
+    server.works("shop_owner", "shop", "GRANT CREATE ON SCHEMA public TO pg_database_owner")
+    for typed in ("2\nshop\npg_trgm", "3\nshop"):
+        _, shown, _ = server.menu(f"e\n{typed}\nn\nb\nq\n")
+        assert "Ctrl-C does not stop it" in shown, shown
+    # A commit that waits for the synchronous standby goes on without the client.
+    for typed in ("2\nshop\npg_trgm", "3\nshop"):
+        for code in ("124", "137"):
+            _, shown, _ = server.menu(f"e\n{typed}\ny\nb\nq\n", CUT=code)
+            assert "may still take effect" in shown and f"exit code {code}" in shown, shown
+    assert server.installed() == before
+
+
+def check_extension_refused(server):
+    before = server.installed()
+    for choice, answers in (("2", "pg_trgm\ny\n"), ("3", "y\n")):
+        for name in ("", "a b", "$(x)", '"; DROP', "nothing", "template0", "dbname=postgres", "sho", "s.op", "x" * 80, "-e"):
+            code, shown, calls = server.menu(f"e\n{choice}\n{name}\n{answers}b\nq\n")
+            assert code == 0 and "no such database" in shown and ASKED not in shown and "Nothing was done" in shown, f"{choice}, {name!r}: {shown}"
+        for reason, (fake, text) in {"a replica": ({"ROLE": "replica"}, "not the primary"), "no role": ({"ROLE": "", "LOOK_CODE": "1"}, "not the primary"),
+                                     "a sick cluster": ({"SICK": "node3 is st\x1b[2Jopped"}, "node3 is st[2Jopped")}.items():
+            code, shown, calls = server.menu(f"e\n{choice}\nshop\n{answers}b\nq\n", **fake)
+            assert text in shown and ASKED not in shown and "Nothing was done" in shown and "\x1b" not in shown, f"{choice}, {reason}: {shown!r}"
+        for typed in (f"e\n{choice}\n", "e\n2\nshop\n", "e\n"):
+            code, shown, _ = server.menu(typed)
+            assert code == 0 and ASKED not in shown, f"the end of the input after {typed!r}: {code} {shown}"
+    for name in ("", "a b", "$(x)", '"; DROP', "nothing", "pg_trg", "x" * 80, "gone"):
+        code, shown, _ = server.menu(f"e\n2\nshop\n{name}\ny\nb\nq\n")
+        assert code == 0 and "not in the image" in shown and ASKED not in shown and "Nothing was done" in shown, f"{name!r}: {shown}"
+    _, shown, _ = server.menu("e\n2\nshop\ndemo\ny\nb\nq\n")
+    assert "installed already" in shown and ASKED not in shown, shown
+    # Only its library on every node lets a replica take over.
+    older = {"IMAGE2": server.image.replace("pg_trgm 1.6", "pg_trgm 1.5").replace("demo 1.1", "demo 1.0")}
+    lacks = {"IMAGE3": server.image.replace("pg_trgm 1.6\n", "").replace("demo 1.1\n", "")}
+    for typed, name, version, old in (("2\nshop\npg_trgm", "pg_trgm", "1.6", "1.5"), ("3\nshop", "demo", "1.1", "1.0")):
+        for fake, text in ((older, f"node2 has {name} {old}, not {version}"), (lacks, f"node3 does not have {name} {version}"),
+                           ({"IMAGE1": ""}, f"node1 does not have {name}"), ({**older, **lacks}, f"node3 does not have {name}"),
+                           ({"IMAGE2": None}, "node2 gives no answer")):
+            fakes = {**server.fake, **fake}
+            code, shown, _ = menu(f"e\n{typed}\ny\nb\nq\n", **{key: value for key, value in fakes.items() if value is not None})
+            assert code == 0 and text in shown and ASKED not in shown and "Nothing was done" in shown, f"{fake.keys()}: {shown}"
+        for answer in ("", "n\n", "yes\n"):
+            code, shown, _ = server.menu(f"e\n{typed}\n{answer}")
+            assert code == 0 and ASKED in shown and "Nothing was done" in shown, f"{typed!r}, {answer!r}: {shown}"
+        code, shown, _ = server.menu(f"e\n{typed}\ny\nb\nq\n", LOST_AT="3")
+        assert ASKED in shown and "not the primary" in shown and "✓ Done" not in shown, f"{typed!r}: no second look after the question: {shown}"
+    assert server.installed() == before, f"something was changed without a yes: {server.installed()}"
+
+
+def check_extension_installed(server):
+    steps = [("Choice", "e\n"), ("Choice", "2\n"), ("Database", "shop\n"), ("Extension", "pg_trgm\ny\n"), ("[y/N]", "n\n"), ("Enter: back", "\n"), ("Choice", "b\n"), ("Choice", "q\n")]
+    code, shown, _ = server.menu(steps)
+    assert code == 0 and "pg_trgm" not in server.installed(), f"a y typed before the question installed it: {shown!r}"
+    for database, name in (("shop", "pg_trgm"), ("My Shop", "uuid-ossp"), ("a=b", "pg_trgm")):
+        code, shown, _ = server.menu(f"e\n2\n{database}\n{name}\ny\nb\nq\n")
+        assert code == 0 and "✓ Done" in shown and name in server.installed(database), f"{name} in {database}: {shown}"
+    assert server.works("postgres", "shop", "SELECT extnamespace::regnamespace FROM pg_extension WHERE extname = 'pg_trgm'") == "public\n"
+    for name, reason in (("cron", 'unrecognized configuration parameter "cron.database_name"'), ("audit", "must be loaded via shared_preload_libraries")):
+        code, shown, _ = server.menu(f"e\n2\nshop\n{name}\ny\nb\nq\n")
+        assert reason in shown and "Eklenti kurmak" in shown and "✓ Done" not in shown, shown
+    # It needs cube: what comes along would not have been asked of the nodes.
+    code, shown, _ = server.menu("e\n2\nshop\nearthdistance\ny\nb\nq\n")
+    assert 'required extension "cube" is not installed' in shown and "Eklenti kurmak" not in shown and "✓ Done" not in shown, shown
+    assert not {"cron", "audit", "cube", "earthdistance"} & set(server.installed()), server.installed()
+
+
+def check_extension_updated(server):
+    code, shown, _ = server.menu("e\n3\nshop\ny\nb\nq\n")
+    assert code == 0 and "✓ Done" in shown, shown
+    asked = shown[:shown.index("✓ Done")]
+    assert "demo 1.0 → 1.1" in asked and "other 2 → 3" in asked and "stuck" not in asked and "gone" not in asked, asked
+    assert " ".join(server.installed()) == "demo 1.1 gone 1.0 other 3 pg_trgm 1.6 stuck 2.0", server.installed()
+    _, shown, _ = server.menu("e\n3\nshop\ny\nb\nq\n")
+    assert "Nothing to update" in shown and ASKED not in shown, shown
+
+
+def check_menu_extensions():
+    with throwaway_postgres() as run:
+        server = Extensions(run)
+        for database in ("shop", "a=b", "My Shop"):
+            server.works("postgres", "postgres", f'CREATE DATABASE "{database}"')
+        server.works("postgres", "shop", """CREATE EXTENSION demo VERSION '1.0'; CREATE EXTENSION other VERSION '2'; CREATE EXTENSION stuck VERSION '2.0'; CREATE EXTENSION gone;
+            CREATE FUNCTION public.planted(name, text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'the planted function ran'; END $$;
+            CREATE OPERATOR public.|| (LEFTARG = name, RIGHTARG = text, FUNCTION = public.planted);
+            CREATE FUNCTION public.format(text, name, text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'the planted function ran'; END $$""")
+        subprocess.run(["docker", "exec", run.container, "rm", "/usr/share/postgresql/18/extension/gone.control"], check=True, timeout=30)
+        server.image = server.image.replace("gone 1.0\n", "")
+        server.works("postgres", "postgres", "CREATE ROLE shop_owner LOGIN; ALTER DATABASE shop OWNER TO shop_owner")
+        for check in (check_extensions_listed, check_extension_warnings, check_extension_refused, check_extension_installed, check_extension_updated):
+            check(server)
+    assert "DROP EXTENSION" not in (CreateApp.source / "scripts/cluster.sh").read_text()
 
 
 def check_app_permissions(server):
@@ -2689,6 +2861,7 @@ check_drill_stopped_twice()
 check_drill_interrupted(signal.SIGTERM)
 check_drill_interrupted(signal.SIGINT)
 check_create_app()
+check_menu_extensions()
 check_change_passwords()
 check_snapshot_backup()
 print("ok")

@@ -493,7 +493,7 @@ Rules:
   - Acceptance: the password step carries the marker `app-passwords`, listed in `docs/MAP.md`. The main menu still fits 24 lines and 80 columns
   - Acceptance: `README.md`, `README_TR.md` and "Bağlanmak" of `docs/OPERASYON.md` name the choice, and their `\password` commands get the quotes
 
-- [ ] Choice `e` lists, installs and updates extensions
+- [x] Choice `e` lists, installs and updates extensions
   - Why: `CREATE EXTENSION` reaches the replicas by itself, the files of the extension do not; a node without them cannot run queries that use it after it is promoted
   - Uses: `heading`, `choice`, `run`, `confirm`, `ask_db`, `cleaned`, `pause`, `menu()`; `cluster.py role`, `cluster.py healthy`; `patronictl list` for the nodes; "Eklenti kurmak" of `docs/OPERASYON.md`
   - Produces: `extension_menu` in `scripts/cluster.sh` with choices 1 to 3 and `b`

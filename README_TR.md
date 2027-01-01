@@ -52,7 +52,7 @@ HAProxy ve PgBouncer her düğümde çalışır; hangi düğümün adresi verili
 | **Düğümün silemediği yedek** | Deponun durduğu makine salt okunur snapshot alır (`scripts/snapshot-backup.sh`, Btrfs). Ele geçirilen bir düğüm depoyu boşaltabilir, snapshot'ları silemez. |
 | **Uyarı** | Takılan arşiv, eski yedek, dolan disk, kayıp düğüm, replikasyon gecikmesi ve başkaları [ntfy](https://ntfy.sh) ile telefonunuza gelir. `.env`'de `NTFY_URL`'i doldurun: [operasyon](docs/OPERASYON.md). |
 | **Güncelleme** | `scripts/update-node.sh` tek düğümü günceller; küme o düğümü kaybetmeye hazır değilse başlamaz. `--no-build` eski imaja döner. `--handover-only` yalnızca primary'yi senkron replikaya devreder. |
-| **Menü** | `scripts/cluster.sh` işletim betiklerini numaralı tek bir menüden açar; üstünde kümenin sağlığı ve primary yazar. Her biri tek başına da çalışır. `9` primary'yi devreder, `10` bir uygulamanın veritabanını ve rollerini açar. `h` seçeneği ("Health and backup") her şeyi bir kez denetler (`monitor.py check`), konteynerleri ve son log satırlarını (`2`), bağlantıları ve replikasyon gecikmesini (`3`), yedekleri (`4`) gösterir, hemen yedek alır (`5`, `cluster.py backup-now`), geri yükleme tatbikatı yapar (`6`, `drill.py now`) ve deneme bildirimi yollar. |
+| **Menü** | `scripts/cluster.sh` işletim betiklerini numaralı tek bir menüden açar; üstünde kümenin sağlığı ve primary yazar. Her biri tek başına da çalışır. `9` primary'yi devreder, `10` bir uygulamanın veritabanını ve rollerini açar. `e` eklentileri listeler (`1`), kurar (`2`) ve günceller (`3`). `h` seçeneği ("Health and backup") her şeyi bir kez denetler (`monitor.py check`), konteynerleri ve son log satırlarını (`2`), bağlantıları ve replikasyon gecikmesini (`3`), yedekleri (`4`) gösterir, hemen yedek alır (`5`, `cluster.py backup-now`), geri yükleme tatbikatı yapar (`6`, `drill.py now`) ve deneme bildirimi yollar. |
 | **Major yükseltme ön kontrolü** | `scripts/update/check-upgrade.sh`, PostgreSQL 14'ten 18'e `pg_upgrade`'i neyin durduracağını ve hangi işlerin kalacağını listeler. Salt okunur. |
 | **Major yükseltme provası** | `scripts/update/test-upgrade.sh`, örnek veriyi geçici konteynerlerde 14'ten 16 üzerinden 18'e taşır ve her tabloyu karşılaştırır. |
 | **Güvenlik** | Her yerde TLS, etcd için istemci sertifikası, `postgres` ağdan giremez, root olmayan salt okunur container'lar. |
@@ -166,7 +166,9 @@ PGDG'de PostgreSQL 18 için yaklaşık 200 paket var (pgvector, PostGIS, pg_cron
 
 1. Paketi tam sürümüyle `docker/Dockerfile` içindeki `EXTENSIONS`'a ekleyin (örnek: `postgresql-18-pgvector=1.0.0-1.pgdg13+1`), `compose.yaml`'da imaj etiketini artırın.
 2. Üç düğümde de `scripts/update-node.sh` çalıştırın, primary en son.
-3. Primary'de `CREATE EXTENSION` çalıştırın. pg_cron gibi bazıları önce `shared_preload_libraries`'e eklenmeli.
+3. Primary'nin düğümünde: `scripts/cluster.sh`, seçenek `e`, sonra `2`. Veritabanını ve eklentiyi sorar; bir düğümde aynı sürüm yoksa kurmaz. pg_cron gibi bazıları önce `shared_preload_libraries`'e eklenmeli.
+
+`e` → `1`, her veritabanında kurulu olanları ve imajda bulunanları listeler. Daha yeni sürüm getiren bir imajdan sonra `e` → `3` günceller. Menü eklenti kaldırmaz, çünkü kolonları da silebilir.
 
 Kaldırmak için ters sırayla: `DROP EXTENSION`, sonra `shared_preload_libraries`, en son paket.
 

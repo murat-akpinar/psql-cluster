@@ -1116,7 +1116,7 @@ etcd çoğunluğu yitirdiği için sağ kalan düğüm yazma kabul etmez. İkisi
 
 ## Eklenti kurmak
 
-Örnek: pgvector.
+Örnek: pgvector. Hangi veritabanında ne kurulu, imajda ne var: herhangi bir düğümde `scripts/cluster.sh` → `e` → `1`. İmajda zaten olanlar (pg_trgm, hstore…) için yalnızca 4. adım yeter.
 
 1. Paketin tam sürümünü bul (ilk satır en yenisi):
 
@@ -1140,6 +1140,14 @@ etcd çoğunluğu yitirdiği için sağ kalan düğüm yazma kabul etmez. İkisi
    Debian'ın kendi deposundan gelen kitaplıklar denetlenmez. PostGIS gibi çok kitaplık getirenlerde imajı bir kez derleyip üç düğüme böyle taşı.
 3. Yalnızca `shared_preload_libraries` isteyenlerde (pg_cron, pgAudit, TimescaleDB):
    `patronictl edit-config main --pg shared_preload_libraries=pg_stat_statements,pg_cron`, sonra yukarıdaki sırayla restart. Komut listeyi baştan yazar: önce `patronictl show-config main` ile bak, var olanları da yaz.
-4. Primary'de, ilgili veritabanında: `CREATE EXTENSION vector;`
+4. Primary'nin düğümünde `scripts/cluster.sh` → `e` → `2`. Veritabanını ve eklentinin adını (`vector`) sorar, `public` şemasına kurar. Önce üç düğüme de sorar: birinde eklenti yoksa, sürümü farklıysa ya da düğüm cevap vermiyorsa adını yazar ve kurmaz. Başka eklenti isteyeni (earthdistance → cube) PostgreSQL reddeder; önce onu kur.
+
+   Eklentinin betiği superuser olarak çalışır. PostgreSQL'in güvenilir (`trusted`) saymadığı bir eklentide, menü sorudan önce veritabanının sahibini (`UYGULAMA_owner`) ve betiğin baktığı şemalara nesne koyabilen diğer rolleri yazar: kötü yazılmış bir betik onların koyduğu fonksiyonu superuser olarak çalıştırabilir. O rollere güvenmiyorsan kurma.
+
+   Menüsüz, ilgili veritabanında: `CREATE EXTENSION vector;`. Düğümleri bu yol denetlemez.
+
+**Güncellemek:** yeni sürümlü imaj üç düğüme de kurulunca `e` → `3`. O veritabanında imajdakinden eski kalan eklentileri sayar, düğümleri denetler, onaydan sonra hepsini tek işlemde günceller (`ALTER EXTENSION ... UPDATE`); biri hata verirse hiçbiri değişmez. 50 saniyede bitmezse sunucu keser; büyük bir eklentiyi o zaman elle güncelle. TimescaleDB kendi dokümanına göre yeni bir oturumun ilk komutu olarak güncellenmek ister; onu `e` → `3`'ten önce elle güncelle: `psql -X -d VERITABANI -c 'ALTER EXTENSION timescaledb UPDATE'` (burada denenmedi). "may still take effect" yazarsa işlem senkron replikayı bekliyor olabilir: `e` → `1`'e bak. Eski sürüme yalnızca geri yüklemeyle dönülür.
+
+Menü eklenti kaldırmaz: `DROP EXTENSION ... CASCADE` o türdeki kolonları da siler.
 
 Sıra önemli: 3. adım 2'den önce yapılırsa kütüphanesi olmayan düğümde PostgreSQL açılmaz.

@@ -88,6 +88,7 @@ choices() {
   choice 3 "Update this node" "one at a time, the primary last"
   choice 9 "Hand the primary over" "the primary's node; cuts connections"
   choice 10 "Create an application's database" "the primary's node; two passwords"
+  choice e "Extensions" "list, install, update"
   choice h "Health and backup" "checks, logs, connections, backups"
   heading "SETUP"
   choice 4 "Create secrets and certificates" "one machine, after .env is filled in"
@@ -222,12 +223,17 @@ full_check() {
 # As a superuser: without its own search_path an operator that somebody put into the schema public could run.
 query_app() { send 8 db psql -XAtqU postgres -v ON_ERROR_STOP=1 -v app="$1"; }
 
-# A second run of create-app.sql would set the connection limit back to 60.
-can_create() {
-  local role found
+healthy_primary() {
+  local role
   role=$(ask_db cluster.py role) || role="unknown, no answer"
   if [ "$role" != leader ]; then echo "This node is not the primary. Its role: $role"; return 1; fi
-  ask_db cluster.py healthy || return
+  ask_db cluster.py healthy
+}
+
+# A second run of create-app.sql would set the connection limit back to 60.
+can_create() {
+  local found
+  healthy_primary || return
   found=$(query_app "$1" << 'SQL'
 SET search_path = pg_catalog, pg_temp;
 SELECT 'database ' || datname FROM pg_database WHERE datname = :'app'
@@ -278,6 +284,176 @@ make_app() {
   app_passwords "$1"
 }
 
+# query_in SECONDS DATABASE [PSQL_OPTION...] < SQL
+# The name goes into the environment: after -d psql takes one with "=" for a connection string.
+query_in() {
+  local limit=$1 database=$2
+  shift 2
+  send "$limit" db env PGDATABASE="$database" psql -XAtqU postgres -v ON_ERROR_STOP=1 "$@"
+}
+
+databases() {
+  query_in 8 postgres << 'SQL'
+SET search_path = pg_catalog, pg_temp;
+SELECT datname FROM pg_database WHERE datallowconn ORDER BY datname;
+SQL
+}
+
+# Name, installed version, version in the image, and: update, no way or nothing. After a step back to an older image
+# the versions differ too, but nothing leads from the newer one to the older.
+extension_query="
+  SELECT extname AS name, extversion AS installed, default_version AS image,
+    CASE WHEN extversion = default_version OR default_version IS NULL THEN ''
+      WHEN EXISTS (SELECT FROM pg_extension_update_paths(extname) WHERE source = extversion AND target = default_version AND path IS NOT NULL)
+      THEN 'update' ELSE 'no way' END AS state
+  FROM pg_extension LEFT JOIN pg_available_extensions a ON a.name = extname ORDER BY extname"
+
+extensions_in() { query_in 8 "$1" <<< "SET search_path = pg_catalog, pg_temp; $extension_query;"; }
+updates_in() { cleaned extensions_in "$1" | awk -F '|' 'NF != 4 { print > "/dev/stderr" } $4 == "update"'; }
+
+list_extensions() {
+  local code=0 names database ready
+  # Without the warnings of Docker Compose: each would count as a database. A name that changes by the cleaning is not
+  # found below, and that is said.
+  names=$(databases 2> /dev/null) || { cleaned databases; return 1; }
+  names=$(cleaned printf '%s\n' "$names")
+  while read -r database; do
+    echo
+    heading "$database"
+    cleaned extensions_in "$database" | awk -F '|' '
+      NF != 4 { print "  " $0; next }
+      $3 == "" { note = "✗ not in the image of this node" }
+      $3 != "" { note = "" }
+      $4 == "update" { note = "↑ the image has " $3 ": choice 3 updates it" }
+      $4 == "no way" { note = "✗ the image has " $3 ", and no way from " $2 " to it" }
+      { printf "  %-24s %-8s %s\n", $1, $2, note }' || code=$?
+  done <<< "$names"
+  echo
+  heading "READY TO INSTALL" "in the image of this node"
+  ready=$(cleaned query_in 8 postgres << 'SQL'
+SET search_path = pg_catalog, pg_temp;
+SELECT string_agg(format('%s %s', name, default_version), ', ' ORDER BY name) FROM pg_available_extensions;
+SQL
+  ) || code=$?
+  fold -s -w 78 <<< "$ready"
+  return "$code"
+}
+
+# What node 1, 2 or 3 has in its image: the files of an extension do not come with the replication.
+# The role postgres is refused on the network; rewind may connect, and the container has its password.
+node_extensions() {
+  send 8 db sh -s "$1" << 'SH'
+PGPASSWORD=$PATRONI_REWIND_PASSWORD exec psql -XAtqF ' ' -c 'SELECT name, default_version FROM pg_catalog.pg_available_extensions' \
+  "host=$(printenv "NODE$1_IP") user=rewind dbname=postgres sslmode=verify-full sslrootcert=/certs/ca.crt connect_timeout=5" < /dev/null
+SH
+}
+
+# on_every_node LINES, each with a name and a version
+# From .env, not from patronictl: a node that is down is missing there after a while.
+on_every_node() {
+  local code=0 advice="" node available name version found
+  for node in 1 2 3; do
+    if ! available=$(node_extensions "$node"); then
+      echo "node$node gives no answer."
+      code=1
+      continue
+    fi
+    while read -r name version; do
+      found=$(awk -v name="$name" '$1 == name { print $2 }' <<< "$available")
+      [ "$found" != "$version" ] || continue
+      code=1 advice="Without the same version on every node its queries fail after a handover. Main menu, choice 3 updates a node."
+      if [ -n "$found" ]; then echo "node$node has $name $found, not $version."; else echo "node$node does not have $name $version."; fi
+    done <<< "$1"
+  done
+  [ -z "$advice" ] || echo "$advice"
+  return "$code"
+}
+
+# can_install DATABASE EXTENSION
+can_install() {
+  local found version installed
+  healthy_primary || return
+  # As text: a comparison with a name would cut a long one until it fits.
+  found=$(query_in 8 "$1" -v extension="$2" << 'SQL'
+SET search_path = pg_catalog, pg_temp;
+SELECT default_version, installed_version FROM pg_available_extensions WHERE name::text = :'extension';
+SQL
+  ) || { echo "PostgreSQL gives no answer."; return 1; }
+  [ -n "$found" ] || { echo "This extension is not in the image. Choice 1 lists what is."; return 1; }
+  IFS='|' read -r version installed <<< "$found"
+  [ -z "$installed" ] || { echo "It is installed already, version $installed."; return 1; }
+  on_every_node "$2 $version" || return
+  echo "Every node has $2 $version in its image."
+}
+
+# plantable DATABASE NAMES, one on each line
+# The script of an extension runs as a superuser and looks into its schema and those of the extensions it requires. The
+# owner of the database can install a trusted one without the menu, so only the others are a way up.
+# The owner counts whatever its rights are now: it can plant something and then take its own right back.
+plantable() {
+  local roles
+  roles=$(query_in 8 "$1" -v names="$2" << 'SQL'
+SET search_path = pg_catalog, pg_temp;
+SELECT string_agg(rolname, ', ' ORDER BY rolname) FROM pg_roles r WHERE rolcanlogin AND NOT rolsuper AND EXISTS (
+  SELECT FROM pg_available_extension_versions v WHERE v.name::text = ANY (string_to_array(:'names', E'\n')) AND NOT v.trusted AND (
+    pg_has_role(r.oid, (SELECT datdba FROM pg_database WHERE datname = current_database()), 'MEMBER')
+    OR EXISTS (SELECT FROM pg_namespace n LEFT JOIN pg_extension e ON e.extnamespace = n.oid
+      WHERE (n.nspname = coalesce(v.schema, 'public') OR e.extname = v.name OR e.extname = ANY (v.requires))
+        AND has_schema_privilege(r.oid, n.oid, 'CREATE'))));
+SQL
+  ) || { echo "PostgreSQL gives no answer."; return 1; }
+  [ -z "$roles" ] || echo "Its script runs as a superuser and could run what these roles put into the database. Go on only if you trust them: $roles"
+}
+
+# The server ends a slow one after 50 seconds, but not one whose commit waits for the synchronous standby.
+unfinished() {
+  case "$1" in 124 | 137) echo "No answer in time. It may still take effect: choice 1 shows it." ;; esac
+}
+
+install_extension() {
+  local code=0 output
+  # The question may have waited for long.
+  output=$(cleaned can_install "$1" "$2") || { printf '%s\n' "$output"; return 1; }
+  # Not pg_catalog: the extension goes into the first schema of this path.
+  output=$(cleaned query_in 60 "$1" -v extension="$2" << 'SQL'
+SET transaction_timeout = '50s';
+SET search_path = public;
+CREATE EXTENSION :"extension";
+SQL
+  ) || code=$?
+  [ -z "$output" ] || printf '%s\n' "$output"
+  # pg_cron does not name the cause: a setting is unknown while its library is not loaded.
+  if [ "$code" != 0 ] && [[ $output =~ preload|"unrecognized configuration parameter" ]]; then
+    echo "Its library has to be loaded at the start of the server: docs/OPERASYON.md, \"Eklenti kurmak\", step 3."
+  fi
+  unfinished "$code"
+  return "$code"
+}
+
+# can_update ROWS OF updates_in
+can_update() {
+  healthy_primary || return
+  on_every_node "$(awk -F '|' '{ print $1, $3 }' <<< "$1")" || return
+  echo "Every node has the new version in its image:"
+  awk -F '|' '{ print "  " $1 " " $2 " → " $3 }' <<< "$1"
+}
+
+# update_extensions DATABASE ROWS: all of them or none.
+update_extensions() {
+  local code=0 output
+  output=$(cleaned can_update "$2") || { printf '%s\n' "$output"; return 1; }
+  [ "$(updates_in "$1")" = "$2" ] || { echo "The extensions have changed since the question."; return 1; }
+  cleaned query_in 60 "$1" << SQL || code=$?
+SET transaction_timeout = '50s';
+SET search_path = pg_catalog, pg_temp;
+BEGIN;
+SELECT format('ALTER EXTENSION %I UPDATE TO %L', name, image) FROM ($extension_query) e WHERE state = 'update' \gexec
+COMMIT;
+SQL
+  unfinished "$code"
+  return "$code"
+}
+
 run() {
   local code=0
   "$@" || code=$?
@@ -305,6 +481,41 @@ create_app() {
   echo "Creates the database $app, the role $app for the application (at most 60 connections) and the role ${app}_owner"
   echo "for its tables and migrations. The first application also closes the databases postgres and template1 to all other roles."
   if confirm "Create them?"; then run make_app "$app"; fi
+}
+
+is_database() {
+  local names
+  names=$(databases) || { echo "PostgreSQL gives no answer."; return 1; }
+  if [ -z "$1" ] || ! grep -qxF -e "$1" <<< "$names"; then echo "There is no such database. Choice 1 lists them."; return 1; fi
+}
+
+# Sets the variable database of the caller.
+ask_database() {
+  cleaned healthy_primary || return
+  read -r -p "Database: " database || { echo; exit 0; }
+  cleaned is_database "$database"
+}
+
+ask_install() {
+  local database extension
+  if ! ask_database; then echo "Nothing was done."; return; fi
+  read -r -p "Extension: " extension || { echo; exit 0; }
+  if ! cleaned can_install "$database" "$extension"; then echo "Nothing was done."; return; fi
+  if ! cleaned plantable "$database" "$extension"; then echo "Nothing was done."; return; fi
+  echo "Ctrl-C does not stop it once it runs."
+  if confirm "Install it in the database $database?"; then run install_extension "$database" "$extension"; fi
+}
+
+ask_update() {
+  local database updates
+  if ! ask_database; then echo "Nothing was done."; return; fi
+  if ! updates=$(updates_in "$database"); then echo "PostgreSQL gives no answer. Nothing was done."; return; fi
+  if [ -z "$updates" ]; then echo "Nothing to update: the image has no newer version."; return; fi
+  if ! cleaned can_update "$updates"; then echo "Nothing was done."; return; fi
+  if ! cleaned plantable "$database" "$(cut -d '|' -f 1 <<< "$updates")"; then echo "Nothing was done."; return; fi
+  echo "There is no way back to the old version but a restore. Queries that use them can wait for up to 50 seconds."
+  echo "Ctrl-C does not stop it once it runs."
+  if confirm "Update them in the database $database?"; then run update_extensions "$database" "$updates"; fi
 }
 
 secrets_question="Create what is missing of .env and certs/ for the addresses in"
@@ -359,6 +570,27 @@ health_menu() {
   done
 }
 
+extension_menu() {
+  local choice
+  while true; do
+    frame
+    heading "EXTENSIONS" "${COMPOSE_ENV_FILES:-.env}"
+    choice 1 "List" "installed per database, and in the image"
+    choice 2 "Install one" "the primary's node"
+    choice 3 "Update to the version in the image" "the primary's node"
+    choice b "Back" ""
+    read -r -p "${bold}Choice ›$reset " choice || { echo; exit 0; }
+    case "$choice" in
+      1) run list_extensions ;;
+      2) ask_install ;;
+      3) ask_update ;;
+      b) return ;;
+      *) echo "There is no such choice." >&2 ;;
+    esac
+    pause
+  done
+}
+
 if logo_fits; then logo; fi
 while true; do
   frame
@@ -384,9 +616,9 @@ while true; do
     8) run scripts/check-failover.sh ;;
     9) run cleaned scripts/update-node.sh --handover-only ;;
     10) create_app ;;
-    h)
+    e | h)
       clear_screen
-      health_menu
+      if [ "$choice" = e ]; then extension_menu; else health_menu; fi
       clear_screen
       continue ;;
     q) exit 0 ;;

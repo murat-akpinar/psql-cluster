@@ -49,6 +49,7 @@
 - Take a backup and run a restore drill from the health menu
 - Hand the primary over from the menu
 - Create the database and roles of an application from the menu
+- List, install and update extensions from the menu
 
 ### Fixes
 
