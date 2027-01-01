@@ -60,6 +60,7 @@
 
 - Project skeleton
 - Yerel geliştirme dosyaları git takibinden çıkar
+- Rename the image folder to docker
 
 ### Tests
 

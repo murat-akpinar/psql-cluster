@@ -384,7 +384,7 @@ Yeni kurulumda parola ve rol kendiliğinden gelir. Daha önce kurulmuş kümede:
 
    ```bash
    export PGBOUNCER_PASSWORD="$(grep '^PGBOUNCER_PASSWORD=' .env | cut -d= -f2-)"
-   docker compose exec -T -e PGBOUNCER_PASSWORD db psql -U postgres -X -v ON_ERROR_STOP=1 < image/pgbouncer-role.sql
+   docker compose exec -T -e PGBOUNCER_PASSWORD db psql -U postgres -X -v ON_ERROR_STOP=1 < docker/pgbouncer-role.sql
    unset PGBOUNCER_PASSWORD
    ```
 3. Her düğümde `COMPOSE_PROFILES=haproxy,pgbouncer` yap.
@@ -549,7 +549,7 @@ CREATE TABLE sehir (ad text COLLATE "tr-x-icu");       -- ya da sütunun kendisi
 ## Güncelleme (minor sürümler)
 
 1. Sürüm notlarını oku (`REINDEX` isteyebilir).
-2. `image/Dockerfile`'da sürümü, `compose.yaml`'da imaj etiketini değiştir (`18.8-1`), commit et, üç makineye al.
+2. `docker/Dockerfile`'da sürümü, `compose.yaml`'da imaj etiketini değiştir (`18.8-1`), commit et, üç makineye al.
 3. Replikalarda sırayla, en son primary'de: `scripts/update-node.sh`. Lab'da başına `COMPOSE_ENV_FILES=…` gelir.
 
 Betik; küme sağlıklı değilse, etcd'nin oy kullanan üç üyesi yoksa ya da son yedek 30 saatten eskiyse imajı derlemeden, hiçbir şeye dokunmadan durur. Sonra düğümün adını ve rolünü yazıp onay ister; `--yes` soruyu atlar. Primary'yi önce senkron replikaya devreder. HAProxy ve PgBouncer bir dakikada sağlıklı olmazsa durur. `monitor` bir dakikada ayakta kalamazsa da durur (`.env`'de hatalı `NTFY_URL` gibi); ntfy'ye ulaşılamaması güncellemeyi durdurmaz.
@@ -1091,7 +1091,7 @@ etcd çoğunluğu yitirdiği için sağ kalan düğüm yazma kabul etmez. İkisi
    docker run --rm --user root postgres:18.7-trixie bash -c 'apt-get update -qq; apt-cache madison postgresql-18-pgvector'
    ```
 
-   `image/Dockerfile`: `ARG EXTENSIONS="postgresql-18-pgvector=1.0.0-1.pgdg13+1"`, birden çoksa arada boşluk; `compose.yaml`: etiketi artır. Dockerfile üç düğümde de aynı olsun.
+   `docker/Dockerfile`: `ARG EXTENSIONS="postgresql-18-pgvector=1.0.0-1.pgdg13+1"`, birden çoksa arada boşluk; `compose.yaml`: etiketi artır. Dockerfile üç düğümde de aynı olsun.
 
    Sürümsüz ya da `*` ile yazılırsa derleme durur: düğümler başka günlerde derlenince aynı etiketle farklı sürüm alırdı. Eklenti PGDG'den başka paket de getiriyorsa (h3 → `libh3-1`; PostGIS → `postgresql-18-postgis-3-scripts`, GDAL, GEOS, PROJ) derleme onları yazıp durur; onları da listeye ekle. Yazılan sürüm apt'ın seçtiği **en yenisidir**: `-scripts` gibi eş paketlere ana paketin sürümünü ver, yoksa kitaplık ile SQL tarafı uyuşmaz ve derleme bunu görmez.
 

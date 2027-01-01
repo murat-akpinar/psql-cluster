@@ -163,7 +163,7 @@ RAM ve diske göre bellek ayarları [operasyon](docs/OPERASYON.md) dokümanında
 
 PGDG'de PostgreSQL 18 için yaklaşık 200 paket var (pgvector, PostGIS, pg_cron…).
 
-1. Paketi tam sürümüyle `image/Dockerfile` içindeki `EXTENSIONS`'a ekleyin (örnek: `postgresql-18-pgvector=1.0.0-1.pgdg13+1`), `compose.yaml`'da imaj etiketini artırın.
+1. Paketi tam sürümüyle `docker/Dockerfile` içindeki `EXTENSIONS`'a ekleyin (örnek: `postgresql-18-pgvector=1.0.0-1.pgdg13+1`), `compose.yaml`'da imaj etiketini artırın.
 2. Üç düğümde de `scripts/update-node.sh` çalıştırın, primary en son.
 3. Primary'de `CREATE EXTENSION` çalıştırın. pg_cron gibi bazıları önce `shared_preload_libraries`'e eklenmeli.
 

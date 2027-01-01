@@ -1,4 +1,4 @@
-"""python3 image/test_cluster.py"""
+"""python3 docker/test_cluster.py"""
 import base64
 import contextlib
 import copy
@@ -319,7 +319,7 @@ def check_passwords_not_logged():
     assert logged_passwords(guarded.replace("PGOPTIONS=$NO_STATEMENT_LOG ", ""))
     for name, value in NOT_LOGGED.items():
         assert logged_passwords(guarded.replace(f"-c {name}={value}", "")), f"{name} is not required"
-    files = [f for f in (*source.glob("scripts/*"), *source.glob("image/*"))
+    files = [f for f in (*source.glob("scripts/*"), *source.glob("docker/*"))
              if f.is_file() and f != pathlib.Path(__file__).resolve()]
     for file in files:
         assert not logged_passwords(file.read_text()), f"{file.name}: the password can reach PostgreSQL's log"
@@ -1908,7 +1908,7 @@ def check_app_permissions(server):
     server.refused("permission denied for database", "somebody", "shop", "SELECT 1")
     server.works("rewind", "postgres", "SELECT 1")
     # The role of PgBouncer may come later than the first application.
-    server.works("postgres", "postgres", "\\setenv PGBOUNCER_PASSWORD unused\n" + (server.source / "image/pgbouncer-role.sql").read_text())
+    server.works("postgres", "postgres", "\\setenv PGBOUNCER_PASSWORD unused\n" + (server.source / "docker/pgbouncer-role.sql").read_text())
     server.works("pgbouncer", "postgres", "SELECT * FROM pgbouncer.user_lookup('shop')")
 
 

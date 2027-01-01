@@ -366,7 +366,7 @@ Rules:
   - Acceptance: a choice runs the existing script unchanged; where a script writes without asking, the menu asks first; an unknown choice runs nothing; a failed script shows its exit code and the menu goes on
   - Acceptance: `q` and the end of the input leave the menu; no colour codes reach a file or a pipe
 
-- [ ] The folder `image/` is called `docker/`
+- [x] The folder `image/` is called `docker/`
   - Why: the user read `image` as pictures
   - Uses: `image/`, `compose.yaml`, `scripts/`, `README.md`, `README_TR.md`, `docs/MAP.md`, `docs/OPERASYON.md`, `CLAUDE.md`, `.claude/`
   - Run: sonnet/medium
@@ -378,4 +378,4 @@ Rules:
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
-  - Acceptance: the gates of the phase 3 closure box, with the previous `chore: close phase` commit as the start
+  - Acceptance: the gates of the phase 3 closure box, with the previous `chore: close phase` commit as the start; `image/` is `docker/` in its commands

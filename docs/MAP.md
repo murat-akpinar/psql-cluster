@@ -3,7 +3,7 @@
 Bookmarks, read in every session: one line per directory, no file or function lists. Updated in the same commit when a directory, a feature marker or a shared helper is added, moved or removed.
 
 ## Directories
-- `image/` → küme imajı: veritabanı düğümünün servisleri, yedek, tatbikat ve izleme
+- `docker/` → küme imajı: veritabanı düğümünün servisleri, yedek, tatbikat ve izleme
 - `haproxy/` → istemci yönlendirme ayarı
 - `scripts/` → host'ta ve yedek makinesinde çalışan işletim betikleri, lint; `update/` → major yükseltme ön kontrolü ve provası
 - `lab/` → tek makinede üç düğüm için ortam dosyaları, devralmaya dayanan örnek istemci
@@ -14,11 +14,11 @@ Bookmarks, read in every session: one line per directory, no file or function li
 
 | Feature | Where |
 |---|---|
-| `drill-clean-up` | `image/drill.py` |
-| `backup-retention` | `image/cluster.py` |
-| `unfinished-push` | `image/cluster.py` |
-| `client-access` | `image/patroni.yml.tmpl` |
-| `pooler-lookup` | `image/pgbouncer-role.sql` |
+| `drill-clean-up` | `docker/drill.py` |
+| `backup-retention` | `docker/cluster.py` |
+| `unfinished-push` | `docker/cluster.py` |
+| `client-access` | `docker/patroni.yml.tmpl` |
+| `pooler-lookup` | `docker/pgbouncer-role.sql` |
 | `close-databases` | `scripts/create-app.sql` |
 | `app-rights` | `scripts/create-app.sql` |
 | `snapshot-retention` | `scripts/snapshot-backup.sh` |
@@ -28,6 +28,6 @@ Bookmarks, read in every session: one line per directory, no file or function li
 ## Shared helpers
 | What it does | Where |
 |---|---|
-| Küme bir düğümü kaybetmeye hazır mı | `image/cluster.py healthy` |
-| Son yedek yeterince yeni mi, sonrasında WAL boşluğu var mı | `image/cluster.py backup-check` |
-| Son yedek gerçekten açılıyor mu | `image/drill.py now` |
+| Küme bir düğümü kaybetmeye hazır mı | `docker/cluster.py healthy` |
+| Son yedek yeterince yeni mi, sonrasında WAL boşluğu var mı | `docker/cluster.py backup-check` |
+| Son yedek gerçekten açılıyor mu | `docker/drill.py now` |

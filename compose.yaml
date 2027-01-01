@@ -14,7 +14,7 @@ x-service: &service
 x-node: &node
   <<: *service
   image: psql-cluster:18.7-18
-  build: ./image
+  build: ./docker
 
 x-pgbackrest: &pgbackrest
   PGBACKREST_STANZA: main
