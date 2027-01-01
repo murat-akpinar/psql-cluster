@@ -5,6 +5,7 @@
 ### Documentation
 
 - Announce v1.0.0 and link the READMEs to the exact sections
+- Plan phase 7, the upgrade check says what to fix
 
 ## 1.0.0 — 2027-01-01
 

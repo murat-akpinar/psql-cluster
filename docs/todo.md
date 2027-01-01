@@ -571,3 +571,150 @@ Rules:
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: the gates of the phase 3 closure box, with the previous `chore: close phase` commit as the start; `image/` is `docker/` in its commands
+
+## Phase 7: The upgrade check says what to fix
+
+- [ ] The access test waits until each replica has its new database
+  - Why: when the primary is not node1, `check-access.sh` can fail although every rule holds. It creates the database and at once connects through all three nodes, and libpq stops at the first replica that says "database does not exist". Seen on 14, not yet tried on 18
+  - Uses: `main()`, `sql PASSWORD CONNINFO SQL`, `failed` of `scripts/check-access.sh`; `update-node.sh --handover-only`; `executable()` of `docker/test_cluster.py`
+  - Produces: `wait_for_replicas` in `scripts/check-access.sh`, called after `CREATE TABLE written`; `check_access_waits` in `docker/test_cluster.py`
+  - Run: sonnet/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first in the lab on 18: hand over until node1 is a replica, run `SELECT pg_wal_replay_pause()` on it and start the script → `FAIL  5432 write with target_session_attrs` with "does not exist". Confirm that the pause does not block the commits of the primary. If this is not red on 18, stop and tell the user
+  - Acceptance: red first in `docker/test_cluster.py`: with fake programs in `PATH`, a replica lacks the database for its first two answers, and the multi-host connection comes too early
+  - Acceptance: the wait asks each node for the table `written`, as the role `access_check` with `sslmode=verify-full`. It does not use the candidate in `~/app/psql-cluster`: `count(*) = 2` breaks with any other WAL receiver, `pg_current_wal_lsn()` moves on while others write, and after the loop it goes on silently
+  - Acceptance: in the lab, resumed after 3 seconds → `All access rules hold.` Never resumed → after at most 30 seconds the script names node1, returns 1 and drops its role and database. Replay is resumed at the end and `cluster.py healthy` is 0 on all three nodes
+  - Acceptance: 10 runs in a row with node2 or node3 as the primary pass
+  - Acceptance: "Erişim kurallarını denemek" of `docs/OPERASYON.md` names the wait and its failure
+
+- [ ] Every finding says how to fix it, and the end says whether the upgrade may start
+  - Why: the user fixes by hand and runs the check again, so each line needs a short reason, its cure and a plain answer at the end
+  - Uses: `cluster_sql`, `database_sql`, `collation_sql`, `report`, `load_globals`, `failed_statement`, `finding`, `die`, `main` of `scripts/update/check-upgrade.sh`; `check_planted` of `scripts/update/test_check_upgrade.py`
+  - Produces: `finding LEVEL DATABASE NAME REASON FIX`; the SQL rules return the fix as a fifth column. The fourth field of a line is `REASON: FIX`, each cleaned and cut on its own, so a long reason cannot push the fix out; `check_fixes` in the tests
+  - Run: sonnet/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: the user approved (2027-01-01) that tests of earlier boxes change; the summary shows old and new: `check_silent_error` (2 reasons), `check_imitating_error` and `shown_for_hostile` expect `MESSAGE: FIX` instead of `MESSAGE; pg_upgrade --check does not see it`, and `check_planted_code` looks for `planted: ran: ` instead of `planted: ran;`
+  - Acceptance: red first: `check_fixes` has one hand-written reason and cure per kind of finding. Without a cure today: database closed to connections, `template0` open, refused column type, missing library, extension not in the target image, failed role statement, failed schema statement
+  - Acceptance: a reason is short and the same for every output: at most 60 characters apart from names, versions and the message of the server. Missing library: `not in 18: library NAME`. Extension without its files: `not in 18, cannot be updated`. Failed statement: only the message of the server. What was advice in a reason is now the fix
+  - Acceptance: what others search for stays: `library`, `md5 password`, both glibc versions, and `: REINDEX after the upgrade` for `test-upgrade.sh`
+  - Acceptance: the missing library and the missing extension offer both ways: install the package in the target image, or `DROP EXTENSION name;` only if nothing uses it, because it can take columns along
+  - Acceptance: a failed schema statement says: drop or rewrite the object (a view on a removed column: drop it, create it again without the column). A failed `ALTER ROLE ... SET` says `RESET`, a failed `GRANT` says `REVOKE`, a failed `CREATE DATABASE` names the locale
+  - Acceptance: a name in a command of a fix is quoted by the server (`%I`). If cleaning or cutting changed the name, the fix has no command with it: pasted, it would hit another object
+  - Acceptance: after the line `N BLOCKS, M ACTION` comes `The upgrade must not start. Fix the blockers and run this again.`; with 0 blocks, that nothing found stops it and which work is left. With exit code 2 the last line says that the answer is not complete and the upgrade must not start
+  - Acceptance: exit codes 0, 1 and 2, the first three fields and the number of four fields stay → `scripts/update/test-upgrade.sh` passes and `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`
+  - Acceptance: `README.md`, `README_TR.md` and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` describe the loop: check, fix, check again. The latter says, in place of the old mark, that `pg_upgrade --check` does not see a failed statement
+
+- [ ] On a terminal the upgrade check is a readable list
+  - Why: the user confirmed this layout (the real text is English): one line with mark, database, object and short reason, and below it what to do
+    `✗ sales    extension: adminpack       not in 18: library $libdir/adminpack`
+    `           Fix: if nothing uses it: DROP EXTENSION adminpack;`
+    `! server   work_mem = 64MB            does not come over`
+    `           Set it in the new cluster after the upgrade`
+  - Uses: `finding`, `clean`, `report`, `failed_statement`, the last lines of `main`; `scripts/cleaned.sh`; the colour rule at the top of `scripts/cluster.sh`; `HOSTILE` of the tests
+  - Produces: `blocker` and `action`, each `DATABASE NAME REASON FIX [OBJECT]`, in place of `finding` (five parameters are the limit). `OBJECT` is what the terminal shows, such as `view: public.monitor`, otherwise `NAME`; the SQL rules return it as a sixth column. `show_row` prints for a terminal or a pipe; `check_terminal` in the tests
+  - Run: sonnet/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: on a pseudo terminal the planted server of `check_terminal` gives tab separated lines. The expected screen is written by hand for 80 columns
+  - Acceptance: `✗` is BLOCKS, `!` is ACTION, the database `-` is shown as `server`. A heading names the versions; at the end stand the number of blockers and the answer of the box before
+  - Acceptance: only the second line of a blocker starts with `Fix:`; that of an action has no prefix. Reason and fix are the texts of the piped line; there is none that only the terminal has
+  - Acceptance: a failed statement is shown by kind and name if it is a plain `CREATE` of a view, table, function or index, otherwise as the statement itself
+  - Acceptance: only a stdout that is a terminal gets this layout; the exit codes are the same in both
+  - Acceptance: `clean` also removes the characters that turn the reading direction, break a line or are invisible, for both outputs, with the expression of `scripts/cleaned.sh`, which both scripts take from one place. Red first: a text with U+202E in `HOSTILE` arrives as it is. Afterwards it is gone from the piped line and from the terminal
+  - Acceptance: apart from these characters the piped output is byte for byte as before this box
+  - Acceptance: every text of `HOSTILE` is shown on the terminal without a control character, and none can start a line with a mark
+  - Acceptance: red and yellow marks follow the rule of `cluster.sh`: none with `NO_COLOR` or when stdout or stderr is no terminal. `NO_COLOR` keeps the layout
+  - Acceptance: at 80 and at 40 columns no line is longer than the terminal. A name too long for its column pushes the reason to the next line; names and fixes are wrapped and indented, never cut to fit. An unknown width counts as 80
+  - Acceptance: choice 5 shows the layout without a change, because `cluster.sh` starts the script directly → a test runs the real script behind the menu on a pseudo terminal
+  - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
+  - Acceptance: both READMEs and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` show the layout and say that a pipe gets the tab separated lines
+
+- [ ] The upgrade check lists the server settings that do not come over
+  - Why: `pg_upgrade` does not copy `postgresql.conf`; a lost `work_mem = 64MB` shows only later as a slow server, and a removed setting keeps the new one from starting
+  - Uses: `action`, `query`, `start_trial`, `check_database`, the once-only pattern of `globals_shown`; `SETTINGS`, `server()`, `findings()`, `check_terminal` of the tests
+  - Produces: `settings_sql` and `settings_shown` in `scripts/update/check-upgrade.sh`; rows `ACTION`, `-`, `work_mem = 64MB`, or the name alone when the value is not shown; `check_settings` in the tests
+  - Run: sonnet/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: approved by the user (2027-01-01), the summary shows old and new: every test server starts with the five settings of `SETTINGS`, so the tests that expect an exact list of findings get exactly these five lines more
+  - Acceptance: red first: `work_mem = 64MB` in `postgresql.conf` gives no line. Then one ACTION `does not come over` with the fix "set it in the new cluster after the upgrade"
+  - Acceptance: listed is what the file, `ALTER SYSTEM` or the command line sets to another value than the default of the target. Names and defaults of the target come from the empty trial server, read before any schema is loaded into it
+  - Acceptance: a setting that the target does not have says to leave it out, because the server does not start with it: `old_snapshot_threshold`, `vacuum_defer_cleanup_age`. A renamed one gives the new name: `force_parallel_mode`, `ssl_ecdh_curve`. Confirm the renames in the source of 18. An extension parameter is not called removed: its library may just not be loaded
+  - Acceptance: a value is shown only for the types bool, integer, real and enum and a name without a dot, and for `TimeZone`; all others show the name only. A test sets a marker as value of `primary_conninfo`, `ssl_passphrase_command`, `archive_command` and `my_ext.token`: it is nowhere in the output or the errors, piped or on a terminal
+  - Acceptance: the session of the check hides nothing: `statement_timeout`, `lock_timeout`, `jit` and `default_transaction_read_only` in the file are listed, and so is the `work_mem` of the file when `ALTER DATABASE` sets another one for the database that is asked
+  - Acceptance: no line for what initdb, the OS or Patroni sets: a fresh `postgres:14.25` with locale `en_US.UTF-8`, `cluster_name`, `hot_standby`, `port`, `listen_addresses` and the file paths gives none. Limits such as `max_connections = 500` are listed, also when Patroni sets them
+  - Acceptance: `TimeZone` is the one exception, decided by the user: initdb sets it, but it is listed with its value when it differs from the one of the target, because times would be shown differently
+  - Acceptance: `ALTER DATABASE` and `ALTER ROLE` settings are not listed; one that 18 does not have stays a BLOCKS of the trial load. A test pins this for a database, `check_planted` has it for a role
+  - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
+  - Acceptance: "Ayarlar taşınmaz" of `docs/OPERASYON.md` and the upgrade check row of both READMEs say so
+
+- [ ] The upgrade check points at functions that name something removed
+  - Why: the body of a function is text, so the trial load does not see `pg_start_backup` in it; it fails at the first call after the upgrade
+  - Uses: `database_sql`, `action`; `PLANTED`, `HARMLESS` of the tests
+  - Produces: a list of removed names, each with its release and replacement, in `scripts/update/check-upgrade.sh`; rows `ACTION`, database, function with its arguments; on a terminal `function: NAME`; `check_function_hints` in the tests
+  - Run: sonnet/medium
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: functions in SQL and PL/pgSQL that name `pg_start_backup`, `pg_stop_backup` and `buffers_backend` give no line. Then one ACTION each, with the name and the release that removed it and, as the fix, what replaces it
+  - Acceptance: the reason starts with "look at this" and says that it is a name search and no proof. It never makes the exit code 1
+  - Acceptance: the list comes from the release notes of 15 to 18 ("Migration to Version"), not from memory
+  - Acceptance: only whole words count: `buffers_backend_like` gives nothing. Functions of an extension, C functions and `BEGIN ATOMIC` bodies, which the trial load tests, are left out. The body itself is never printed
+  - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
+  - Acceptance: "Metin olarak saklanan fonksiyon gövdeleri denenmez" of `docs/OPERASYON.md` names the hint, and that no hint does not mean the function is fine
+
+- [ ] The upgrade check can look at the step to 16 alone
+  - Why: the user goes 14 → 16 → 18, and today only 18 can be the target
+  - Uses: `TARGET`, `main`, `cluster_sql`, `database_sql`, the settings and the list of removed names of `scripts/update/check-upgrade.sh`; `BINARIES_16` of `scripts/update/steps.sh` (`postgres:16.16-trixie`); `upgrade`, `new_directory`, `fix_blockers` of `scripts/update/test-upgrade.sh`
+  - Produces: `check-upgrade.sh IMAGE` checks the one step from 14 to the major of that image, 16 or 18; `check_step_to_16` in the tests
+  - Run: sonnet/medium
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: with the image of 16 the script ends with "The target image is not PostgreSQL 18."
+  - Acceptance: the target comes from the image; another major than 16 or 18 exits 2. Reasons and heading name the version that was checked
+  - Acceptance: with 16, a view on `pg_is_in_backup()` and an `aclitem` column are BLOCKS, a view on `buffers_backend` is not. Rules of a later release stay silent: NOT NULL of a child table, checksums and md5 (18), `search_path` (17), names removed after 16. Settings are compared with the defaults of 16
+  - Acceptance: `pg_upgrade` itself agrees → `scripts/update/test-upgrade.sh` also runs `upgrade 14 16 16-check --check` twice within `fix_blockers`: with the `aclitem` column left it is refused, and with only the NOT NULL case and `adminpack` left it is accepted. It still ends with `The rehearsal passed.`
+  - Acceptance: with the image of 18 the piped output is byte for byte as before this box
+  - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
+  - Acceptance: both READMEs and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` name this form, and an own image of 16 for extensions that the official one does not have
+
+- [ ] Without an argument the upgrade check says which step a blocker stops
+  - Why: the user wants to know in one run what must be fixed before the step to 16 and what only before the one to 18. Each database is tried in two server versions, which about doubles the time
+  - Uses: `check-upgrade.sh IMAGE`, `main`, `show_row`, `blocker`, `action`; `BINARIES_16` of `scripts/update/steps.sh`; the cases of `check_step_to_16`
+  - Produces: `check-upgrade.sh` without an argument checks the steps to 16 and to the image of `compose.yaml`; `check_both_steps` in the tests
+  - Run: sonnet/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: without an argument a view on `pg_is_in_backup()` and one on `buffers_backend` get no word about the step
+  - Acceptance: each image is checked in a subshell that hands over its rows with reason, fix and object still apart. A variable of the environment cannot switch this inner format on
+  - Acceptance: rows are compared by their first three fields. When both runs have a row, the one of 18 is shown. Each run compares the settings with the defaults of its own target
+  - Acceptance: the reason of each blocker ends with the step, in both outputs: `stops the step to 16` when the run of 16 has it, `stops only the step to 18` when only the run of 18 has it and the run of 16 checked that database to the end. Otherwise, also without the image of 16, no step is named. One found only for 16, such as an extension missing in that image, is listed too and says that going straight to 18 avoids it
+  - Acceptance: no finding of either run is lost, the last count covers both, and the exit code is 2 if one run was incomplete, else 1 if anything blocks
+  - Acceptance: on a terminal the heading is `14 → 16 → 18`, and one line, `Checking the step to 16 first, the list comes after it`, stays until the list begins. Reason: today findings appear one by one, but the rows of 16 have to wait for the comparison, and with many databases the screen would be silent for minutes. Piped output does not get this line
+  - Acceptance: the user needs the image of 16 on the machine. The script downloads nothing: without it, it checks the step to 18, says that the step to 16 was not checked and prints `docker pull postgres:16.16-trixie`. Having run `test-upgrade.sh` may not be enough, a build does not have to leave the image behind (confirm)
+  - Acceptance: with an image as argument nothing changes: `test-upgrade.sh` passes. Ctrl-C in either run leaves no container
+  - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
+  - Acceptance: both READMEs and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` name this form, the pull and the longer time
+
+- [ ] Choice 5 asks for the old server, and the password does not travel without TLS unnoticed
+  - Why: today choice 5 works only if `PGHOST`, `PGUSER` and `PGPASSWORD` were exported before the menu started. libpq's default `prefer` falls back to a connection without TLS and says nothing
+  - Uses: `run`, `choice`, `drop_typed` of the menu; `start_reader` and `main` of `scripts/update/check-upgrade.sh`; `menu()`, `in_terminal()`, `check_menu`, `check_no_core_dump` of `docker/test_cluster.py`; `check_wrong_target` of `scripts/update/test_check_upgrade.py`
+  - Produces: `ask_old_server` in `scripts/cluster.sh`, marker `old-server-login`; `PGSSLMODE=require` as the default of `check-upgrade.sh` for a server on the network; `check_menu_old_server` and `check_unencrypted` in the tests
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: approved by the user (2027-01-01), the summary shows old and new: `check_menu` sets `PGHOST`, `PGUSER` and `PGPASSWORD` for choice 5, and the service file of `check_wrong_target` gets `sslmode=disable`; what both expect stays
+  - Acceptance: red first: choice 5 without `PG*` starts the script without a question, and a server without TLS on a bridge address is checked without a word
+  - Acceptance: it asks for host, port (empty: 5432), user (empty: `postgres`) and password. `PGHOST`, `PGHOSTADDR`, `PGUSER`, `PGPASSWORD` and `PGPASSFILE` are used without asking; the port is asked only together with the host; with `PGSERVICE` nothing is asked. An empty password is passed on as none
+  - Acceptance: host and port are checked first: an empty host, `a b`, `$(x)`, `host=x`, port 0, 65536 and `x` start nothing. A user with a control character or more than 63 bytes neither
+  - Acceptance: on a pseudo terminal the password is not shown, and after Ctrl-C at its question the terminal echoes again. Spaces and backslashes in it arrive unchanged
+  - Acceptance: text typed before a question is dropped; from a pipe each line answers its question. The end of the input leaves the menu with 0 at each of the four questions
+  - Acceptance: the password is in no argument: a test reads the process list while the check runs. No other choice gets the password that was typed, and a second choice 5 asks again. One that was exported before the menu started stays in the environment as today
+  - Acceptance: with `PGSSLMODE` unset, a server on the network gets `require`. What counts is the address that libpq connects to: `PGHOSTADDR` if it is set, whatever `PGHOST` says, otherwise `PGHOST`. A socket, `localhost`, `127.*` and `::1` are not on the network, nor is an unset host; in a list every entry has to be local
+  - Acceptance: with `PGSERVICE` the script does not know the host, so it always sets `require`, also when `PGHOST` is set; an `sslmode` in the service file wins over it (confirm on 18). A set `PGSSLMODE` is never changed
+  - Acceptance: if the server has no TLS the check ends with 2 before the password is sent, and says that `PGSSLMODE=disable` goes on without encryption
+  - Acceptance: the docs say that `require` encrypts but does not prove who the server is; `verify-full` with `PGSSLROOTCERT` does
+  - Acceptance: both menus still fit 24 lines and 80 columns
+  - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
+  - Acceptance: `README.md`, `README_TR.md` and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` name the choice; the marker is in `docs/MAP.md`
+
+- [ ] Phase closure: security and tests
+  - Run: sonnet/medium
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: the gates of the phase 3 closure box, with the previous `chore: close phase` commit as the start; `image/` is `docker/` in its commands
+  - Acceptance: the upgrade check passes against real servers → `python3 -B scripts/update/test_check_upgrade.py`
+  - Acceptance: smoke run of choice 5 on a terminal of 80 columns, against a throwaway PG14 with one blocker for 16, one for 18 and `work_mem = 64MB`: the list has the confirmed layout, both steps are named, exit code 1. Both are fixed by hand as their fix lines say; the second run shows 0 blockers and still the setting
+  - Acceptance: each run leaves the server as it was: a `pg_dumpall` before and after it is equal apart from the `\restrict` and `\unrestrict` lines, whose key is random in every dump
