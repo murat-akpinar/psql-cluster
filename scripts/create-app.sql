@@ -55,16 +55,27 @@ END $$;
 SELECT format('CREATE ROLE %I LOGIN', name) FROM unnest(ARRAY[:'app', :'owner']) name
   WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = name) \gexec
 
+-- A temporary table of an open session is owned by the application too. Only its own database knows that it is temporary.
+SELECT CASE WHEN EXISTS (SELECT FROM pg_database WHERE datname = :'app' AND datallowconn) THEN :'app' ELSE 'postgres' END AS look \gset
+\connect :"look"
+SET search_path = pg_catalog, pg_temp;
+SET client_min_messages = warning;
+SELECT set_config('create_app.app', :'app', false), set_config('create_app.owner', :'owner', false) \g /dev/null
 DO $$
 DECLARE
   app text := current_setting('create_app.app');
   owner text := current_setting('create_app.owner');
 BEGIN
-  IF EXISTS (SELECT FROM pg_shdepend WHERE refclassid = 'pg_authid'::regclass AND refobjid = quote_ident(app)::regrole AND deptype = 'o') THEN
+  IF EXISTS (SELECT FROM pg_shdepend s WHERE refclassid = 'pg_authid'::regclass AND refobjid = quote_ident(app)::regrole AND deptype = 'o'
+      AND NOT (classid = 'pg_class'::regclass AND dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+        AND EXISTS (SELECT FROM pg_class c WHERE c.oid = s.objid AND relpersistence = 't'))) THEN
     RAISE EXCEPTION '% owns a database or tables. In each database where it does: REASSIGN OWNED BY % TO %; then run this again',
       app, quote_ident(app), quote_ident(owner);
   END IF;
 END $$;
+\connect postgres
+SET search_path = pg_catalog, pg_temp;
+SET client_min_messages = warning;
 
 SELECT format('ALTER ROLE %I CONNECTION LIMIT %s', :'app', :'limit'::int) \gexec
 -- Only databases that are open to PUBLIC so far: a new one closes nobody out.

@@ -1855,6 +1855,21 @@ def check_create_app_again(server):
     before = server.works("postgres", "shop", state)
     server.create("shop", "-v", "limit=2")
     assert server.works("postgres", "shop", state) == before, "a second run changed something"
+    server.works("postgres", "shop", "CREATE TABLE kept (a int); ALTER TABLE kept OWNER TO shop")
+    server.create_refused("REASSIGN OWNED BY shop TO shop_owner", "shop")
+    server.works("postgres", "shop", "DROP TABLE kept")
+    # A temporary table of an open session is owned by the application, which is no reason to refuse.
+    session = threading.Thread(target=server.run, args=("shop", "shop", "CREATE TEMP TABLE held (a int); SELECT pg_sleep(10)"))
+    session.start()
+    try:
+        until = time.monotonic() + 30
+        while server.works("postgres", "shop", "SELECT count(*) FROM pg_class WHERE relname = 'held'") != "1\n":
+            assert time.monotonic() < until, "the temporary table did not appear"
+            time.sleep(0.1)
+        server.create("shop", "-v", "limit=2")
+    finally:
+        server.works("postgres", "shop", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'shop'")
+        session.join()
     # The script is a superuser in a database whose owner decides what a name without a schema means.
     server.works("shop_owner", "shop", """CREATE FUNCTION public.format(text, name, text) RETURNS text LANGUAGE plpgsql
         AS $$ BEGIN RAISE EXCEPTION 'the planted function ran as %', current_user; END $$;

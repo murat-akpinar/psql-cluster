@@ -50,6 +50,7 @@
 - Report a failed statement whose error message starts with a line break
 - Keep a blocker whose error message imitates what the upgrade check passes over
 - Keep a name with an invalid byte from carrying a control sequence to the terminal
+- Let create-app.sql run again while the application holds a temporary table
 
 ### Maintenance
 
