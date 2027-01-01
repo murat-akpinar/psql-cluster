@@ -343,7 +343,7 @@ Rules:
   - Agents: test-runner
   - Acceptance: the marked blocks of the three phases that delete data or grant access are in the feature index of `docs/MAP.md`, and the grep of `CLAUDE.md` step 4 finds the same names; `compose.yaml` has a new image tag if a file of the image changed
 
-- [ ] The test functions keep the length limit
+- [x] The test functions keep the length limit
   - Why: `.claude/rules/security.md` allows 50 lines; `check_init_secrets`, `check_snapshot_backup` and `check_exec_lint` of `image/test_cluster.py` are longer (phase 3 security review)
   - Run: sonnet/low
   - Agents: test-runner

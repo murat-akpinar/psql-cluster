@@ -121,7 +121,62 @@ def check_no_core_dump():
             assert limits == {"0"}, f"{name} can leave a core dump: {limits}"
 
 
+def check_secrets_written(root, init):
+    env_file = root / ".env"
+    assert init() == 0
+    assert env_file.stat().st_mode & 0o777 == 0o600, ".env is readable by others"
+    secret = re.search("^POSTGRES_PASSWORD=(.{64})$", env_file.read_text(), re.M).group(1)
+    assert secret not in (root / "sed-arguments").read_text(), "a secret was in the process list"
+    for name in ("node1", "node2", "node3"):
+        shown = subprocess.run(["openssl", "x509", "-in", root / "certs/node1/node.crt", "-noout", "-checkhost", name],
+                               capture_output=True, text=True).stdout
+        assert "does match" in shown, f"node1's certificate is not valid for {name}: {shown}"
+
+    # An .env from before PgBouncer has no line for its password.
+    older = "".join(line for line in env_file.read_text().splitlines(keepends=True)
+                    if not line.startswith("PGBOUNCER_PASSWORD=")).rstrip("\n")
+    env_file.write_text(older)
+    assert init() == 0
+    kept, _, added = env_file.read_text().rpartition("\nPGBOUNCER_PASSWORD=")
+    assert len(added.strip()) == 64, "PGBOUNCER_PASSWORD was not added to an older .env"
+    assert kept.rstrip("\n") == older, "init-secrets.sh changed the existing lines"
+
+
+def check_certificates_kept(root, init):
+    """Needs the certificates of an earlier run."""
+    env_file, certs = root / ".env", root / "certs"
+    ca = (certs / "ca.crt").read_bytes()
+    shutil.rmtree(certs / "node3")
+    settings = env_file.read_text()
+    env_file.write_text(settings.replace("CERT_EXTRA_SAN=", "CERT_EXTRA_SAN=missing-DNS-prefix"))
+    assert init() != 0
+    env_file.write_text(settings)
+    assert init() == 0
+    assert (certs / "node3/node.crt").exists(), "failed certificate was not issued again"
+
+    key = (certs / "ca.key").read_bytes()
+    (certs / "ca.crt").unlink()
+    assert init() != 0, "ca.key without ca.crt must stop the script"
+    assert (certs / "ca.key").read_bytes() == key, "existing ca.key overwritten"
+    (certs / "ca.crt").write_bytes(ca)
+
+    (certs / "ca.key").unlink()
+    assert init() == 0
+    assert (certs / "ca.crt").read_bytes() == ca, "CA replaced after ca.key was moved away"
+
+    (certs / "ca.crt").unlink()
+    init()
+    assert not (certs / "ca.crt").exists(), "a new CA was made beside node certificates of the old one"
+    assert init() != 0, "node certificates without ca.crt must stop the script"
+    (certs / "ca.crt").write_bytes(ca)
+
+    shutil.rmtree(certs / "node3")
+    assert init() != 0, "a node certificate cannot be issued without ca.key"
+    assert not (certs / "node3").exists(), "empty certificate directory left behind"
+
+
 def check_init_secrets():
+    """scripts/init-secrets.sh on a new .env, then again on what it left behind."""
     source = pathlib.Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
@@ -141,126 +196,98 @@ def check_init_secrets():
             return subprocess.run([root / "scripts/init-secrets.sh"], env={**os.environ, "PATH": path},
                                   capture_output=True, timeout=30).returncode
 
-        certs = root / "certs"
-        assert init() == 0
-        assert env_file.stat().st_mode & 0o777 == 0o600, ".env is readable by others"
-        secret = re.search("^POSTGRES_PASSWORD=(.{64})$", env_file.read_text(), re.M).group(1)
-        assert secret not in arguments.read_text(), "a secret was in the process list"
-        for name in ("node1", "node2", "node3"):
-            shown = subprocess.run(["openssl", "x509", "-in", certs / "node1/node.crt", "-noout", "-checkhost", name],
-                                   capture_output=True, text=True).stdout
-            assert "does match" in shown, f"node1's certificate is not valid for {name}: {shown}"
-
-        # An .env from before PgBouncer has no line for its password.
-        older = "".join(line for line in env_file.read_text().splitlines(keepends=True)
-                        if not line.startswith("PGBOUNCER_PASSWORD=")).rstrip("\n")
-        env_file.write_text(older)
-        assert init() == 0
-        kept, _, added = env_file.read_text().rpartition("\nPGBOUNCER_PASSWORD=")
-        assert len(added.strip()) == 64, "PGBOUNCER_PASSWORD was not added to an older .env"
-        assert kept.rstrip("\n") == older, "init-secrets.sh changed the existing lines"
-
-        ca = (certs / "ca.crt").read_bytes()
-        shutil.rmtree(certs / "node3")
-        settings = env_file.read_text()
-        env_file.write_text(settings.replace("CERT_EXTRA_SAN=", "CERT_EXTRA_SAN=missing-DNS-prefix"))
-        assert init() != 0
-        env_file.write_text(settings)
-        assert init() == 0
-        assert (certs / "node3/node.crt").exists(), "failed certificate was not issued again"
-
-        key = (certs / "ca.key").read_bytes()
-        (certs / "ca.crt").unlink()
-        assert init() != 0, "ca.key without ca.crt must stop the script"
-        assert (certs / "ca.key").read_bytes() == key, "existing ca.key overwritten"
-        (certs / "ca.crt").write_bytes(ca)
-
-        (certs / "ca.key").unlink()
-        assert init() == 0
-        assert (certs / "ca.crt").read_bytes() == ca, "CA replaced after ca.key was moved away"
-
-        (certs / "ca.crt").unlink()
-        init()
-        assert not (certs / "ca.crt").exists(), "a new CA was made beside node certificates of the old one"
-        assert init() != 0, "node certificates without ca.crt must stop the script"
-        (certs / "ca.crt").write_bytes(ca)
-
-        shutil.rmtree(certs / "node3")
-        assert init() != 0, "a node certificate cannot be issued without ca.key"
-        assert not (certs / "node3").exists(), "empty certificate directory left behind"
+        check_secrets_written(root, init)
+        check_certificates_kept(root, init)
 
 
-def check_snapshot_backup():
-    """scripts/snapshot-backup.sh with a btrfs that copies, moves nothing and deletes only what it is told to."""
-    script = pathlib.Path(__file__).resolve().parent.parent / "scripts/snapshot-backup.sh"
-    with tempfile.TemporaryDirectory() as temp:
-        root = pathlib.Path(temp)
-        repository, store = root / "repo", root / "snapshots"
-        manifest = repository / "backup/main/20261201-000000F/backup.manifest"
-        manifest.parent.mkdir(parents=True)
-        manifest.write_text("good")
-        # pgbackrest stanza-create writes this file before there is any backup.
-        (repository / "backup/main/backup.info").touch()
-        store.mkdir(mode=0o700)
-        executable(root / "btrfs", """#!/bin/sh
+FAKE_BTRFS = """#!/bin/sh
 [ -z "$BTRFS_FAILS" ] || exit 1
 case "$1 $2" in
   "subvolume snapshot") [ "$3" = -r ] && cp -a "$4" "$5" ;;
   "subvolume delete") rm -r "$3" ;;
   *) exit 1 ;;
 esac
-""")
+"""
+
+
+class SnapshotBackup:
+    """scripts/snapshot-backup.sh with a btrfs that copies, moves nothing and deletes only what it is told to."""
+
+    def __init__(self, root):
+        self.root, self.repository, self.store = root, root / "repo", root / "snapshots"
+        self.manifest = self.repository / "backup/main/20261201-000000F/backup.manifest"
+        self.manifest.parent.mkdir(parents=True)
+        self.manifest.write_text("good")
+        # pgbackrest stanza-create writes this file before there is any backup.
+        (self.repository / "backup/main/backup.info").touch()
+        self.store.mkdir(mode=0o700)
+        executable(root / "btrfs", FAKE_BTRFS)
         executable(root / "curl", f'#!/bin/sh\nfor last; do :; done\necho "$last" >> {root}/pings\n')
 
-        def snapshot(*arguments, **env):
-            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "HEARTBEAT_URL": "https://ping.example/1", **env}
-            return subprocess.run([script, *arguments], env=env, capture_output=True, text=True, timeout=30)
+    def run(self, *arguments, **env):
+        script = pathlib.Path(__file__).resolve().parent.parent / "scripts/snapshot-backup.sh"
+        env = {**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}", "HEARTBEAT_URL": "https://ping.example/1", **env}
+        return subprocess.run([script, *arguments], env=env, capture_output=True, text=True, timeout=30)
 
-        def names():
-            return sorted(f.name for f in store.iterdir())
+    def names(self):
+        return sorted(f.name for f in self.store.iterdir())
 
-        def pings():
-            return len((root / "pings").read_text().split()) if (root / "pings").exists() else 0
+    def pings(self):
+        return len((self.root / "pings").read_text().split()) if (self.root / "pings").exists() else 0
 
+
+def check_snapshot_refused(snapshots):
+    """Needs one earlier snapshot, whose heartbeat is the only one."""
+    repository, store = snapshots.repository, snapshots.store
+    before = snapshots.names()
+
+    def nothing_done(done, message):
+        assert done.returncode != 0 and message in done.stderr, f"{message!r} expected: {done.stderr}"
+        assert snapshots.names() == before and snapshots.pings() == 1, f"{message}: snapshots or heartbeat changed"
+
+    nothing_done(snapshots.run(repository, store, "1", BTRFS_FAILS="1"), "")
+    for wrong in ("0", "-1", "x", ""):
+        nothing_done(snapshots.run(repository, store, wrong), "Usage")
+    nothing_done(snapshots.run(repository), "Usage")
+    nothing_done(snapshots.run(repository, snapshots.root / "missing", "1"), "missing")
+    (repository / "snapshots").mkdir(mode=0o700)
+    nothing_done(snapshots.run(repository, repository / "snapshots", "1"), "inside the repository")
+    store.chmod(0o755)
+    nothing_done(snapshots.run(repository, store, "1"), "chmod 700")
+    store.chmod(0o700)
+    snapshots.manifest.unlink()
+    nothing_done(snapshots.run(repository, store, "1"), "no finished backup in")
+    snapshots.manifest.write_text("good")
+
+
+def check_snapshot_wrong_clock(snapshots, latest):
+    # Taken within the same second, the next one would get the same name.
+    shutil.rmtree(snapshots.store / latest)
+    before = snapshots.names()
+    (snapshots.store / "repo-20990101T000000Z").mkdir()
+    late = snapshots.run(snapshots.repository, snapshots.store, "1")
+    assert late.returncode != 0 and "check the clock" in late.stderr, "a clock that is behind went unnoticed"
+    assert set(before) < set(snapshots.names()) and len(snapshots.names()) == len(before) + 2, "a snapshot was deleted by a wrong clock"
+    assert snapshots.pings() == 1, "heartbeat sent although the clock is wrong"
+
+
+def check_snapshot_backup():
+    with tempfile.TemporaryDirectory() as temp:
+        snapshots = SnapshotBackup(pathlib.Path(temp))
         old = [f"repo-2026120{day}T000000Z" for day in range(1, 5)]
         for name in (*old, "by-hand", "repo-20261201T000000Z.keep"):
-            (store / name).mkdir()
+            (snapshots.store / name).mkdir()
 
-        done = snapshot(repository, store, "3")
+        done = snapshots.run(snapshots.repository, snapshots.store, "3")
         assert done.returncode == 0, done.stderr
-        taken = [n for n in names() if re.fullmatch(r"repo-\d{8}T\d{6}Z", n)]
+        taken = [n for n in snapshots.names() if re.fullmatch(r"repo-\d{8}T\d{6}Z", n)]
         assert len(taken) == 3 and taken[:2] == old[2:], f"not the newest three: {taken}"
-        assert (store / taken[2] / "backup/main/20261201-000000F/backup.manifest").read_text() == "good"
-        assert {"by-hand", "repo-20261201T000000Z.keep"} <= set(names()), "deleted something it did not make"
-        assert pings() == 1
+        assert (snapshots.store / taken[2] / "backup/main/20261201-000000F/backup.manifest").read_text() == "good"
+        assert {"by-hand", "repo-20261201T000000Z.keep"} <= set(snapshots.names()), "deleted something it did not make"
+        assert snapshots.pings() == 1
 
-        def nothing_done(done, message):
-            assert done.returncode != 0 and message in done.stderr, f"{message!r} expected: {done.stderr}"
-            assert names() == before and pings() == 1, f"{message}: snapshots or heartbeat changed"
-
-        before = names()
-        nothing_done(snapshot(repository, store, "1", BTRFS_FAILS="1"), "")
-        for wrong in ("0", "-1", "x", ""):
-            nothing_done(snapshot(repository, store, wrong), "Usage")
-        nothing_done(snapshot(repository), "Usage")
-        nothing_done(snapshot(repository, root / "missing", "1"), "missing")
-        (repository / "snapshots").mkdir(mode=0o700)
-        nothing_done(snapshot(repository, repository / "snapshots", "1"), "inside the repository")
-        store.chmod(0o755)
-        nothing_done(snapshot(repository, store, "1"), "chmod 700")
-        store.chmod(0o700)
-        manifest.unlink()
-        nothing_done(snapshot(repository, store, "1"), "no finished backup in")
-
-        manifest.write_text("good")
-        # Taken within the same second, the next one would get the same name.
-        shutil.rmtree(store / taken[2])
-        before = names()
-        (store / "repo-20990101T000000Z").mkdir()
-        late = snapshot(repository, store, "1")
-        assert late.returncode != 0 and "check the clock" in late.stderr, "a clock that is behind went unnoticed"
-        assert set(before) < set(names()) and len(names()) == len(before) + 2, "a snapshot was deleted by a wrong clock"
-        assert pings() == 1, "heartbeat sent although the clock is wrong"
+        check_snapshot_refused(snapshots)
+        check_snapshot_wrong_clock(snapshots, taken[2])
 
 
 NOT_LOGGED = {"log_statement": "none", "log_min_error_statement": "panic", "log_min_duration_statement": "-1",
@@ -963,69 +990,72 @@ def exec_lint(script):
         return run.returncode, run.stdout + run.stderr
 
 
+# The script and the line of its docker exec.
+READS_CALLERS_INPUT = {
+    "docker exec -i c psql": 1,
+    "true\ndocker compose exec -T db psql": 2,
+    "docker exec -it c psql": 1,
+    "docker exec --interactive c psql": 1,
+    "docker exec -e A=b -u root -i c psql": 1,
+    "docker exec \\\n  -i c psql": 1,
+    "x=$(docker exec -i c psql)": 1,
+    'echo "$(docker exec -i c psql)" < f': 1,
+    "docker exec -i c psql; cat < f": 1,
+    "docker exec -i c psql | cat": 1,
+    "docker exec -i c psql || cat < f": 1,
+    "docker exec -i c psql 3< f": 1,
+    "docker exec -i c diff <(ls)": 1,
+    "docker exec -i c echo '< f'": 1,
+    "docker exec -i c ls # < f": 1,
+    "while read -r n; do\n  docker exec -i c psql\ndone < nodes": 2,
+    "(exec < /dev/null)\ndocker exec -i c psql": 2,
+    "docker exec -i c psql\nexec < /dev/null": 1,
+    "cat << 'END'\n(\nEND\ndocker exec -i c psql": 4,
+    'in_db() { docker exec -i c "$@"; }\nin_db ls < /dev/null\nin_db ls': 3,
+    'a() { docker exec -i c "$@"; }\nb() {\n  a "$@"\n}\nb ls': 5,
+    'in_db() { docker exec -i c "$@"; }\ntimed 5 in_db ls': 2,
+    "never_called() {\n  docker exec -i c ls\n}": 2,
+    "exec < nodes\ndocker exec -i c ls": 2,
+    "exec 3<&0 < /dev/null\nexec 0<&3\ndocker exec -i c ls": 3,
+    "exec 3<&0 < /dev/null\nexec <&3\ndocker exec -i c ls": 3,
+    "exec < /dev/null\nexec < nodes\ndocker exec -i c ls": 3,
+    "exec 3<&0 < /dev/null\nin_db() { docker exec -i c ls; }\nin_db\nexec <&3\nin_db": 5,
+    'in_db() { docker exec -i c "$@"; }\nin_db < /dev/null\nin_db>log': 3,
+    "exec < /dev/null\nwhile read -r n; do\n  docker exec -i c ls\ndone < nodes": 3,
+    "exec < /dev/null\ncat nodes | while read -r n; do\n  docker exec -i c ls\ndone": 3,
+    "exec < /dev/null\nin_db() { docker exec -i c ls; }\nwhile read -r n; do\n  for i in 1 2; do true; done\n  in_db\ndone <<< x": 5,
+    "docker exec --interactive=true c psql": 1,
+    "docker compose exec --no-tty=true db psql": 1,
+    'docker exec "${opts[@]}" -i c psql': 1,
+    "docker exec $flags -i c psql": 1,
+    'docker compose exec -u root "${opts[@]}" -T db psql': 1,
+    "docker exec -tiu root c psql": 1,
+}
+STATES_ITS_INPUT = [
+    "docker exec c ls", "docker exec c grep -i x f", "docker exec -d c ls",
+    "docker exec -i c psql < f", "docker exec -i c psql <<< 'SELECT 1'", "docker exec -i c psql 0< f",
+    "docker exec -i c psql << SQL\nSELECT 1;\nSQL", "docker exec -i c ls \\\n  < /dev/null",
+    "echo x | docker exec -i c cat", "echo x |\n  docker exec -i c cat", "{ echo x; } | docker exec -i c cat",
+    "exec 3<&0 < /dev/null\ndocker exec -i c ls", "# docker exec -i c ls", "echo 'docker exec -i c ls'",
+    'in_db() { docker exec -i c "$@"; }\nin_db ls < /dev/null\necho x | in_db cat\nin_db_old=1',
+    "case $1 in\n  a) docker exec -i c ls < f ;;\nesac", "x=${1#*|}; docker exec -i c ls < f",
+    "exec 3<&0 < /dev/null\nexec 3<&-\ndocker exec -i c ls", "exec < /dev/null\nnever_called() { docker exec -i c ls; }",
+    "exec < /dev/null\nfor i in 1 2; do docker exec -i c ls; done\nwhile read -r n; do true; done < nodes\ndocker exec -i c ls",
+    "exec < /dev/null\nwhile read -r n <&3; do docker exec -i c ls; done 3< nodes",
+    'docker exec "$c" grep -i x f', 'docker exec -u root "$c" grep -i x f', 'exec "$shell" -i',
+    "docker exec -t c ls", "docker exec -upostgres c psql", "docker exec -uadmin c psql", "docker exec --interactive=false c ls",
+    "(( a << 2 ))", 'echo "$((1<<2))"', "echo $(( (1 + 2) << 3 ))", "x=$(echo $((2 * (1 + 2)))); docker exec -i c ls < f",
+]
+
+
 def check_exec_lint():
     """A docker exec that would read the caller's input is found, on its line; one whose input is stated is not."""
-    bad = {
-        "docker exec -i c psql": 1,
-        "true\ndocker compose exec -T db psql": 2,
-        "docker exec -it c psql": 1,
-        "docker exec --interactive c psql": 1,
-        "docker exec -e A=b -u root -i c psql": 1,
-        "docker exec \\\n  -i c psql": 1,
-        "x=$(docker exec -i c psql)": 1,
-        'echo "$(docker exec -i c psql)" < f': 1,
-        "docker exec -i c psql; cat < f": 1,
-        "docker exec -i c psql | cat": 1,
-        "docker exec -i c psql || cat < f": 1,
-        "docker exec -i c psql 3< f": 1,
-        "docker exec -i c diff <(ls)": 1,
-        "docker exec -i c echo '< f'": 1,
-        "docker exec -i c ls # < f": 1,
-        "while read -r n; do\n  docker exec -i c psql\ndone < nodes": 2,
-        "(exec < /dev/null)\ndocker exec -i c psql": 2,
-        "docker exec -i c psql\nexec < /dev/null": 1,
-        "cat << 'END'\n(\nEND\ndocker exec -i c psql": 4,
-        'in_db() { docker exec -i c "$@"; }\nin_db ls < /dev/null\nin_db ls': 3,
-        'a() { docker exec -i c "$@"; }\nb() {\n  a "$@"\n}\nb ls': 5,
-        'in_db() { docker exec -i c "$@"; }\ntimed 5 in_db ls': 2,
-        "never_called() {\n  docker exec -i c ls\n}": 2,
-        "exec < nodes\ndocker exec -i c ls": 2,
-        "exec 3<&0 < /dev/null\nexec 0<&3\ndocker exec -i c ls": 3,
-        "exec 3<&0 < /dev/null\nexec <&3\ndocker exec -i c ls": 3,
-        "exec < /dev/null\nexec < nodes\ndocker exec -i c ls": 3,
-        "exec 3<&0 < /dev/null\nin_db() { docker exec -i c ls; }\nin_db\nexec <&3\nin_db": 5,
-        'in_db() { docker exec -i c "$@"; }\nin_db < /dev/null\nin_db>log': 3,
-        "exec < /dev/null\nwhile read -r n; do\n  docker exec -i c ls\ndone < nodes": 3,
-        "exec < /dev/null\ncat nodes | while read -r n; do\n  docker exec -i c ls\ndone": 3,
-        "exec < /dev/null\nin_db() { docker exec -i c ls; }\nwhile read -r n; do\n  for i in 1 2; do true; done\n  in_db\ndone <<< x": 5,
-        "docker exec --interactive=true c psql": 1,
-        "docker compose exec --no-tty=true db psql": 1,
-        'docker exec "${opts[@]}" -i c psql': 1,
-        "docker exec $flags -i c psql": 1,
-        'docker compose exec -u root "${opts[@]}" -T db psql': 1,
-        "docker exec -tiu root c psql": 1,
-    }
-    for script, line in bad.items():
+    for script, line in READS_CALLERS_INPUT.items():
         code, shown = exec_lint(script + "\n")
         assert code == 1 and f"x.sh:{line}: " in shown, f"not found on line {line}: {script!r}: {code} {shown}"
     code, shown = exec_lint('a() { docker exec -i c "$@"; }\nmain() {\n  a ls\n  a ls < f\n  a id\n}\nmain\n')
     assert "x.sh:7: " in shown and "line 1, 3)" in shown and "line 1, 5)" in shown, f"the calls in between are not named: {shown}"
-    good = [
-        "docker exec c ls", "docker exec c grep -i x f", "docker exec -d c ls",
-        "docker exec -i c psql < f", "docker exec -i c psql <<< 'SELECT 1'", "docker exec -i c psql 0< f",
-        "docker exec -i c psql << SQL\nSELECT 1;\nSQL", "docker exec -i c ls \\\n  < /dev/null",
-        "echo x | docker exec -i c cat", "echo x |\n  docker exec -i c cat", "{ echo x; } | docker exec -i c cat",
-        "exec 3<&0 < /dev/null\ndocker exec -i c ls", "# docker exec -i c ls", "echo 'docker exec -i c ls'",
-        'in_db() { docker exec -i c "$@"; }\nin_db ls < /dev/null\necho x | in_db cat\nin_db_old=1',
-        "case $1 in\n  a) docker exec -i c ls < f ;;\nesac", "x=${1#*|}; docker exec -i c ls < f",
-        "exec 3<&0 < /dev/null\nexec 3<&-\ndocker exec -i c ls", "exec < /dev/null\nnever_called() { docker exec -i c ls; }",
-        "exec < /dev/null\nfor i in 1 2; do docker exec -i c ls; done\nwhile read -r n; do true; done < nodes\ndocker exec -i c ls",
-        "exec < /dev/null\nwhile read -r n <&3; do docker exec -i c ls; done 3< nodes",
-        'docker exec "$c" grep -i x f', 'docker exec -u root "$c" grep -i x f', 'exec "$shell" -i',
-        "docker exec -t c ls", "docker exec -upostgres c psql", "docker exec -uadmin c psql", "docker exec --interactive=false c ls",
-        "(( a << 2 ))", 'echo "$((1<<2))"', "echo $(( (1 + 2) << 3 ))", "x=$(echo $((2 * (1 + 2)))); docker exec -i c ls < f",
-    ]
-    for script in good:
+    for script in STATES_ITS_INPUT:
         code, shown = exec_lint(script + "\n")
         assert code == 0, f"its input is stated: {script!r}: {shown}"
     code, shown = exec_lint("cat << END\ndocker exec -i c ls\n")
