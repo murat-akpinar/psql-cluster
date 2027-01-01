@@ -25,6 +25,8 @@ MAX_LINE=16000
 OWNER_STATEMENT='^ALTER ([^"'\'']|"([^"]|"")*")* OWNER TO ([a-z_][a-z0-9_$]*|"([^"]|"")*");$'
 # Up to the value, which may be a secret. " TO " can also be in a quoted name.
 SETTING_STATEMENT='^(ALTER (ROLE|DATABASE) ([^"'\'']|"([^"]|"")*")* SET ([^ "'\'']+|"([^"]|"")*")) TO '
+# What comes before the first string. A "'" in a complete quoted name opens none.
+BEFORE_STRING='^([^"'\'']|"([^"]|"")*")*'
 
 # Names and server messages come from outside: a line break or an escape sequence must not reach the terminal.
 clean() {
@@ -326,17 +328,19 @@ start_trial() {
   die "The empty PostgreSQL $TARGET does not start: $(docker logs --tail 5 "$trial" 2>&1)"
 }
 
+# The first line of a statement, up to its first string or the value of its setting: both may be a secret.
 without_value() {
   # Byte by byte: in UTF-8 a name with an invalid byte would not match.
-  local LC_ALL=C
+  local LC_ALL=C text=$1
   if [[ $1 =~ $SETTING_STATEMENT ]]; then
     printf '%s' "${BASH_REMATCH[1]}"
-  elif [[ $1 =~ ^ALTER\ (ROLE|DATABASE)\  ]]; then
-    # The rest of a name with a line break: its quotes cannot be told apart.
-    printf '%s' "${1%% SET *}"
-  else
-    printf '%s' "$1"
+    return
   fi
+  # The rest of a name with a line break: its quotes cannot be told apart.
+  if [[ $text =~ ^ALTER\ (ROLE|DATABASE)\  ]]; then text=${text%% SET *}; fi
+  [[ $text =~ $BEFORE_STRING ]]
+  text=${text:${#BASH_REMATCH[0]}}
+  printf '%s%s' "${BASH_REMATCH[0]}" "${text%%\'*}"
 }
 
 # The first line of the statement of $work/globals that ends in line $1. That line itself can be a part of a value.
@@ -398,8 +402,8 @@ take_statement() {
   [[ $wanted = 1 && $line =~ ^(CREATE|ALTER|GRANT|REVOKE|COMMENT|SET|UPDATE|SECURITY|DROP|INSERT)\  ]] || return 0
   # The connection string of a subscription may hold a password.
   line=${line%% CONNECTION *} wanted=0
-  # This can be the rest of a quoted name: which quote opens a string is not known, so the first value ends it.
-  if [ "$commands" -gt 1 ]; then line=${line%% TO \'*} line=${line%% TO E\'*}; fi
+  # This can be the rest of a quoted name: which quote opens a string is not known, so the first one ends it.
+  if [ "$commands" -gt 1 ]; then line=${line%% TO \'*} line=${line%% TO E\'*} line=${line%%\'*}; fi
   line=$(without_value "$line")
   # The message and the statement may have a "Command was:" too, and which one is pg_restore's cannot be told:
   # the name then has what follows the first one and what follows the last one.

@@ -623,7 +623,7 @@ Rules:
   - Acceptance: a setting whose name or role has ` TO ` inside quotes is not cut there
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`
 
-- [ ] The upgrade check does not print a string of any failed statement
+- [x] The upgrade check does not print a string of any failed statement
   - Why: the box before cuts only `ALTER ROLE/DATABASE ... SET`. pg_dump writes a trigger with its `WHEN` and arguments on one line, so `... WHEN (pg_is_in_backup()) EXECUTE FUNCTION hook('Bearer ...')` is printed with its token; so is a default of a function argument. Found by the security review of the box before; older than that box
   - Uses: `without_value`, `take_statement`, `load_globals` of `scripts/update/check-upgrade.sh`; `check_setting_values`, `EXPECTED`, `FIXES`, `check_imitating_error`, `HOSTILE` of `scripts/update/test_check_upgrade.py`
   - Produces: the third field of a failed statement ends before its first `'` outside a quoted name

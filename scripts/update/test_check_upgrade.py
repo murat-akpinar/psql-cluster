@@ -464,7 +464,7 @@ def check_imitating_error():
         expect("a follow-on with a 'CONTEXT:' line", after="COMMENT ON TABLE earlier IS E'x\\nCONTEXT: y';", earlier="boom")
         # Both parts together are a whole statement about a role that the old database chose: no command for it.
         code, reasons, errors = tried(**{"\"x';\ny\"": r"x\nCommand was: ALTER ROLE admin SET log_connections TO \'"})
-        forged = reasons.get("ALTER ROLE admin SET log_connections or CREATE TABLE public.\"x';")
+        forged = reasons.get("ALTER ROLE admin SET log_connections or CREATE TABLE public.\"x")
         if (code, forged) != (1, f"x: {SETTING}"):
             failures.append(f"a forged statement gets a command: {code} {reasons} {errors[-300:]}")
         # More error lines than pg_restore counts: nothing in this answer can be trusted.
@@ -1388,6 +1388,31 @@ def check_setting_values():
             ("BLOCKS", "b TO c", 'ALTER DATABASE "b TO c" SET "app.jwt_secret"'),
             ("BLOCKS", "other", 'ALTER ROLE "r TO s" IN DATABASE other SET "app.jwt_secret"'),
         ])), f"{code} {shown}{errors}"
+
+
+# Strings on the first line of a statement that 18 refuses. Only the quotes of the last two names do not tell where a string starts.
+SECRET_STRINGS = r"""
+CREATE TABLE t (a int);
+CREATE FUNCTION hook() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+CREATE FUNCTION token(a text DEFAULT 'hidden', b bool DEFAULT pg_is_in_backup()) RETURNS int LANGUAGE sql AS 'SELECT 1';
+SELECT format('CREATE TRIGGER %I BEFORE INSERT ON t FOR EACH ROW WHEN (pg_is_in_backup()) EXECUTE FUNCTION hook(%L)', name, 'Bearer hidden')
+FROM unnest(ARRAY['plain', 'it''s "odd"', E'broken''s\nname', E'x\nCommand was: GRANT "y']) name \gexec
+"""
+
+
+def check_statement_strings():
+    with server(OLD, "--data-checksums") as old:
+        old.sql(SECRET_STRINGS)
+        code, shown, errors = old.check()
+        assert "hidden" not in shown + errors, f"a string of a failed statement is printed: {code} {shown}{errors}"
+        call = " BEFORE INSERT ON public.t FOR EACH ROW WHEN (pg_is_in_backup()) EXECUTE FUNCTION public.hook("
+        assert (code, sorted(findings(shown))) == (1, sorted(("BLOCKS", "postgres", name) for name in (
+            "CREATE FUNCTION public.token(a text DEFAULT ",
+            f"CREATE TRIGGER plain{call}",
+            f'CREATE TRIGGER "it\'s ""odd"""{call}',
+            'CREATE TRIGGER "broken',
+            f'CREATE TRIGGER "x or GRANT ""y"{call}',
+        ))), f"{code} {shown}{errors}"
 
 
 def check_other_version():
