@@ -662,7 +662,11 @@ Bilinmesi gerekenler:
 - **Çıktıyı paylaşmadan önce oku.** O kod, kendi veritabanının şemasında saklı ayarları ve bağlantı dizelerini (abonelik, `USER MAPPING`), ayrıca kümedeki rollerin `ALTER ROLE … SET` ayarlarını okuyup hata iletisine koyabilir. PostgreSQL'in kendi iletisi de reddettiği değeri yazabilir. Betik başarısız komutu ilk metninde keser ama iletiyi olduğu gibi gösterir: üçüncü ve dördüncü sütuna, bir de `NOT CHECKED` satırlarına bak.
 - **Metin index'leri:** eski sunucunun glibc'si ya da ICU'su hedef imajdakinden farklıysa sıralama değişmiş olabilir; `pg_upgrade` index'i olduğu gibi kopyalar ve sorgular satır kaçırabilir. Bu index'ler `REINDEX` ile listelenir. `C`, `C.UTF-8`, `text_pattern_ops` ve hash index'leri etkilenmez, listelenmez.
 - **Denetlenmeyenler:** tablespace'ler, metni kendi içinde sıralayan bir fonksiyona ya da satır karşılaştırmasına (`ROW(a, b) < ROW(c, d)`) kurulu index'ler ve metne göre `RANGE` ile bölünmüş tablolar (sıralama değiştiyse satır yanlış parçada kalabilir, `REINDEX` bunu düzeltmez).
-- **Ayarlar taşınmaz:** `pg_upgrade` `postgresql.conf`'u kopyalamaz. `shared_preload_libraries` isteyen eklentilerde (pgAudit, pg_cron) yeni kümede de ayarla.
+- **Ayarlar taşınmaz:** `pg_upgrade` `postgresql.conf`'u kopyalamaz. `postgresql.conf`, `ALTER SYSTEM` ya da komut satırı bir ayarı 18'in varsayılanından başka bir değere getiriyorsa `ACTION` satırı olur: `work_mem = 64MB`, `does not come over`. Yükseltmeden sonra yeni kümede yeniden ver.
+  - 18'de olmayan ayarı (`old_snapshot_threshold`, `vacuum_defer_cleanup_age`) yeni kümeye yazma, sunucu onunla açılmaz. Adı değişende yeni adı yazar (`force_parallel_mode` → `debug_parallel_query`).
+  - Değer yalnızca sır olamayacak türlerde (sayı, açık/kapalı, seçenek) ve `TimeZone`'da görünür. Metinlerde (`archive_command`, `primary_conninfo`) ve eklenti ayarlarında yalnızca ad yazar; dosyada değişmiş ama sunucunun henüz almadığı bir ayarda da öyle. Değeri eski sunucuda oku.
+  - Listelenmeyenler: initdb'nin, makinenin ya da Patroni'nin verdikleri (`lc_*`, `port`, `listen_addresses`, dosya yolları, `cluster_name`, `hot_standby`, `wal_log_hints`). `ALTER DATABASE` ve `ALTER ROLE` ayarları taşınır; 18'in tanımadığı biri `BLOCKS` olur.
+  - `shared_preload_libraries` isteyen eklentilerde (pgAudit, pg_cron) onu yükseltmeden önce yeni kümede de ayarla.
 
 ## Major yükseltme provası
 

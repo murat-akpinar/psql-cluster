@@ -126,7 +126,7 @@ query() {
           SET LOCAL statement_timeout = '5min'; SET LOCAL jit = off; SET LOCAL lock_timeout = '10s';"
     cat
   } | old "$1" psql -XqAtwz0 -v ON_ERROR_STOP=1 -v target="$TARGET" -v libraries="$libraries" -v extensions="$extensions" \
-    -v glibc="$glibc" -v icu="$icu" -f -
+    -v glibc="$glibc" -v icu="$icu" -v settings="$settings" -f -
 }
 
 cluster_sql() {
@@ -323,6 +323,86 @@ SELECT DISTINCT 'ACTION', current_database(), sorted.name,
 FROM sorted JOIN compared s ON s.oid = collation_oid
 WHERE recorded IS DISTINCT FROM target OR actual IS DISTINCT FROM target
 ORDER BY 3, 4
+SQL
+}
+
+# What postgresql.conf, ALTER SYSTEM and the command line set. In a session the settings of its database, its role and its
+# client hide that, so for those the text comes from the files. Only values that cannot be a secret leave the server.
+settings_sql() {
+  cat << 'SQL'
+-- A message about a value that is refused would quote it.
+\set VERBOSITY sqlstate
+WITH line AS (
+  SELECT name, setting, error, (pg_stat_file(sourcefile)).modification > pg_conf_load_time() AS is_newer, false AS is_command, seqno
+  FROM pg_file_settings WHERE name IS NOT NULL
+  UNION ALL
+  -- PostgreSQL writes this file without escaping quotes, so a part of a value can look like an option: only what can be a
+  -- name is one. Escaped, because a byte of another encoding is an error.
+  SELECT coalesce(replace(found[1], '-', '_'), 'work_mem'), found[3], NULL, false, true, n
+  FROM regexp_matches(encode(pg_read_binary_file('postmaster.opts'), 'escape'),
+    '"(?:(?:-c" "|-c|--)([A-Za-z_][\w$-]*(?:\.[A-Za-z_][\w$-]*)*)=|-(S)(?:" ")?)([^"]*)"', 'g') WITH ORDINALITY o(found, n)
+),
+given AS (
+  SELECT DISTINCT ON (key) *
+  -- 14 still takes the two old names.
+  FROM line CROSS JOIN LATERAL (SELECT CASE lower(name) WHEN 'sort_mem' THEN 'work_mem' WHEN 'vacuum_mem' THEN 'maintenance_work_mem' ELSE lower(name) END) k(key)
+  ORDER BY key, is_command DESC, seqno DESC
+),
+configured AS (
+  SELECT coalesce(s.name, given.name) AS name, lower(coalesce(s.name, given.name)) AS key, given.setting AS text, vartype, context, unit, reset_val,
+    -- A file that the running server has not taken over, unless the command line wins anyway.
+    source <> 'command line' AND (error IS NOT NULL OR (is_newer AND given.setting NOT IN (reset_val, current_setting(s.name)))) AS is_waiting,
+    s.name IS NULL OR source NOT IN ('configuration file', 'command line') AS is_hidden
+  FROM given FULL JOIN pg_settings s ON lower(s.name) = given.key
+  WHERE CASE
+    -- The server knows no such name: a setting of a library that is not loaded.
+    WHEN s.name IS NULL THEN given.name LIKE '%.%'
+    WHEN source IN ('configuration file', 'command line') THEN true
+    ELSE given.name IS NOT NULL AND source <> 'override'
+  END
+  -- From initdb, the machine or Patroni.
+  AND lower(coalesce(s.name, given.name)) <> ALL (ARRAY['cluster_name', 'hot_standby', 'wal_log_hints', 'port', 'listen_addresses', 'unix_socket_directories',
+    'config_file', 'data_directory', 'hba_file', 'ident_file', 'external_pid_file', 'lc_messages', 'lc_monetary', 'lc_numeric', 'lc_time',
+    'log_timezone', 'datestyle', 'default_text_search_config', 'dynamic_shared_memory_type'])
+),
+valued AS MATERIALIZED (
+  SELECT name, key, vartype, CASE
+    WHEN is_waiting THEN NULL
+    WHEN coalesce(vartype, 'string') = 'string' THEN CASE WHEN is_hidden THEN text ELSE coalesce(reset_val, '') END
+    -- Shown as 0 on a connection through a socket.
+    WHEN NOT is_hidden AND name LIKE 'tcp\_%' THEN CASE reset_val WHEN '0' THEN '0' ELSE reset_val || coalesce(unit, '') END
+    WHEN NOT is_hidden THEN current_setting(name)
+    -- For this transaction only: the server writes the value the way it shows the others.
+    WHEN context IN ('user', 'superuser') THEN set_config(name, text, true)
+  END AS value
+  FROM configured
+),
+compared AS (
+  SELECT *, :'settings'::jsonb ? key AS is_known, :'settings'::jsonb ->> key AS target,
+    CASE key WHEN 'force_parallel_mode' THEN 'debug_parallel_query' WHEN 'ssl_ecdh_curve' THEN 'ssl_groups' END AS renamed
+  FROM valued
+),
+shown AS (
+  SELECT *, name || CASE WHEN key = 'timezone' OR (name NOT LIKE '%.%' AND vartype IN ('bool', 'integer', 'real', 'enum')) THEN coalesce(' = ' || value, '') ELSE '' END AS line
+  FROM compared
+  WHERE NOT is_known OR value IS NULL OR CASE
+    WHEN key = 'timezone' THEN replace(value, 'Etc/', '') <> replace(target, 'Etc/', '')
+    -- initdb gives both as a number of WAL segments.
+    WHEN key IN ('min_wal_size', 'max_wal_size') THEN
+      pg_size_bytes(value) <> pg_size_bytes(target) * pg_size_bytes(current_setting('wal_segment_size')) / pg_size_bytes('16MB')
+    -- log_connections is a text in 18, and empty when it is off.
+    WHEN vartype = 'bool' THEN value <> coalesce(nullif(target, ''), 'off')
+    ELSE value <> target
+  END
+)
+SELECT 'ACTION', '-', line,
+  CASE WHEN is_known OR name LIKE '%.%' THEN 'does not come over' WHEN renamed IS NOT NULL THEN format('called %s in %s', renamed, :'target') ELSE 'not in ' || :'target' END,
+  CASE WHEN key = 'shared_preload_libraries' THEN 'set it in the new cluster before pg_upgrade, which loads the libraries'
+    WHEN is_known OR name LIKE '%.%' THEN 'set it in the new cluster after the upgrade'
+    WHEN renamed IS NOT NULL THEN 'set it in the new cluster after the upgrade, under its new name'
+    ELSE 'leave it out, because the new server does not start with it' END,
+  'setting: ' || line
+FROM shown ORDER BY key COLLATE "C"
 SQL
 }
 
@@ -596,6 +676,28 @@ try_schema() {
   fi
 }
 
+# Sets settings: the names of the target and what each has after initdb. Before any schema is loaded: its code could change them.
+read_settings() {
+  # What start_trial and the connection set does not count.
+  settings=$(docker exec -i -e PGCLIENTENCODING=UTF8 "$trial" psql -XqAtwd template1 -v ON_ERROR_STOP=1 -f - 2> "$work/errors" << 'SQL'
+SELECT jsonb_object_agg(lower(name), coalesce(CASE WHEN source IN ('command line', 'client') THEN boot_val WHEN vartype = 'string' THEN reset_val ELSE current_setting(name) END, ''))
+FROM pg_settings
+SQL
+  )
+}
+
+# The settings of the old server, once: they are the same for each database.
+report_settings() {
+  [ "$settings_shown" = no ] || return 0
+  if ! { read_settings && report "$1" settings_sql; }; then
+    local reason
+    reason=$(< "$work/errors")
+    echo "its settings could not be read: $reason" > "$work/errors"
+    return 1
+  fi
+  settings_shown=yes
+}
+
 # The versions depend on the locale, so they are asked where the schema, with its own collations, has just been loaded.
 read_icu() {
   icu=$(limited timeout --foreground 60 docker exec -i -e PGDATABASE="$1" -e PGCLIENTENCODING=UTF8 "$trial" psql -XqAtw -v ON_ERROR_STOP=1 -f - 2> "$work/errors" << 'SQL' | head -c "$MAX_ICU_BYTES"
@@ -617,6 +719,7 @@ check_database() {
   # pg_dump cannot reach such a name; it is a finding already.
   [[ $1 != *[$'\n\r']* ]] || return 0
   start_trial
+  report_settings "$1" || return 1
   load_globals || return 1
   try_schema "$1" || return 1
   read_icu "$1" && report "$1" collation_sql || return 1
@@ -690,7 +793,7 @@ check_databases() {
 
 main() {
   local first=${PGDATABASE:-postgres} version creator standby preload unread=0
-  blocks=0 actions=0 globals_shown=no icu='{}'
+  blocks=0 actions=0 globals_shown=no settings_shown=no icu='{}' settings='{}'
   export LC_ALL=C.UTF-8 PGAPPNAME=check-upgrade PGCONNECT_TIMEOUT=${PGCONNECT_TIMEOUT:-10} PGCLIENTENCODING=UTF8
   export PGOPTIONS="${PGOPTIONS:-} -c default_transaction_read_only=on"
   [[ $TRIAL_SECONDS =~ ^[1-9][0-9]*$ ]] || die "TRIAL_SECONDS must be a whole number of seconds: $TRIAL_SECONDS"

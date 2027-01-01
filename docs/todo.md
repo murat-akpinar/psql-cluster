@@ -668,7 +668,7 @@ Rules:
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
   - Acceptance: both READMEs and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` show the layout and say that a pipe gets the tab separated lines
 
-- [ ] The upgrade check lists the server settings that do not come over
+- [x] The upgrade check lists the server settings that do not come over
   - Why: `pg_upgrade` does not copy `postgresql.conf`; a lost `work_mem = 64MB` shows only later as a slow server, and a removed setting keeps the new one from starting
   - Uses: `action`, `query`, `start_trial`, `check_database`, the once-only pattern of `globals_shown`; `SETTINGS`, `server()`, `findings()`, `check_terminal` of the tests
   - Produces: `settings_sql` and `settings_shown` in `scripts/update/check-upgrade.sh`; rows `ACTION`, `-`, `work_mem = 64MB`, or the name alone when the value is not shown; `check_settings` in the tests

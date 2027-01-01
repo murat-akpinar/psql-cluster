@@ -34,6 +34,9 @@ ODD = "a=b 'x\"\n\x1b[31m"
 HANG_SECONDS = 900
 SETTINGS = ("-c", "wal_level=logical", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "max_prepared_transactions=20", "-c", "log_statement=all",
             "-c", "log_line_prefix=<%p %a> ")
+# What the check says about them. A text can hold a secret, so its value is not shown.
+STARTED_WITH = [("ACTION", "-", name) for name in (
+    "log_line_prefix", "log_statement = all", "max_prepared_transactions = 20", "shared_preload_libraries", "wal_level = logical")]
 
 # Nothing here needs work: the types, functions and tables that look like a finding and are none.
 HARMLESS = """
@@ -143,7 +146,7 @@ EXPECTED = {(level, "shop", name) for level, name in IN_SHOP} | {("BLOCKS", "sho
     ("BLOCKS", "-", "ALTER ROLE tuned SET force_parallel_mode"),
     ("BLOCKS", "-", 'ALTER ROLE zoned SET "TimeZone"'),
     ("ACTION", "-", "app"), ("ACTION", "-", "data checksums"), ("ACTION", "-", "WAL segment size"),
-}
+} | set(STARTED_WITH)
 
 
 def docker(*arguments, **options):
@@ -180,6 +183,12 @@ class Server:
     def sql(self, text, database="postgres"):
         docker("exec", "-i", "-e", f"PGDATABASE={database}", self.name, "psql", "-XqU", self.user, "-v",
                "ON_ERROR_STOP=1", input=text)
+
+    def configure(self, text):
+        """Adds the lines to postgresql.conf and restarts the server."""
+        docker("exec", "-i", "-u", "postgres", self.name, "sh", "-c", 'cat >> "$PGDATA/postgresql.conf"', input=text)
+        docker("restart", self.name)
+        self.wait()
 
     def dump(self, database):
         # pg_dumpall as a whole refuses the odd database name.
@@ -235,12 +244,12 @@ class Server:
 
 
 @contextlib.contextmanager
-def server(image, *initdb, user="postgres", before="true"):
+def server(image, *initdb, user="postgres", before="true", settings=SETTINGS):
     """before is a shell command that runs in the container ahead of the image's own setup."""
     name, password = f"check-upgrade-test-{secrets.token_hex(4)}", secrets.token_hex(16)
     docker("run", "-d", "--name", name, "-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD", "-e", f"POSTGRES_USER={user}",
            "-e", f"POSTGRES_INITDB_ARGS={' '.join(initdb)}", "--entrypoint", "bash", image, "-c",
-           f'{before} && exec docker-entrypoint.sh postgres "$@"', "-", *SETTINGS,
+           f'{before} && exec docker-entrypoint.sh postgres "$@"', "-", *settings,
            env={**os.environ, "POSTGRES_PASSWORD": password})
     try:
         yield Server(name, password, user)
@@ -559,7 +568,7 @@ def shown_for_hostile(number, text, shown):
 
 def expected_for_hostile():
     """All findings: level, database, name and, for an error message, the reason."""
-    expected = [("BLOCKS", "odd", "public.odd.f", None)]
+    expected = [("BLOCKS", "odd", "public.odd.f", None), *((*finding, None) for finding in STARTED_WITH)]
     for text, name in HOSTILE_ANYWHERE.items():
         where = "ascii" if text in HOSTILE_BYTES else "postgres"
         expected.append(("BLOCKS", where, name, None))
@@ -818,7 +827,7 @@ def check_only_blocker():
         old.sql("CREATE DATABASE ro")
         old.sql("CREATE TABLE fine (a int); ALTER DATABASE ro SET default_transaction_read_only = on", "ro")
         code, shown, errors = old.check()
-        assert (code, findings(shown)) == (0, []), f"a database that is read only by default: {code} {shown}{errors}"
+        assert (code, findings(shown)) == (0, STARTED_WITH), f"a database that is read only by default: {code} {shown}{errors}"
 
         old.sql("CREATE DATABASE latin TEMPLATE template0 ENCODING 'LATIN1' LOCALE 'C'")
         old.sql('SET client_encoding = UTF8; CREATE COLLATION "\u00e9" (provider = icu, locale = \'fr\')', "latin")
@@ -890,8 +899,25 @@ def check_interrupted():
 CLEAN_SCREEN = """\
 Upgrade check: PostgreSQL 14 \u2192 18
 
-0 BLOCKS (\u2717), 0 ACTION (!)
-Nothing that was found stops the upgrade, and no work is left.
+! server   setting: log_line_prefix   does not come over
+           set it in the new cluster after the upgrade
+! server   setting: log_statement = all
+                                      does not come over
+           set it in the new cluster after the upgrade
+! server   setting: max_prepared_transactions = 20
+                                      does not come over
+           set it in the new cluster after the upgrade
+! server   setting: shared_preload_libraries
+                                      does not come over
+           set it in the new cluster before pg_upgrade, which loads the
+             libraries
+! server   setting: wal_level = logical
+                                      does not come over
+           set it in the new cluster after the upgrade
+
+0 BLOCKS (\u2717), 5 ACTION (!)
+Nothing that was found stops the upgrade. The ACTION lines are the work that is
+             left, before or after it.
 """
 
 
@@ -899,20 +925,20 @@ def check_clean():
     with server(OLD, "--data-checksums") as old:
         old.sql(HARMLESS)
         code, shown, errors = old.check()
-        assert (code, findings(shown)) == (0, []), f"a clean server: {code} {shown}{errors}"
-        screen = old.screen()
+        assert (code, findings(shown)) == (0, STARTED_WITH), f"a clean server: {code} {shown}{errors}"
+        screen = old.screen(NO_COLOR="1")
         assert screen == (0, CLEAN_SCREEN), f"a clean server on a terminal: {screen}"
 
         old.sql("SET password_encryption = md5; CREATE ROLE app LOGIN PASSWORD 'throwaway'")
         code, shown, errors = old.check()
-        assert (code, findings(shown)) == (0, [("ACTION", "-", "app")]), f"only ACTION must return 0: {code} {shown}{errors}"
+        assert (code, findings(shown)) == (0, [("ACTION", "-", "app"), *STARTED_WITH]), f"only ACTION must return 0: {code} {shown}{errors}"
 
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp) / "id"
             root.write_text("#!/bin/sh\necho 0\n")
             root.chmod(0o755)
             code, shown, errors = old.check(PATH=f"{temp}:{os.environ['PATH']}")
-            assert (code, len(findings(shown))) == (0, 1), f"run by root: {code} {shown}{errors}"
+            assert (code, len(findings(shown))) == (0, 1 + len(STARTED_WITH)), f"run by root: {code} {shown}{errors}"
 
 
 # A shared catalog hands a name that a SQL_ASCII database has written to every other database as it is: here a C1
@@ -1038,6 +1064,9 @@ SELECT format('CREATE FUNCTION s.%I(int) RETURNS int LANGUAGE plpgsql IMMUTABLE 
 """
 DROP_EXTENSION = "install its package in the target image, or, if nothing uses it and without CASCADE, which drops columns: DROP EXTENSION"
 SET_PATH = "since 17 REINDEX and REFRESH see only pg_catalog, so if it uses other names, before the upgrade"
+NOT_COPIED = "does not come over"
+SET_AGAIN = "set it in the new cluster after the upgrade"
+SET_BEFORE = "set it in the new cluster before pg_upgrade, which loads the libraries"
 NO_COMMAND = "(no command here: the name cannot be shown as it is)"
 LONG = '"' * 128
 # Level, database, name, reason and fix, as a reader needs them.
@@ -1078,7 +1107,7 @@ FIXES = {
     ("ACTION", "shop", "s.calling", "calls s.f(integer), which sets no search_path", f"{SET_PATH}: ALTER FUNCTION s.f(integer) SET search_path = ...;"),
     ("ACTION", "shop", "s.calling_odd", 'calls s."od?d"(integer), which sets no search_path', f"{SET_PATH} {NO_COMMAND}"),
     ("ACTION", "shop", "s.calling_long", f'calls "{LONG[1:]}.{LONG}(integer), which sets no search_path', f"{SET_PATH} {NO_COMMAND}"),
-}
+} | {(*finding, NOT_COPIED, SET_BEFORE if finding[2] == "shared_preload_libraries" else SET_AGAIN) for finding in STARTED_WITH}
 NOT_COMPLETE = "(This answer is not complete: the upgrade must not start.)"
 
 
@@ -1111,10 +1140,10 @@ def check_answer():
     """The last line says whether the upgrade may start."""
     with server(OLD, "--data-checksums") as old:
         for change, expected, total, answer in (
-                ("", 0, "0 BLOCKS, 0 ACTION", "Nothing that was found stops the upgrade, and no work is left."),
-                ("SET password_encryption = md5; CREATE ROLE app PASSWORD 'throwaway'", 0, "0 BLOCKS, 1 ACTION",
+                ("", 0, "0 BLOCKS, 5 ACTION", "Nothing that was found stops the upgrade. The ACTION lines are the work that is left, before or after it."),
+                ("SET password_encryption = md5; CREATE ROLE app PASSWORD 'throwaway'", 0, "0 BLOCKS, 6 ACTION",
                  "Nothing that was found stops the upgrade. The ACTION lines are the work that is left, before or after it."),
-                ("CREATE VIEW monitor AS SELECT pg_is_in_backup()", 1, "1 BLOCKS, 1 ACTION",
+                ("CREATE VIEW monitor AS SELECT pg_is_in_backup()", 1, "1 BLOCKS, 6 ACTION",
                  "The upgrade must not start. Fix the blockers and run this again.")):
             old.sql(change)
             code, shown, errors = old.check()
@@ -1151,6 +1180,21 @@ Upgrade check: PostgreSQL 14 → 18
              a_much_longer_database ALLOW_CONNECTIONS true;
 ! server   role: app                  md5 password, deprecated in 18
            set it again with password_encryption = scram-sha-256
+! server   setting: log_line_prefix   does not come over
+           set it in the new cluster after the upgrade
+! server   setting: log_statement = all
+                                      does not come over
+           set it in the new cluster after the upgrade
+! server   setting: max_prepared_transactions = 20
+                                      does not come over
+           set it in the new cluster after the upgrade
+! server   setting: shared_preload_libraries
+                                      does not come over
+           set it in the new cluster before pg_upgrade, which loads the
+             libraries
+! server   setting: wal_level = logical
+                                      does not come over
+           set it in the new cluster after the upgrade
 ✗ sales    extension: adminpack       not in 18: library $libdir/adminpack
            Fix: install its package in the target image, or, if nothing uses it
              and without CASCADE, which drops columns: DROP EXTENSION adminpack;
@@ -1190,7 +1234,7 @@ Upgrade check: PostgreSQL 14 → 18
                                         boolean, boolean) does not exist
            Fix: take the right back with REVOKE
 
-9 BLOCKS (✗), 1 ACTION (!)
+9 BLOCKS (✗), 6 ACTION (!)
 The upgrade must not start. Fix the blockers and run this again.
 """
 SCREEN_40 = """\
@@ -1210,6 +1254,30 @@ Upgrade check: PostgreSQL 14 → 18
            set it again with
              password_encryption =
              scram-sha-256
+! server   setting: log_line_prefix
+             does not come over
+           set it in the new cluster
+             after the upgrade
+! server   setting: log_statement = all
+             does not come over
+           set it in the new cluster
+             after the upgrade
+! server   setting:
+             max_prepared_transactions =
+             20
+             does not come over
+           set it in the new cluster
+             after the upgrade
+! server   setting:
+             shared_preload_libraries
+             does not come over
+           set it in the new cluster
+             before pg_upgrade, which
+             loads the libraries
+! server   setting: wal_level = logical
+             does not come over
+           set it in the new cluster
+             after the upgrade
 ✗ sales    extension: adminpack
              not in 18: library
                $libdir/adminpack
@@ -1292,7 +1360,7 @@ Upgrade check: PostgreSQL 14 → 18
            Fix: take the right back with
              REVOKE
 
-9 BLOCKS (✗), 1 ACTION (!)
+9 BLOCKS (✗), 6 ACTION (!)
 The upgrade must not start. Fix the
              blockers and run this
              again.
@@ -1360,7 +1428,7 @@ def check_collation():
         old.sql("CREATE TABLE words (a text PRIMARY KEY)", "plain")
         code, shown, errors = old.check()
         expected = {("ACTION", "postgres", f"public.{name}") for name in (
-            "by_default", "by_icu", "by_own", "by_range", "by_pair", "by_pairs", "by_condition", "by_comparison", "by_greatest")}
+            "by_default", "by_icu", "by_own", "by_range", "by_pair", "by_pairs", "by_condition", "by_comparison", "by_greatest")} | set(STARTED_WITH)
         assert (code, set(findings(shown))) == (0, expected), f"indexes from another glibc: {code} {shown}{errors}"
         assert shown.count("REINDEX") == 9 and "2.36" in shown and "2.41" in shown, f"what to do and why: {shown}"
 
@@ -1390,7 +1458,7 @@ def check_collation_recorded():
         old.sql("CREATE TABLE words (a text PRIMARY KEY)")
         old.sql("UPDATE pg_collation SET collversion = '2.31' WHERE collversion = '2.41'")
         code, shown, errors = old.check()
-        assert (code, findings(shown)) == (0, [("ACTION", "postgres", "public.words_pkey")]), f"{code} {shown}{errors}"
+        assert (code, findings(shown)) == (0, [*STARTED_WITH, ("ACTION", "postgres", "public.words_pkey")]), f"{code} {shown}{errors}"
 
 
 def rehearsal_leftovers(temp, name):
@@ -1659,6 +1727,7 @@ def check_setting_values():
         code, shown, errors = old.check()
         assert "hidden" not in shown + errors, f"the value of a setting is printed: {code} {shown}{errors}"
         assert (code, sorted(findings(shown))) == (1, sorted([
+            *STARTED_WITH,
             ("BLOCKS", "-", 'ALTER ROLE "r TO s" SET "pg_stat_statements.one"'),
             ("BLOCKS", "-", 'ALTER ROLE "it\'s" SET "pg_stat_statements.two"'),
             ("BLOCKS", "-", 'ALTER ROLE odd SET "pg_stat_statements.a TO ""b"'),
@@ -1690,13 +1759,149 @@ def check_statement_strings():
         code, shown, errors = old.check()
         assert "hidden" not in shown + errors, f"a string of a failed statement is printed: {code} {shown}{errors}"
         call = " BEFORE INSERT ON public.t FOR EACH ROW WHEN (pg_is_in_backup()) EXECUTE FUNCTION public.hook("
-        assert (code, sorted(findings(shown))) == (1, sorted(("BLOCKS", "postgres", name) for name in (
+        assert (code, sorted(findings(shown))) == (1, sorted([*STARTED_WITH, *(("BLOCKS", "postgres", name) for name in (
             "CREATE FUNCTION public.token(a text DEFAULT ",
             f"CREATE TRIGGER plain{call}",
             f'CREATE TRIGGER "it\'s ""odd"""{call}',
             'CREATE TRIGGER "broken',
             f'CREATE TRIGGER "x or GRANT ""y"{call}',
-        ))), f"{code} {shown}{errors}"
+        ))])), f"{code} {shown}{errors}"
+
+
+# In postgresql.conf. MARKER is a secret: a text, or the setting of an extension that is not loaded.
+CONFIGURED = """
+work_mem = 64MB
+statement_timeout = 1h
+lock_timeout = '90s'
+jit = off
+tcp_keepalives_idle = 60
+tcp_keepalives_count = 5
+effective_cache_size = 8GB
+vacuum_mem = 128MB
+default_transaction_read_only = on
+search_path = 'MARKER'
+max_connections = 500
+log_checkpoints = off
+archive_command = 'MARKER'
+primary_conninfo = 'password=MARKER'
+ssl_passphrase_command = 'MARKER'
+my_ext.token = 'MARKER'
+my_ext.level = 5
+TimeZone = 'Europe/Istanbul'
+old_snapshot_threshold = 1h
+vacuum_defer_cleanup_age = 0
+ssl_ecdh_curve = 'secp384r1'
+force_parallel_mode = off
+# The same as the defaults of 18, which are not all those of 14.
+hash_mem_multiplier = 2
+log_connections = off
+logical_decoding_work_mem = 65536
+wal_buffers = -1
+log_autovacuum_min_duration = 10min
+# What belongs to the machine, to initdb or to Patroni.
+cluster_name = 'main'
+hot_standby = on
+wal_log_hints = on
+port = 5432
+external_pid_file = '/tmp/pid'
+unix_socket_directories = '/var/run/postgresql'
+DateStyle = 'iso, dmy'
+log_timezone = 'Europe/Istanbul'
+"""
+LEAVE_OUT = "leave it out, because the new server does not start with it"
+CONFIGURED_ROWS = {
+    **dict.fromkeys(("work_mem = 64MB", "statement_timeout = 1h", "lock_timeout = 90s", "jit = off", "tcp_keepalives_idle = 60s", "tcp_keepalives_count = 5", "effective_cache_size = 8GB",
+                     "maintenance_work_mem = 128MB", "default_transaction_read_only = on", "search_path",
+                     "max_connections = 500", "log_checkpoints = off", "archive_command", "primary_conninfo", "ssl_passphrase_command", "my_ext.token",
+                     "my_ext.level", "TimeZone = Europe/Istanbul", "autovacuum_work_mem = 1GB"), (NOT_COPIED, SET_AGAIN)),
+    "old_snapshot_threshold = 1h": ("not in 18", LEAVE_OUT),
+    "vacuum_defer_cleanup_age = 0": ("not in 18", LEAVE_OUT),
+    "ssl_ecdh_curve": ("called ssl_groups in 18", f"{SET_AGAIN}, under its new name"),
+    "force_parallel_mode = off": ("called debug_parallel_query in 18", f"{SET_AGAIN}, under its new name"),
+}
+# These hide what the file and the command line say from a session of this database.
+HIDDEN = """
+ALTER DATABASE postgres SET work_mem = '1MB';
+ALTER DATABASE postgres SET maintenance_work_mem = '1GB';
+ALTER DATABASE postgres SET timezone = 'Asia/Tokyo';
+ALTER DATABASE postgres SET random_page_cost = 3;
+ALTER ROLE postgres SET log_statement = 'none';
+ALTER ROLE postgres SET commit_delay = 7;
+ALTER ROLE ALL SET effective_cache_size = '1GB';
+ALTER SYSTEM SET autovacuum_work_mem = '1GB';
+"""
+
+
+def settings_shown(shown):
+    rows = [line.split("\t") for line in shown.splitlines() if "\t" in line]
+    assert all(row[:2] == ["ACTION", "-"] for row in rows), f"not only settings: {shown}"
+    return {name: tuple(text.split(": ", 1)) for _, _, name, text in rows}
+
+
+def check_settings():
+    with server(OLD, "--data-checksums", settings=()) as old:
+        code, shown, errors = old.check()
+        assert (code, settings_shown(shown)) == (0, {}), f"what initdb and the image set is no work: {code} {shown}{errors}"
+        assert shown.splitlines() == ["0 BLOCKS, 0 ACTION", "Nothing that was found stops the upgrade, and no work is left."], shown
+        old.configure("work_mem = 64MB\n")
+        code, shown, errors = old.check()
+        assert (code, settings_shown(shown)) == (0, {"work_mem = 64MB": (NOT_COPIED, SET_AGAIN)}), f"work_mem is lost: {code} {shown}{errors}"
+
+        marker = secrets.token_hex(8)
+        old.sql(HIDDEN)
+        old.configure(CONFIGURED.replace("MARKER", marker))
+        code, shown, errors = old.check()
+        found = settings_shown(shown)
+        assert (code, found) == (0, CONFIGURED_ROWS), \
+            f"missing {CONFIGURED_ROWS.items() - found.items()}, too much {found.items() - CONFIGURED_ROWS.items()}: {code} {errors}"
+        terminal = old.screen()
+        assert terminal[0] == 0 and "setting: archive_command" in terminal[1], f"{terminal}"
+        assert marker not in shown + errors + terminal[1], f"a secret is printed: {shown}{errors}{terminal}"
+
+        # The file has another value than the running server: which one counts is not known.
+        docker("exec", "-u", "postgres", old.name, "sh", "-c", 'echo "max_connections = 600" >> "$PGDATA/postgresql.conf"')
+        old.sql("SELECT pg_reload_conf()")
+        code, shown, errors = old.check()
+        found = settings_shown(shown)
+        assert code == 0 and "max_connections" in found and "max_connections = 500" not in found, f"waits for a restart: {code} {shown}{errors}"
+        old.sql("ALTER SYSTEM SET seq_page_cost = 2")
+        old.sql("ALTER SYSTEM SET autovacuum_work_mem = '2GB'")
+        code, shown, errors = old.check()
+        found = settings_shown(shown)
+        assert code == 0 and {"seq_page_cost", "autovacuum_work_mem"} <= found.keys(), f"waits for a reload: {code} {shown}{errors}"
+
+
+def check_settings_of_small_segments():
+    with server(OLD, "--data-checksums", "--wal-segsize=1", settings=("-S", "65536")) as old:
+        old.sql("ALTER DATABASE postgres SET work_mem = '1MB'")
+        code, shown, errors = old.check()
+        assert (code, set(settings_shown(shown))) == (0, {"WAL segment size", "work_mem = 64MB"}), f"{code} {shown}{errors}"
+
+
+def check_settings_of_command_line():
+    marker = secrets.token_hex(8)
+    given = ("-c", "log_statement=all", "--work-mem=65536", "-c", "work_mem=128MB", "-N", "300", "-c", "timezone=UTC", f"--my_ext.token={marker}", "-c", f'archive_command=x "{marker}"')
+    with server(OLD, "--data-checksums", settings=given) as old:
+        old.sql(HIDDEN.replace("ALTER SYSTEM", "-- "))
+        code, shown, errors = old.check()
+        assert (code, set(settings_shown(shown))) == (0, {"log_statement = all", "work_mem = 128MB", "max_connections = 300", "my_ext.token", "archive_command"}), \
+            f"{code} {shown}{errors}"
+        assert marker not in shown + errors, f"a secret is printed: {shown}{errors}"
+
+        # PostgreSQL writes the quotes inside an argument as they are, so a part of it looks like an argument of its own.
+        def add_option(text):
+            docker("exec", "-i", "-u", "postgres", old.name, "sh", "-c", 'printf "$(cat)" >> "$PGDATA/postmaster.opts"', input=text)
+
+        add_option(f' "-c" "archive_command=cp "p" && sh "-c" "curl -u bob:{marker} https://backup.example.com/?f=f""')
+        code, shown, errors = old.check()
+        assert marker not in shown + errors, f"a part of a command is printed as a name: {shown}{errors}"
+        add_option(r' "-c" "my_ext.bytes=\351"')
+        code, shown, errors = old.check()
+        assert code == 0 and "my_ext.bytes" in settings_shown(shown), f"a byte that is not UTF-8: {code} {shown}{errors}"
+        add_option(f' "-c" "archive_command=tool "p" "--statement-timeout={marker}""')
+        code, shown, errors = old.check()
+        assert code == 2 and "settings could not be read" in errors, f"a value that the server refuses: {code} {shown}{errors}"
+        assert marker not in shown + errors, f"the server's message prints a part of a command: {shown}{errors}"
 
 
 def check_other_version():
