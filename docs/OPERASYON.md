@@ -287,6 +287,7 @@ PgBouncer açıksa 6432'de TLS'siz bağlantının, yanlış parolanın ve superu
 
 Üç düğümde TLS'siz bağlantının, ağdan `postgres`'in, sertifikasız etcd'nin ve sertifikasız Patroni POST'un reddedildiğini, üç HAProxy'den ve doğrudan 5432'den `sslmode=verify-full` ile yazılabildiğini, `8008/primary` ve `8008/replica`'nın doğru düğümde 200 döndüğünü dener. HAProxy `COMPOSE_PROFILES`'ta yoksa 5000 ve 5001'in kurallarını atladığını yazar, yalnızca kapalı olduklarına bakar. `access_check` adlı geçici bir rol ve veritabanı açar, sonunda siler. Lab'da başına `COMPOSE_ENV_FILES=…` gelir.
 
+- Denemelerden önce yeni veritabanının üç düğümde de görünmesini en çok 30 saniye bekler. Görünmezse `node1 (…) did not show the new database in time` ve düğümün son yanıtını yazar, hiçbir kuralı denemeden 1 ile biter, rolü ve veritabanını siler. Yanıt `does not exist` ya da `password authentication failed` ise o replika geriden geliyor ya da WAL uygulaması durmuş; başka bir yanıt (`pg_hba.conf`, sertifika) o düğümün 5432 ayarını gösterir. Gecikmeyi `patronictl list main` gösterir; elle duraklatılmış uygulamayı Patroni 10 saniye içinde kendisi sürdürür.
 - Denemeler düğüm adresinden çıkar; yalnızca ayrı bir `CLIENT_CIDR` için gevşetilmiş bir satırı göremez.
 - Yarıda öldürülürse rol ve veritabanı kalabilir, sonraki çalıştırma "already exists" deyip durur. İçinde yalnızca `written` tablosu olduğunu gördükten sonra primary'de `DROP DATABASE access_check;` ve `DROP ROLE access_check;`.
 

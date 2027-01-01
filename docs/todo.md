@@ -574,7 +574,7 @@ Rules:
 
 ## Phase 7: The upgrade check says what to fix
 
-- [ ] The access test waits until each replica has its new database
+- [x] The access test waits until each replica has its new database
   - Why: when the primary is not node1, `check-access.sh` can fail although every rule holds. It creates the database and at once connects through all three nodes, and libpq stops at the first replica that says "database does not exist". Seen on 14, not yet tried on 18
   - Uses: `main()`, `sql PASSWORD CONNINFO SQL`, `failed` of `scripts/check-access.sh`; `update-node.sh --handover-only`; `executable()` of `docker/test_cluster.py`
   - Produces: `wait_for_replicas` in `scripts/check-access.sh`, called after `CREATE TABLE written`; `check_access_waits` in `docker/test_cluster.py`
@@ -583,7 +583,7 @@ Rules:
   - Acceptance: red first in the lab on 18: hand over until node1 is a replica, run `SELECT pg_wal_replay_pause()` on it and start the script → `FAIL  5432 write with target_session_attrs` with "does not exist". Confirm that the pause does not block the commits of the primary. If this is not red on 18, stop and tell the user
   - Acceptance: red first in `docker/test_cluster.py`: with fake programs in `PATH`, a replica lacks the database for its first two answers, and the multi-host connection comes too early
   - Acceptance: the wait asks each node for the table `written`, as the role `access_check` with `sslmode=verify-full`. It does not use the candidate in `~/app/psql-cluster`: `count(*) = 2` breaks with any other WAL receiver, `pg_current_wal_lsn()` moves on while others write, and after the loop it goes on silently
-  - Acceptance: in the lab, resumed after 3 seconds → `All access rules hold.` Never resumed → after at most 30 seconds the script names node1, returns 1 and drops its role and database. Replay is resumed at the end and `cluster.py healthy` is 0 on all three nodes
+  - Acceptance: in the lab, resumed after 3 seconds → `All access rules hold.` Never resumed → after at most 30 seconds the script names node1, returns 1 and drops its role and database. Patroni resumes a paused replay by itself within `loop_wait`, so this was tried with `SIGSTOP` on the startup process of node1. Replay is resumed at the end and `cluster.py healthy` is 0 on all three nodes
   - Acceptance: 10 runs in a row with node2 or node3 as the primary pass
   - Acceptance: "Erişim kurallarını denemek" of `docs/OPERASYON.md` names the wait and its failure
 

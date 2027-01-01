@@ -7,6 +7,10 @@
 - Announce v1.0.0 and link the READMEs to the exact sections
 - Plan phase 7, the upgrade check says what to fix
 
+### Fixes
+
+- Wait until every replica has the new database in the access test
+
 ## 1.0.0 — 2027-01-01
 
 ### Documentation

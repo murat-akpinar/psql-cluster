@@ -1586,6 +1586,63 @@ def check_failover_question():
     assert "[y/N]" not in shown, f"--yes asks: {shown}"
 
 
+# node1 is a replica that learns of the new database late: LATE is how often it says no first. libpq stops at that answer.
+FAKE_ACCESS_PSQL = """#!/bin/sh
+echo "$*" >> "$STATE/calls"
+missing() { printf 'psql: error: FATAL:  database "access_check" does not exist\\033[2J%030000d' 0 >&2; exit 2; }
+case "$*" in
+  *"host=127.0.0.11,"*) [ -e "$STATE/there" ] || missing; echo direct ;;
+  *"host=127.0.0.11 "*"FROM written"*)
+    echo look >> "$STATE/looks"
+    [ "$(wc -l < "$STATE/looks")" -gt "$LATE" ] || missing
+    touch "$STATE/there"
+    echo 'WARNING:  database "access_check" has a collation version mismatch' >&2; echo 0 ;;
+  *"FROM written"*) echo 0 ;;
+esac
+"""
+
+
+def access_check(late, wait, healthy=0):
+    """Exit code, output and psql calls of check-access.sh inside the db container; the wait gives up after that many seconds."""
+    scripts = pathlib.Path(__file__).resolve().parent.parent / "scripts"
+    sent = "".join((scripts / name).read_text() for name in ("cleaned.sh", "check-access.sh"))
+    script = re.sub(r"(?m)^REPLAY_WAIT=\d+$", f"REPLAY_WAIT={wait}", sent)
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        executable(root / "psql", FAKE_ACCESS_PSQL)
+        executable(root / "cluster.py", f"#!/bin/sh\n[ $1 != role ] || {{ echo leader; exit; }}\nprintf 'node1 is \\033[2Jodd\\n' >&2; exit {healthy}\n")
+        executable(root / "python3", "#!/bin/sh\nprintf 'BadStatusLine: \\033[2J\\n' >&2; exit 1\n")
+        (root / "calls").touch()
+        executable(root / "sleep", "#!/bin/sh\n/bin/sleep 0.05\n")
+        env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "STATE": temp, "LATE": str(late), "PATRONICTL_CONFIG_FILE": "x",
+               "WITH_HAPROXY": "off", "WITH_PGBOUNCER": "off", "PATRONI_SUPERUSER_PASSWORD": "x", "NODE_IP": "127.0.0.12",
+               **{f"NODE{number}_IP": f"127.0.0.1{number}" for number in (1, 2, 3)}}
+        run = subprocess.run(["bash", "-s"], input=script, env=env, text=True, capture_output=True, timeout=30)
+        return run.returncode, run.stdout + run.stderr, (root / "calls").read_text()
+
+
+def check_access_shows_clean_text():
+    code, shown, calls = access_check(late=0, wait=20, healthy=1)
+    assert (code, calls) == (1, "") and "node1 is" in shown, f"an unhealthy cluster is tested: {code} {calls} {shown}"
+    assert "\x1b" not in shown, f"the state of a member reaches the screen as it is: {shown!r}"
+    _, shown, _ = access_check(late=0, wait=20)
+    assert "\x1b" not in shown and "got: BadStatusLine" in shown, f"an odd HTTP answer reaches the screen as it is: {shown[:300]!r}"
+
+
+def check_access_waits():
+    _, shown, calls = access_check(late=2, wait=20)
+    direct = [line for line in shown.splitlines() if "target_session_attrs" in line]
+    assert direct == ["ok    5432 write with target_session_attrs"], f"it does not wait for the replica: {direct or shown}"
+    looks = [call for call in calls.splitlines() if "FROM written" in call]
+    assert all("user=access_check" in look and "sslmode=verify-full" in look for look in looks), looks
+    assert all(any(f"host=127.0.0.1{number} " in look for look in looks) for number in (1, 2, 3)), f"a node is not asked: {looks}"
+    code, shown, calls = access_check(late=10**6, wait=1)
+    assert code == 1 and "node1 (127.0.0.11)" in shown and "does not exist" in shown, f"{code} {shown}"
+    assert "\x1b" not in shown and len(shown) < 21000, f"a node's answer reaches the screen as it is: {len(shown)} {shown[:300]!r}"
+    assert "ok  " not in shown and "FAIL" not in shown, f"it goes on without the replica: {shown}"
+    assert "DROP DATABASE access_check" in calls and "DROP ROLE access_check" in calls, f"left behind: {calls}"
+
+
 def check_samples_typed_early():
     for early, answer, deletes in (("y\n", "n\n", False), ("y", "\n", False), ("n\n", "y\n", True)):
         code, shown, calls = in_fake_lab("update/sample-upgrade.sh", "--remove", answer=[("", early), ("[y/N]", answer)])
@@ -2967,6 +3024,8 @@ check_handover()
 check_handover_in_menu()
 check_failover_typed_early()
 check_failover_question()
+check_access_waits()
+check_access_shows_clean_text()
 check_samples_typed_early()
 check_yes_from_environment()
 check_question_in_pipe()

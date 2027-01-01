@@ -11,6 +11,8 @@ CA=/certs/ca.crt
 NO_STATEMENT_LOG='-c log_statement=none -c log_min_duration_statement=-1 -c log_min_duration_sample=-1 -c log_transaction_sample_rate=0 -c log_min_error_statement=panic'
 # A firewall between the nodes may drop or reject instead of refusing.
 closed='Connection refused|timeout expired|No route to host'
+# Seconds. With the connect_timeout of the last try the wait ends within 30.
+REPLAY_WAIT=24
 failed=0
 
 # statement_timeout does not cover the wait for a synchronous standby at commit.
@@ -27,13 +29,13 @@ expect() {
   fi
 }
 
-sql() { PGPASSWORD=$1 query "sslrootcert=$CA connect_timeout=5 $2" -Atqc "$3" 2>&1 || true; }
+sql() { PGPASSWORD=$1 cleaned query "sslrootcert=$CA connect_timeout=5 $2" -Atqc "$3" || true; }
 
 admin() { query -U postgres -qc "$1"; }
 
 # Prints the HTTP status, or the connection error. The password is always sent, so the certificate can be tested alone.
 request() {
-  python3 -c '
+  cleaned python3 -c '
 import base64, http.client, os, ssl, sys
 host, port, method, path, *cert = sys.argv[1:]
 context = ssl.create_default_context(cafile="/certs/ca.crt")
@@ -122,10 +124,27 @@ check_node() {
     "$(PATRONI_RESTAPI_PASSWORD=wrong request "$ip" 8008 POST /reload /certs/node/node.crt /certs/node/node.key)"
 }
 
+# libpq tries the next host when one is unreachable, but not when a replica answers that the database does not exist.
+# Only the last line counts: a node may send a warning first, as about another glibc.
+wait_for_replicas() {
+  local deadline=$((SECONDS + REPLAY_WAIT)) node ip_name ip answer
+  for node in 1 2 3; do
+    ip_name=NODE${node}_IP
+    ip=${!ip_name}
+    until answer=$(sql "$password" "host=$ip port=5432 dbname=$ROLE user=$ROLE sslmode=verify-full" 'SELECT count(*) FROM written'); [ "${answer##*$'\n'}" = 0 ]; do
+      if [ "$SECONDS" -ge "$deadline" ]; then
+        echo "node$node ($ip) did not show the new database in time, so no access rule was tried. Its last answer: $answer" >&2
+        return 1
+      fi
+      sleep 0.5
+    done
+  done
+}
+
 main() {
   [ "$(cluster.py role)" = leader ] || { echo "This node is not the primary. Run it on the primary's node." >&2; exit 1; }
   # Without a synchronous standby every write below would wait.
-  cluster.py healthy
+  cleaned cluster.py healthy >&2
   password=$(openssl rand -hex 32)
   # On standard input: an argument would show in the process list.
   PGOPTIONS=$NO_STATEMENT_LOG query -U postgres -q -v ON_ERROR_STOP=1 <<< "CREATE ROLE $ROLE LOGIN PASSWORD '$password'"
@@ -135,6 +154,7 @@ main() {
   trap drop_all EXIT
   PGPASSWORD=$password query "host=$NODE_IP dbname=$ROLE user=$ROLE sslmode=verify-full sslrootcert=$CA" \
     -qc 'CREATE TABLE written (node text)'
+  wait_for_replicas
   client_ports=(5432)
   if [ "$WITH_HAPROXY" = on ]; then
     client_ports+=(5000 5001)
@@ -159,5 +179,5 @@ else
   # From the settings, not from an open port: a service that should run but is down must fail the check.
   services=$(docker compose config --services)
   enabled() { if grep -qx "$1" <<< "$services"; then echo on; else echo off; fi; }
-  exec docker compose exec -T -e WITH_HAPROXY="$(enabled haproxy)" -e WITH_PGBOUNCER="$(enabled pgbouncer)" db bash -s < scripts/check-access.sh
+  exec docker compose exec -T -e WITH_HAPROXY="$(enabled haproxy)" -e WITH_PGBOUNCER="$(enabled pgbouncer)" db bash -s < <(cat scripts/cleaned.sh scripts/check-access.sh)
 fi
