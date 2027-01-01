@@ -284,7 +284,7 @@ Rules:
   - Acceptance: a `docker exec` or `docker compose exec` with `-T` or `-i` and no stated input (`<`, `<<`, a pipe, or an `exec < /dev/null` before it) in `scripts/` fails the lint command, with its file and line
   - Acceptance: today's scripts pass; a planted bad call in a test fails
 
-- [ ] The health check of HAProxy leaves no errors in the log of `db`
+- [x] The health check of HAProxy leaves no errors in the log of `db`
   - Why: `nc -z` on port 5000 is passed on to the primary and closed at once, so PostgreSQL logs `could not receive data from client: Connection reset by peer` there: 60 lines in five minutes in the lab, 22 for 30 tries by hand (2027-01-01)
   - Uses: `compose.yaml` (`healthcheck` of `haproxy`), `haproxy/haproxy.cfg`
   - Run: sonnet/medium

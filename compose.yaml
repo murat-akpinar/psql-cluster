@@ -197,8 +197,9 @@ services:
       NODE2_IP: ${NODE2_IP}
       NODE3_IP: ${NODE3_IP}
     volumes: [*ca, "./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+    # Looks at the socket only: a connection would reach the primary, which logs an error when it is closed at once.
     healthcheck:
-      test: [CMD, nc, -z, "${NODE_IP}", "5000"]
+      test: [CMD-SHELL, 'netstat -ltn | grep -qF " $$NODE_IP:5000 "']
       interval: 10s
       timeout: 3s
       retries: 3

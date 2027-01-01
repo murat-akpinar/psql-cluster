@@ -775,15 +775,19 @@ def check_unfinished_restore():
         assert "COMPOSE_PROJECT_NAME" in stopped.stderr, stopped.stderr
 
 
-def enabled_services(**env):
+def compose_config(*arguments, **env):
     source = pathlib.Path(__file__).resolve().parent.parent
     inherited = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
     # Compose stops on the empty secrets of .env.example, and with --no-interpolate it ignores the profiles.
     secrets = dict.fromkeys(("POSTGRES_PASSWORD", "REPLICATION_PASSWORD", "REWIND_PASSWORD",
                              "PATRONI_API_PASSWORD", "BACKUP_CIPHER_PASS"), "unused")
-    command = ["docker", "compose", "--env-file", ".env.example", "config", "--services"]
-    return set(subprocess.run(command, cwd=source, env={**inherited, **secrets, **env}, check=True,
-                              capture_output=True, text=True, timeout=30).stdout.split())
+    command = ["docker", "compose", "--env-file", ".env.example", "config", *arguments]
+    return subprocess.run(command, cwd=source, env={**inherited, **secrets, **env}, check=True,
+                          capture_output=True, text=True, timeout=30).stdout
+
+
+def enabled_services(**env):
+    return set(compose_config("--services", **env).split())
 
 
 def check_profiles():
@@ -794,6 +798,37 @@ def check_profiles():
         assert only == always | {name}, f"with only {name} in the profiles: {sorted(only)}"
     off = enabled_services(COMPOSE_PROFILES="")
     assert off == always, f"without any profile: {sorted(off)}"
+
+
+# Recorded from "netstat -ltn" in haproxy:3.4.11-alpine.
+LISTENING = """Active Internet connections (only servers)
+Proto Recv-Q Send-Q Local Address           Foreign Address         State
+tcp        0      0 {:<23} 0.0.0.0:*               LISTEN
+"""
+
+
+def check_haproxy_health():
+    """A connection to port 5000 would reach the primary, which logs an error when it is closed at once."""
+    haproxy = json.loads(compose_config("--format", "json"))["services"]["haproxy"]
+    kind, *command = haproxy["healthcheck"]["test"]
+    # Compose prints a literal $ as $$.
+    command = [part.replace("$$", "$") for part in command]
+    if kind == "CMD-SHELL":
+        command = ["/bin/sh", "-c", *command]
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        executable(root / "netstat", '#!/bin/sh\n[ "$*" = -ltn ] && printf "%s" "$LISTENING"\n')
+        executable(root / "nc", f"#!/bin/sh\ntouch {root}/connected\n")
+
+        def healthy(address, node_ip="10.0.0.11"):
+            env = {"PATH": f"{root}:{os.environ['PATH']}", "NODE_IP": node_ip, "LISTENING": LISTENING.format(address)}
+            return subprocess.run(command, env=env, capture_output=True, timeout=30).returncode == 0
+
+        assert healthy("10.0.0.11:5000"), "a HAProxy that listens is unhealthy"
+        assert not (root / "connected").exists(), "the health check connects to port 5000, so the primary logs an error"
+        for other in ("10.0.0.12:5000", "10.0.0.11:5001", "10.0.0.11:50001", "110.0.0.11:5000", "10.0.0.110:5000", "10.0.0111:5000"):
+            assert not healthy(other), f"healthy although only {other} listens"
+        assert not healthy("10.0.0.11:5000", node_ip="10.0.0.1"), "healthy through the address of another node"
 
 
 # Answers like a healthy cluster. The switchover makes this node a replica. LATER is what changes while the
@@ -1925,6 +1960,7 @@ check_abandoned_timeline()
 check_restore()
 check_unfinished_restore()
 check_profiles()
+check_haproxy_health()
 check_update_node()
 check_update_refused()
 check_update_from_disk()
