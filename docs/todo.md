@@ -550,7 +550,7 @@ Rules:
 
 ## Phase 6: One confirmation
 
-- [ ] Every confirmation goes through one shared function
+- [x] Every confirmation goes through one shared function
   - Why: twice in phase 5 a confirmation was wrong: an early `y` was accepted, and `--remove` did not ask. The question is written four times, so a fix in one place misses the others; `.claude/rules/scripts.md` asks for one confirm function
   - Uses: `drop_typed [fd]` of `scripts/drop-typed.sh`; `confirm` of `scripts/cluster.sh`, `scripts/update-node.sh` (reads fd 3) and `scripts/check-failover.sh`; the question of `--remove` at the end of `scripts/update/sample-upgrade.sh`; `in_terminal(command, typed, env, arguments)`, `menu()`, `update_node()`, `FAKE_LAB`, `check_no_core_dump()` of `docker/test_cluster.py`; `samples_removed()` of `scripts/update/test_check_upgrade.py`
   - Produces: `scripts/confirm.sh`, sourced by the four scripts, with `drop_typed [fd]` (moved, unchanged) and `confirm QUESTION [fd]`: 0 only for `y` or when `assume_yes` is `yes`, otherwise 1, and no text of its own after the answer. Sourcing it sets `assume_yes=no`; only the `--yes` of a script changes that. `scripts/drop-typed.sh` is gone

@@ -117,7 +117,7 @@ def check_no_core_dump():
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             (root / "scripts").mkdir()
-            for needed in (name, "drop-typed.sh", "cleaned.sh"):
+            for needed in (name, "confirm.sh", "cleaned.sh"):
                 shutil.copy(source / "scripts" / needed, root / "scripts")
             shutil.copy(source / ".env.example", root)
             executable(root / "docker", f'#!/bin/sh\nulimit -Hc >> {root}/limit\n')
@@ -1033,7 +1033,7 @@ def menu(typed, exit_code=0, env_file=True, frame="node1\n" + MENU_MEMBERS, fram
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         (root / "scripts/update").mkdir(parents=True)
-        for name in ("cluster.sh", "cleaned.sh", "drop-typed.sh"):
+        for name in ("cluster.sh", "cleaned.sh", "confirm.sh"):
             shutil.copy(source / "scripts" / name, root / "scripts")
         if env_file:
             (root / ".env").touch()
@@ -1549,21 +1549,71 @@ case "$*" in
   *"cluster.py healthy") sleep "$SLOW" ;;
   *"-p pg1 "*"cluster.py role") echo leader ;;
   *"cluster.py role") echo replica ;;
-  *psql*) exit 1 ;;
+  *" psql "*) exit 1 ;;
 esac
 """
 
 
+def in_fake_lab(script, *arguments, answer=""):
+    """Exit code, output and docker calls of a script against FAKE_LAB. Its input is answer; a list is typed on a terminal."""
+    command = str(pathlib.Path(__file__).resolve().parent.parent / "scripts" / script)
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        executable(root / "docker", FAKE_LAB)
+        (root / "calls").touch()
+        env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "STATE": temp, "TMPDIR": temp, "SLOW": "0.3"}
+        if isinstance(answer, list):
+            code, shown = in_terminal(command, answer, env, arguments)
+        else:
+            run = subprocess.run([command, *arguments], env=env, input=answer, text=True, capture_output=True, timeout=30)
+            code, shown = run.returncode, run.stdout + run.stderr
+        return code, shown, (root / "calls").read_text()
+
+
 def check_failover_typed_early():
-    command = str(pathlib.Path(__file__).resolve().parent.parent / "scripts/check-failover.sh")
     for early, answer, goes_on in (("y\n", "n\n", False), ("y", "\n", False), ("n\n", "y\n", True)):
-        with tempfile.TemporaryDirectory() as temp:
-            root = pathlib.Path(temp)
-            executable(root / "docker", FAKE_LAB)
-            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "STATE": temp, "TMPDIR": temp, "SLOW": "0.3"}
-            code, shown = in_terminal(command, [("", early), ("[y/N]", answer)], env)
-            calls = (root / "calls").read_text()
+        code, shown, calls = in_fake_lab("check-failover.sh", answer=[("", early), ("[y/N]", answer)])
         assert code == 1 and ("psql" in calls) == goes_on, f"{early!r} before the question, {answer!r} at it: {calls} {shown!r}"
+
+
+def check_failover_question():
+    for answer in ("", "n\n", "yes\n"):
+        code, shown, calls = in_fake_lab("check-failover.sh", answer=answer)
+        assert code == 1 and "psql" not in calls and "Nothing was changed.\n" in shown, f"{answer!r}: {code} {calls} {shown}"
+    for arguments, answer in (((), "y\n"), (("--yes",), "")):
+        _, shown, calls = in_fake_lab("check-failover.sh", *arguments, answer=answer)
+        assert "psql" in calls and "Nothing was changed" not in shown, f"{arguments}, {answer!r} is not a yes: {calls} {shown}"
+    assert "[y/N]" not in shown, f"--yes asks: {shown}"
+
+
+def check_samples_typed_early():
+    for early, answer, deletes in (("y\n", "n\n", False), ("y", "\n", False), ("n\n", "y\n", True)):
+        code, shown, calls = in_fake_lab("update/sample-upgrade.sh", "--remove", answer=[("", early), ("[y/N]", answer)])
+        assert (code, bool(calls)) == ((0, True) if deletes else (1, False)), f"{early!r} before the question, {answer!r} at it: {code} {calls} {shown!r}"
+        assert ("Nothing was deleted." in shown) != deletes, f"{early!r}, {answer!r}: {shown!r}"
+
+
+def check_yes_from_environment():
+    """Only --yes skips a question, not a variable of the same name as the one in the scripts."""
+    with mock.patch.dict(os.environ, assume_yes="yes"):
+        code, shown, calls = in_fake_lab("check-failover.sh", answer="n\n")
+        assert code == 1 and "psql" not in calls, f"check-failover.sh: {calls} {shown}"
+        code, shown, calls = in_fake_lab("update/sample-upgrade.sh", "--remove", answer="n\n")
+        assert (code, calls) == (1, ""), f"sample-upgrade.sh: {calls} {shown}"
+        code, shown, calls = update_node(answer="n\n")
+        assert code == 1 and " up " not in calls and "Nothing was changed on the running node." in shown, f"update-node.sh: {calls} {shown}"
+        code, shown, calls = menu("7\nn\nq\n")
+        assert (code, calls) == (0, []) and "Nothing was done." in shown, f"cluster.sh: {calls} {shown}"
+
+
+def check_question_in_pipe():
+    """Who reads the errors from a pipe or a file sees the question, as a line of its own."""
+    outputs = {"check-failover.sh": in_fake_lab("check-failover.sh", answer="n\n")[1],
+               "sample-upgrade.sh": in_fake_lab("update/sample-upgrade.sh", "--remove", answer="n\n")[1],
+               "update-node.sh": update_node(answer="n\n")[1],
+               "cluster.sh": menu("7\nn\nq\n")[1]}
+    hidden = [name for name, shown in outputs.items() if " [y/N]\n" not in shown]
+    assert not hidden, f"the question is not shown by {hidden}: {outputs}"
 
 
 def exec_lint(script):
@@ -2916,6 +2966,10 @@ check_update_typed_early()
 check_handover()
 check_handover_in_menu()
 check_failover_typed_early()
+check_failover_question()
+check_samples_typed_early()
+check_yes_from_environment()
+check_question_in_pipe()
 check_update_refused()
 check_update_from_disk()
 check_exec_lint()

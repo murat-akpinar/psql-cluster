@@ -8,8 +8,8 @@
 set -euo pipefail
 # shellcheck source=scripts/update/steps.sh
 . "$(dirname "$0")/steps.sh"
-# shellcheck source=scripts/drop-typed.sh
-. "$(dirname "$0")/../drop-typed.sh"
+# shellcheck source=scripts/confirm.sh
+. "$(dirname "$0")/../confirm.sh"
 
 LABEL=psql-cluster.sample-upgrade
 bench="sample-upgrade"
@@ -336,14 +336,9 @@ main() {
 }
 
 if [ "${1:-}" = --remove ]; then
-  answer=""
-  if [ "${2:-}" = --yes ]; then
-    answer=y
-  else
-    drop_typed
-    read -r -p "Delete the container and the image of the sample databases, with everything that was changed in them? [y/N] " answer || true
-  fi
-  [ "$answer" = y ] || { echo "Nothing was deleted."; exit 1; }
+  if [ "${2:-}" = --yes ]; then assume_yes=yes; fi
+  confirm "Delete the container and the image of the sample databases, with everything that was changed in them?" ||
+    { echo "Nothing was deleted."; exit 1; }
   remove_samples "$LABEL"
   echo "No sample databases are left."
   exit

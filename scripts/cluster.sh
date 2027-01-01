@@ -4,8 +4,8 @@ set -euo pipefail
 # A core dump would hold the passwords.
 ulimit -c 0
 cd "$(dirname "$0")/.."
-# shellcheck source=scripts/drop-typed.sh
-. scripts/drop-typed.sh
+# shellcheck source=scripts/confirm.sh
+. scripts/confirm.sh
 # shellcheck source=scripts/cleaned.sh
 . scripts/cleaned.sh
 
@@ -518,12 +518,7 @@ run() {
   if [ "$code" = 0 ]; then echo "$green✓ Done.$reset"; else echo "$red✗ Failed: exit code $code.$reset" >&2; fi
 }
 
-confirm() {
-  local answer=""
-  drop_typed
-  read -r -p "$1 [y/N] " answer || true
-  [ "$answer" = y ] || { echo "Nothing was done."; return 1; }
-}
+agreed() { confirm "$1" || { echo "Nothing was done."; return 1; }; }
 
 # In the C locale: elsewhere a range of letters can hold others too.
 app_name() { (LC_ALL=C; [[ $1 =~ ^[A-Za-z_][A-Za-z0-9_-]{0,56}$ ]]); }
@@ -538,7 +533,7 @@ create_app() {
   if ! cleaned can_create "$app"; then echo "Nothing was done."; return; fi
   echo "Creates the database $app, the role $app for the application (at most 60 connections) and the role ${app}_owner"
   echo "for its tables and migrations. The first application also closes the databases postgres and template1 to all other roles."
-  if confirm "Create them?"; then run make_app "$app"; fi
+  if agreed "Create them?"; then run make_app "$app"; fi
 }
 
 is_database() {
@@ -561,7 +556,7 @@ ask_install() {
   if ! cleaned can_install "$database" "$extension"; then echo "Nothing was done."; return; fi
   if ! cleaned plantable "$database" "$extension"; then echo "Nothing was done."; return; fi
   echo "Ctrl-C does not stop it once it runs."
-  if confirm "Install it in the database $database?"; then run install_extension "$database" "$extension"; fi
+  if agreed "Install it in the database $database?"; then run install_extension "$database" "$extension"; fi
 }
 
 ask_update() {
@@ -573,7 +568,7 @@ ask_update() {
   if ! cleaned plantable "$database" "$(cut -d '|' -f 1 <<< "$updates")"; then echo "Nothing was done."; return; fi
   echo "There is no way back to the old version but a restore. Queries that use them can wait for up to 50 seconds."
   echo "Ctrl-C does not stop it once it runs."
-  if confirm "Update them in the database $database?"; then run update_extensions "$database" "$updates"; fi
+  if agreed "Update them in the database $database?"; then run update_extensions "$database" "$updates"; fi
 }
 
 ask_package() {
@@ -627,11 +622,11 @@ health_menu() {
       5)
         echo "A full backup when one is due or the last one is damaged, otherwise only what changed since the last full one."
         echo "Ctrl-C does not stop it: the backup goes on in the container. Do not update or hand over this node before it has finished."
-        if confirm "Take a backup now?"; then run backup_now; fi ;;
+        if agreed "Take a backup now?"; then run backup_now; fi ;;
       6)
         echo "Restores the last backup on this node, checks it and deletes the copy. The cluster is not touched."
         echo "It needs room for a copy of the data + 1 GB and loads the disk: best on the asynchronous replica. Ctrl-C ends it."
-        if confirm "Run the drill now?"; then run drill_now; fi ;;
+        if agreed "Run the drill now?"; then run drill_now; fi ;;
       7) run test_alert ;;
       b) return ;;
       *) echo "There is no such choice." >&2 ;;
@@ -671,7 +666,7 @@ while true; do
   case "$choice" in
     1) run status ;;
     2)
-      if confirm "Create the role and database access_check on the running cluster, and drop them at the end?"; then
+      if agreed "Create the role and database access_check on the running cluster, and drop them at the end?"; then
         run scripts/check-access.sh
       fi ;;
     3) run scripts/update-node.sh ;;
@@ -679,12 +674,12 @@ while true; do
       # Without .env the certificates would be for the example addresses, and a later run keeps them.
       if [ ! -f .env ]; then
         echo "There is no .env. Copy .env.example to .env and fill in the addresses first." >&2
-      elif confirm "$secrets_question .env?"; then
+      elif agreed "$secrets_question .env?"; then
         run scripts/init-secrets.sh
       fi ;;
     5) run scripts/update/check-upgrade.sh ;;
     6) run scripts/update/test-upgrade.sh ;;
-    7) if confirm "$secrets_question lab/common.env?"; then run scripts/init-secrets.sh lab/common.env; fi ;;
+    7) if agreed "$secrets_question lab/common.env?"; then run scripts/init-secrets.sh lab/common.env; fi ;;
     8) run scripts/check-failover.sh ;;
     9) run cleaned scripts/update-node.sh --handover-only ;;
     10) create_app ;;

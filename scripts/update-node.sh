@@ -10,8 +10,8 @@
 # Not for a PostgreSQL major version (docs/OPERASYON.md).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# shellcheck source=scripts/drop-typed.sh
-. scripts/drop-typed.sh
+# shellcheck source=scripts/confirm.sh
+. scripts/confirm.sh
 # shellcheck source=scripts/cleaned.sh
 . scripts/cleaned.sh
 # "docker compose exec -T" reads its input to the end: the answer to the question, or the caller's list of nodes.
@@ -67,16 +67,6 @@ wait_monitor() {
   stop_here monitor "does not keep running"
 }
 
-confirm() {
-  local answer="" prompt=""
-  [ "$assume_yes" = no ] || return 0
-  drop_typed 3
-  # The menu reads line by line from a pipe and would hold back a prompt without a line end.
-  if [ -t 2 ]; then prompt="$1 [y/N] "; else echo "$1 [y/N]" >&2; fi
-  read -r -u 3 -p "$prompt" answer || true
-  [ "$answer" = y ]
-}
-
 look() {
   # Assigned first: a failing command inside [ "$(...)" ] would not stop the script.
   role=$(in_db cluster.py role)
@@ -88,7 +78,7 @@ ask_first() {
   local now
   # Printed as well: read shows its prompt only on a terminal.
   cleaned echo "$1"
-  confirm "Continue?" || { echo "Nothing was changed on the running node."; exit 1; }
+  confirm "Continue?" 3 || { echo "Nothing was changed on the running node."; exit 1; }
   # The question may have waited for long: what was checked and shown must still hold.
   cleaned ready >&2
   now=$(in_db cluster.py role)
@@ -117,7 +107,6 @@ usage() {
   exit 2
 }
 
-assume_yes=no
 build=yes
 handover_only=no
 recreate=()

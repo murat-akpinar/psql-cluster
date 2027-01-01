@@ -39,5 +39,5 @@ Bookmarks, read in every session: one line per directory, no file or function li
 | Primary'de hemen bir yedek al, türünü kendi seçer | `docker/cluster.py backup-now` |
 | Bütün izleme denetimlerinin şu anki sonucu, grup başına bir satır | `docker/monitor.py check` |
 | Son yedek gerçekten açılıyor mu | `docker/drill.py now` |
-| Sorudan önce terminale yazılanı atar | `scripts/drop-typed.sh` |
+| Onay sorar: önceden yazılanı atar, yalnızca `y` kabul eder, `--yes`'e uyar | `scripts/confirm.sh` |
 | Bir komutun çıktısını kontrol karakterlerinden arındırır, çıkış kodunu korur | `scripts/cleaned.sh` |

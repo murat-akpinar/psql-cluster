@@ -80,6 +80,10 @@
 - Yerel geliştirme dosyaları git takibinden çıkar
 - Rename the image folder to docker
 
+### Refactoring
+
+- Ask every confirmation through one shared function
+
 ### Tests
 
 - Fail when a password can reach PostgreSQL's log
