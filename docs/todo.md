@@ -567,7 +567,7 @@ Rules:
   - Acceptance: the lint command of `CLAUDE.md` is clean without a new suppression
   - Acceptance: "Shared helpers" of `docs/MAP.md` lists `scripts/confirm.sh` (asks, drops what was typed before the question, honours `--yes`) in place of the line of `scripts/drop-typed.sh`
 
-- [ ] Phase closure: security and tests
+- [x] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: the gates of the phase 3 closure box, with the previous `chore: close phase` commit as the start; `image/` is `docker/` in its commands
