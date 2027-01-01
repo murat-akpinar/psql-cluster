@@ -304,7 +304,7 @@ Rules:
   - Acceptance: `check_interrupted` in `test_check_upgrade.py` tells a check that waits for the lock (10 s) from a slow `docker rm` (up to 7.5 s measured at load 33; the limit is 8 s for both together, and it went red once at 8.7 s). Changing its limit needs the user's approval
   - Acceptance: the other checks of `test_check_upgrade.py` also tell a busy machine from a real failure: at load 26-33 on 12 cores (2027-01-01) `check_planted`, `check_wrong_target`, `check_code_against_others`, `check_loud_icu` and `check_many_lines` went over their 60 s in turn, and `check_rehearsal` over 300 s
 
-- [ ] The upgrade tests see a Ctrl-C that lands while the reader container is created
+- [x] The upgrade tests see a Ctrl-C that lands while the reader container is created
   - Run: sonnet/low
   - Agents: test-runner
   - Acceptance: with `setsid -w` taken out of `start_reader` in a copy of `check-upgrade.sh`, `check_interrupted` goes red every time. Today its first signal comes after the container exists, so it stays green; 0.1 s after the temporary directory appears it was red in 1 of 3 runs (2027-01-01)

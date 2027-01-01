@@ -6,9 +6,13 @@ import pathlib
 import re
 import secrets
 import signal
+import socket
+import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 SCRIPT = pathlib.Path(__file__).with_name("check-upgrade.sh")
@@ -207,6 +211,61 @@ def server(image, *initdb, user="postgres", before="true"):
 def temporary_name(temp):
     """The name of the directory that a script makes first: what it creates in docker has that name too."""
     return wait_until(lambda: [entry.name for entry in pathlib.Path(temp).glob("tmp.*")], "the script starts")[0]
+
+
+def answer_back(upstream, client, held, create):
+    try:
+        while data := upstream.recv(65536):
+            if create.is_set():
+                held["answered"].set()
+            with contextlib.suppress(OSError):
+                client.sendall(data)
+    finally:
+        with contextlib.suppress(OSError):
+            client.shutdown(socket.SHUT_WR)
+
+
+def pass_on(client, daemon, held):
+    """One connection of held_creation()."""
+    create = threading.Event()
+    with socket.socket(socket.AF_UNIX) as upstream:
+        upstream.connect(daemon)
+        answers = threading.Thread(target=answer_back, args=(upstream, client, held, create))
+        answers.start()
+        while data := client.recv(65536):
+            if b"/containers/create?" in data and b"-reader" in data:
+                create.set()
+                peer = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                held["client"] = struct.unpack("3i", peer)[0]
+                held["called"].set()
+                held["release"].wait()
+            upstream.sendall(data)
+        # The daemon must not see the client leave before it has made the container.
+        if create.is_set():
+            held["answered"].wait(HANG_SECONDS)
+        with contextlib.suppress(OSError):
+            upstream.shutdown(socket.SHUT_RDWR)
+        answers.join()
+
+
+@contextlib.contextmanager
+def held_creation(directory):
+    """The environment for a docker client that reaches the daemon through here. The reader's create request is held
+    until "release" is set, so a Ctrl-C certainly lands while the container is created. A client that gives up does not
+    take the request back."""
+    daemon = docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}").strip().removeprefix("unix://")
+    held = {name: threading.Event() for name in ("called", "release", "answered")}
+    path = f"{directory}/docker.sock"
+    with socketserver.ThreadingUnixStreamServer(path, lambda client, *_: pass_on(client, daemon, held)) as relay:
+        serving = threading.Thread(target=relay.serve_forever)
+        serving.start()
+        try:
+            # DOCKER_CONTEXT would win over DOCKER_HOST.
+            yield {"DOCKER_HOST": f"unix://{path}", "DOCKER_CONTEXT": "default"}, held
+        finally:
+            held["release"].set()
+            relay.shutdown()
+            serving.join()
 
 
 def findings(shown):
@@ -598,34 +657,53 @@ done
 kill -STOP "$pid" """
 
 
+def interrupt(old, temp, through, held, moment, again):
+    """Runs the check with a Ctrl-C at the moment: its exit code and the name of its temporary directory."""
+    env = old.env(TMPDIR=temp, **(through if moment == "the creation" else {}))
+    run = subprocess.Popen([SCRIPT, NEW], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    name = temporary_name(temp)
+    reached = False
+    if moment == "the lock":
+        docker("exec", old.name, "bash", "-c", FREEZE)
+    elif moment == "the creation":
+        wait_until(held["called"].is_set, "the reader is created")
+        # A client in the group gets the Ctrl-C: the daemon may then finish only after the script has ended.
+        reached = os.getpgid(held["client"]) == run.pid
+    else:
+        time.sleep(moment)
+    os.killpg(run.pid, signal.SIGINT)
+    if again:
+        time.sleep(0.2)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(run.pid, signal.SIGINT)
+    if not reached:
+        held["release"].set()
+    try:
+        run.communicate(timeout=HANG_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"Ctrl-C at {moment} does not stop the check") from None
+    held["release"].set()
+    if moment == "the creation":
+        wait_until(held["answered"].is_set, "the daemon has made the reader")
+    return run.returncode, name
+
+
 def check_interrupted():
     with server(OLD, "--data-checksums") as old, tempfile.TemporaryDirectory() as temp:
         old.sql("CREATE DATABASE busy")
         lock = subprocess.Popen(["docker", "exec", old.name, "psql", "-qU", "postgres", "busy", "-c", "BEGIN", "-c", "LOCK pg_inherits",
                                  "-c", r"\warn locked", "-c", "SELECT pg_sleep(100000)"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         assert lock.stderr.readline() == b"locked\n"
-        for moment, again in ((0.3, False), (0.6, True), ("the lock", True)):
-            run = subprocess.Popen([SCRIPT, NEW], env=old.env(TMPDIR=temp), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   start_new_session=True)
-            name = temporary_name(temp)
-            if moment == "the lock":
-                docker("exec", old.name, "bash", "-c", FREEZE)
-            else:
-                time.sleep(moment)
-            os.killpg(run.pid, signal.SIGINT)
-            if again:
-                time.sleep(0.2)
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(run.pid, signal.SIGINT)
-            try:
-                run.communicate(timeout=HANG_SECONDS)
-            except subprocess.TimeoutExpired:
-                raise AssertionError(f"Ctrl-C at {moment} does not stop the check, it waits for the lock") from None
-            assert run.returncode == 130, f"Ctrl-C at {moment} does not stop the check, it went on to its own end: {run.returncode}"
+        for moment, again in (("the creation", False), (0.3, False), (0.6, True), ("the lock", True)):
+            with tempfile.TemporaryDirectory() as beside, held_creation(beside) as (through, held):
+                code, name = interrupt(old, temp, through, held, moment, again)
+            assert code == 130, f"Ctrl-C at {moment} does not stop the check, it went on to its own end: {code}"
             assert not list(pathlib.Path(temp).iterdir()), f"Ctrl-C at {moment} leaves files behind"
             time.sleep(1)
-            left = docker("ps", "-a", "--filter", f"name={name}", "--format", "{{.Names}}")
-            assert not left, f"Ctrl-C at {moment} leaves a container with the password: {left}"
+            left = docker("ps", "-a", "--filter", f"name={name}", "--format", "{{.Names}}").split()
+            if left:
+                docker("rm", "-fv", *left)
+            assert not left, f"Ctrl-C at {moment} leaves a container with the password: {' '.join(left)}"
         lock.kill()
         lock.wait()
 
