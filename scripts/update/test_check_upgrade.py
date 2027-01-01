@@ -17,6 +17,8 @@ OLD = "postgres:14.25-trixie"
 NEW = "postgres:18.7-trixie"
 OTHER_GLIBC = "postgres:14.25-bookworm"
 ODD = "a=b 'x\"\n\x1b[31m"
+# Only ends a run that hangs: a busy machine must never reach it. What a check says about time, it says by other evidence.
+HANG_SECONDS = 900
 SETTINGS = ("-c", "wal_level=logical", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "max_prepared_transactions=5", "-c", "log_statement=all",
             "-c", "log_line_prefix=<%p %a> ")
 
@@ -125,9 +127,19 @@ EXPECTED = {(level, "shop", name) for level, name in IN_SHOP} | {("BLOCKS", "sho
 
 
 def docker(*arguments, **options):
-    run = subprocess.run(["docker", *arguments], check=False, capture_output=True, text=True, timeout=60, **options)
+    run = subprocess.run(["docker", *arguments], check=False, capture_output=True, text=True, timeout=HANG_SECONDS, **options)
     assert run.returncode == 0, f"docker {arguments[0]}: {run.stderr}"
     return run.stdout
+
+
+def wait_until(happened, what):
+    """Returns what happened() returns as soon as that is true."""
+    end = time.monotonic() + HANG_SECONDS
+    while time.monotonic() < end:
+        if result := happened():
+            return result
+        time.sleep(0.05)
+    raise AssertionError(f"waited {HANG_SECONDS} s in vain: {what}")
 
 
 class Server:
@@ -136,12 +148,9 @@ class Server:
         self.wait()
 
     def wait(self):
-        for _ in range(120):
-            # Over TCP: the server that runs the image's setup listens only on the socket.
-            ready = subprocess.run(["docker", "exec", self.name, "pg_isready", "-qh", "127.0.0.1"], check=False)
-            if ready.returncode == 0:
-                break
-            time.sleep(0.25)
+        # Over TCP: the server that runs the image's setup listens only on the socket.
+        ready = ["docker", "exec", self.name, "pg_isready", "-qh", "127.0.0.1"]
+        wait_until(lambda: subprocess.run(ready, check=False).returncode == 0, f"{self.name} accepts connections")
         self.port = docker("port", self.name, "5432/tcp").strip().rpartition(":")[2]
 
     def env(self, **changed):
@@ -159,17 +168,26 @@ class Server:
         # Both write a random key into their output.
         return re.sub(r"\\(un)?restrict .*", "", shown)
 
-    def check(self, stdin=subprocess.DEVNULL, **env):
-        run = subprocess.Popen([SCRIPT, NEW], env=self.env(**env), stdin=stdin, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True)
+    def check(self, stdin=subprocess.DEVNULL, through=(), **env):
+        """through is a command that runs the script, which it gets as its last arguments."""
+        run = subprocess.Popen([*through, SCRIPT, NEW], env=self.env(**env), stdin=stdin, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, start_new_session=True)
         try:
-            shown, errors = run.communicate(timeout=60)
+            shown, errors = run.communicate(timeout=HANG_SECONDS)
         except subprocess.TimeoutExpired:
-            # Not SIGKILL first: it would leave the containers behind.
-            run.terminate()
+            # Not SIGKILL first: it would leave the containers behind. To the group: through may not pass it on.
+            os.killpg(run.pid, signal.SIGTERM)
             shown, errors = run.communicate(timeout=120)
-            raise AssertionError(f"not done after 60 s: {shown[-300:]}{errors[-300:]}") from None
+            raise AssertionError(f"not done after {HANG_SECONDS} s: {shown[-300:]}{errors[-300:]}") from None
         return run.returncode, shown, errors
+
+    def check_within(self, seconds, too_early):
+        """check() with a time limit that is under test. On a busy machine it may end the run before the point of the test."""
+        for limit in (seconds, 4 * seconds, 16 * seconds):
+            result = self.check(TRIAL_SECONDS=str(limit))
+            if not too_early(*result):
+                break
+        return result
 
 
 @contextlib.contextmanager
@@ -184,6 +202,11 @@ def server(image, *initdb, user="postgres", before="true"):
         yield Server(name, password, user)
     finally:
         docker("rm", "-fv", name)
+
+
+def temporary_name(temp):
+    """The name of the directory that a script makes first: what it creates in docker has that name too."""
+    return wait_until(lambda: [entry.name for entry in pathlib.Path(temp).glob("tmp.*")], "the script starts")[0]
 
 
 def findings(shown):
@@ -257,7 +280,7 @@ CREATE TABLE trap (a int) PARTITION BY RANGE ((a + public.code(1)));
 ENDLESS_CODE = """
 CREATE FUNCTION code(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$
 BEGIN
-  IF current_setting('server_version_num')::int >= 180000 THEN PERFORM pg_sleep(40); END IF;
+  IF current_setting('server_version_num')::int >= 180000 THEN PERFORM pg_sleep(200); END IF;
   RETURN $1;
 END $f$;
 CREATE TABLE trap (a int) PARTITION BY RANGE ((a + public.code(1)));
@@ -286,8 +309,10 @@ def check_many_lines():
     """Reading the messages counts toward the time limit too: bash needs a minute for a million empty lines."""
     with server(OLD, "--data-checksums") as old:
         old.sql(TALKING_CODE.replace("repeat('x', 10000000)", "repeat(E'\\n', 20000000)").replace("1..10", "1..1"))
-        code, shown, errors = old.check(TRIAL_SECONDS="15")
-        assert code == 2 and "status 124" in errors, f"{code} {shown[-300:]}{errors}"
+        # pg_restore says this at its end. Without it the time was up during the load, before the reading.
+        loaded = "errors ignored on restore"
+        code, shown, errors = old.check_within(15, lambda code, shown, errors: "status 124" in errors and loaded not in errors)
+        assert code == 2 and "status 124" in errors and loaded in errors, f"{code} {shown[-300:]}{errors}"
 
 
 def check_time_limit():
@@ -305,18 +330,23 @@ def check_core_dump():
         while run.poll() is None and not list(pathlib.Path(temp).iterdir()):
             time.sleep(0.01)
         limits = pathlib.Path(f"/proc/{run.pid}/limits").read_text()
-        run.communicate(timeout=60)
+        run.communicate(timeout=HANG_SECONDS)
         size = re.search(r"^Max core file size +(\S+) +(\S+)", limits, re.M).groups()
         assert size == ("0", "0"), f"a signal can leave a core dump of {size}"
 
 
 def check_control_characters():
     """Cleaning a long text must not take longer the more there is to clean."""
-    with server(OLD, "--data-checksums") as old:
-        old.sql(TALKING_CODE.replace("repeat('x', 10000000)", "repeat(E'\\x01', 700000)").replace("1..10", "1..1"))
-        code, shown, errors = old.check()
+    seconds = []
+    for length in (700, 700_000):
+        with server(OLD, "--data-checksums") as old:
+            old.sql(TALKING_CODE.replace("repeat('x', 10000000)", f"repeat(E'\\x01', {length})").replace("1..10", "1..1"))
+            # Processor time: on a busy machine it stays nearly the same.
+            code, shown, errors = old.check(through=("bash", "-c", 'LC_ALL=C TIMEFORMAT="user %U"; time "$@"', "-"))
         assert code == 1 and "CREATE TABLE public.trap1" in shown, f"{code} {shown[-300:]}{errors}"
         assert "\x01" not in shown + errors
+        seconds.append(float(re.search(r"^user ([\d.]+)$", errors, re.M)[1]))
+    assert seconds[1] < 3 * seconds[0], f"1000 times the text takes {seconds[1]} s of processor time, not about {seconds[0]} s"
 
 
 # The trial server answers the question about ICU with an error of 60 MB. PostgreSQL calls a built-in function by its OID,
@@ -359,12 +389,12 @@ def check_file_size_limit():
         with log.open("wb") as file:
             file.truncate(60_000_000)
         with log.open("ab") as file:
-            code = subprocess.run([SCRIPT, NEW], env=old.env(), stdin=subprocess.DEVNULL, stdout=file, check=False, timeout=60).returncode
+            code = subprocess.run([SCRIPT, NEW], env=old.env(), stdin=subprocess.DEVNULL, stdout=file, check=False, timeout=HANG_SECONDS).returncode
         written = log.read_bytes()[60_000_000:]
         assert code == 1 and b"public.monitor" in written and b"1 BLOCKS" in written, f"added to a long log: {code} {written}"
 
         low = subprocess.run(["bash", "-c", 'ulimit -f 100; exec "$@"', "-", SCRIPT, NEW], env=old.env(), stdin=subprocess.DEVNULL,
-                             capture_output=True, text=True, check=False, timeout=60)
+                             capture_output=True, text=True, check=False, timeout=HANG_SECONDS)
         assert low.returncode == 2 and "limit" in low.stderr, f"the limit cannot be set: {low.returncode} {low.stdout}{low.stderr}"
 
 
@@ -393,8 +423,8 @@ def check_endless_code():
         old.sql("CREATE DATABASE c")
         old.sql("CREATE VIEW monitor AS SELECT pg_is_in_backup()", "c")
         old.sql(ENDLESS_CODE, "c")
-        code, shown, errors = old.check(TRIAL_SECONDS="5")
-        assert code == 2 and "database c" in errors, f"a load that never ends: {code} {shown}{errors}"
+        code, shown, errors = old.check_within(5, lambda code, shown, errors: "public.monitor" not in shown)
+        assert code == 2 and re.search("database c: .*status 124", errors), f"a load that never ends: {code} {shown}{errors}"
         assert "public.monitor" in shown, f"what was found before the time was up is lost: {code} {shown}{errors}"
 
 
@@ -418,31 +448,42 @@ def check_only_blocker():
         assert code == 1 and "caf\u00e9" in shown, f"a name outside ASCII in LATIN1: {code} {shown}{errors}"
 
 
+# Stops the server process that waits for a lock. Its lock_timeout cannot end the wait any more: who waits for the answer, waits forever.
+FREEZE = """until [ -n "$pid" ]; do
+  sleep 0.1
+  pid=$(psql -XqAtU postgres -c "SELECT pid FROM pg_stat_activity WHERE application_name = 'check-upgrade' AND wait_event_type = 'Lock'") || exit
+done
+kill -STOP "$pid" """
+
+
 def check_interrupted():
     with server(OLD, "--data-checksums") as old, tempfile.TemporaryDirectory() as temp:
         old.sql("CREATE DATABASE busy")
-        lock = subprocess.Popen(["docker", "exec", old.name, "psql", "-qU", "postgres", "busy", "-c",
-                                 "BEGIN; LOCK pg_index; SELECT pg_sleep(60)"], stdout=subprocess.DEVNULL)
-        for moment, again in ((0.3, False), (0.6, True), (7, True)):
+        lock = subprocess.Popen(["docker", "exec", old.name, "psql", "-qU", "postgres", "busy", "-c", "BEGIN", "-c", "LOCK pg_inherits",
+                                 "-c", r"\warn locked", "-c", "SELECT pg_sleep(100000)"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert lock.stderr.readline() == b"locked\n"
+        for moment, again in ((0.3, False), (0.6, True), ("the lock", True)):
             run = subprocess.Popen([SCRIPT, NEW], env=old.env(TMPDIR=temp), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    start_new_session=True)
-            time.sleep(moment)
-            name = next(pathlib.Path(temp).iterdir()).name
+            name = temporary_name(temp)
+            if moment == "the lock":
+                docker("exec", old.name, "bash", "-c", FREEZE)
+            else:
+                time.sleep(moment)
             os.killpg(run.pid, signal.SIGINT)
-            started = time.monotonic()
             if again:
                 time.sleep(0.2)
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(run.pid, signal.SIGINT)
-            run.communicate(timeout=30)
-            took = time.monotonic() - started
-            # The lock would hold the query for 10 s.
-            assert took < 8, f"Ctrl-C after {moment} s does not stop the check, it went on for {took:.1f} s"
-            assert run.returncode not in (0, 1), f"an interrupted check looks complete: {run.returncode}"
-            assert not list(pathlib.Path(temp).iterdir()), f"Ctrl-C after {moment} s leaves files behind"
+            try:
+                run.communicate(timeout=HANG_SECONDS)
+            except subprocess.TimeoutExpired:
+                raise AssertionError(f"Ctrl-C at {moment} does not stop the check, it waits for the lock") from None
+            assert run.returncode == 130, f"Ctrl-C at {moment} does not stop the check, it went on to its own end: {run.returncode}"
+            assert not list(pathlib.Path(temp).iterdir()), f"Ctrl-C at {moment} leaves files behind"
             time.sleep(1)
             left = docker("ps", "-a", "--filter", f"name={name}", "--format", "{{.Names}}")
-            assert not left, f"Ctrl-C after {moment} s leaves a container with the password: {left}"
+            assert not left, f"Ctrl-C at {moment} leaves a container with the password: {left}"
         lock.kill()
         lock.wait()
 
@@ -603,45 +644,41 @@ def rehearsal(temp, **env):
                             stderr=subprocess.PIPE, text=True, start_new_session=True)
 
 
-def rehearsal_name(temp):
-    for _ in range(100):
-        # The first one is its own; check-upgrade.sh makes another one later.
-        names = [entry.name for entry in pathlib.Path(temp).glob("tmp.*")]
-        if names:
-            return names[0]
-        time.sleep(0.05)
-    raise AssertionError("the rehearsal does not start")
-
-
 def check_rehearsal():
     with tempfile.TemporaryDirectory() as temp:
         # Settings for a real server in the shell of the operator: the rehearsal must not follow them.
         service = pathlib.Path(temp) / "service.conf"
         service.write_text("[real]\nhost=127.0.0.1\nport=1\n")
         run = rehearsal(temp, PGSERVICE="real", PGSERVICEFILE=str(service), PGDATABASE="real")
-        name = rehearsal_name(temp)
-        shown, errors = run.communicate(timeout=300)
+        name = temporary_name(temp)
+        shown, errors = run.communicate(timeout=HANG_SECONDS)
         assert run.returncode == 0 and shown.endswith("The rehearsal passed.\n"), f"{run.returncode} {shown}{errors}"
         assert not rehearsal_leftovers(temp, name), "the rehearsal leaves something behind"
 
 
 def check_rehearsal_interrupted():
-    # While the image is built, while the containers start, while check-upgrade.sh runs.
-    for moment, how in ((0.5, signal.SIGINT), (4, signal.SIGINT), (12, signal.SIGTERM)):
+    moments = {
+        "while the image is built": (lambda temp, name: True, signal.SIGINT),
+        "while the containers start": (lambda temp, name: docker("volume", "ls", "-q", "--filter", f"name={name}"), signal.SIGINT),
+        # It makes a temporary directory of its own.
+        "while check-upgrade.sh runs": (lambda temp, name: len(list(pathlib.Path(temp).glob("tmp.*"))) > 1, signal.SIGTERM),
+    }
+    for moment, (reached, how) in moments.items():
         with tempfile.TemporaryDirectory() as temp:
             run = rehearsal(temp, ROWS="1000")
-            name = rehearsal_name(temp)
-            time.sleep(moment)
+            name = temporary_name(temp)
+            wait_until(lambda: reached(temp, name), moment)
+            time.sleep(0.5)
             os.killpg(run.pid, how)
-            run.communicate(timeout=30)
-            assert run.returncode == 130, f"interrupted after {moment} s: {run.returncode}"
+            run.communicate(timeout=HANG_SECONDS)
+            assert run.returncode == 130, f"interrupted {moment}: {run.returncode}"
             left = rehearsal_leftovers(temp, name)
-            assert not left, f"interrupted after {moment} s, it leaves {left}"
+            assert not left, f"interrupted {moment}, it leaves {left}"
 
 
 def check_rehearsal_refuses():
     for arguments, env, words in (([NEW], {"ROWS": "5; x"}, "ROWS"), (["no-such-image:1"], {}, "no-such-image:1")):
-        run = subprocess.run([REHEARSAL, *arguments], env={**os.environ, **env}, capture_output=True, text=True, timeout=30)
+        run = subprocess.run([REHEARSAL, *arguments], env={**os.environ, **env}, capture_output=True, text=True, timeout=HANG_SECONDS)
         assert run.returncode == 1 and words in run.stderr, f"{words}: {run.returncode} {run.stderr}"
 
 
@@ -652,6 +689,8 @@ def check_other_version():
 
 
 if __name__ == "__main__":
+    # A job in the background of a script ignores SIGINT, and so would everything it starts.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     # All of them, or the ones that are named: test_check_upgrade.py check_clean
     checks = [value for name, value in list(globals().items()) if name.startswith("check_")
               and (len(sys.argv) == 1 or name in sys.argv[1:])]

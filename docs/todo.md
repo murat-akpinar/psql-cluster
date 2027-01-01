@@ -298,11 +298,21 @@ Rules:
   - Agents: test-runner
   - Acceptance: a test run leaves no new `core.*` file, from the repository root and from `image/`; the test still sends SIGQUIT
 
-- [ ] The upgrade tests do not depend on how busy the machine is
+- [x] The upgrade tests do not depend on how busy the machine is
   - Run: sonnet/medium
   - Agents: test-runner
   - Acceptance: `check_interrupted` in `test_check_upgrade.py` tells a check that waits for the lock (10 s) from a slow `docker rm` (up to 7.5 s measured at load 33; the limit is 8 s for both together, and it went red once at 8.7 s). Changing its limit needs the user's approval
   - Acceptance: the other checks of `test_check_upgrade.py` also tell a busy machine from a real failure: at load 26-33 on 12 cores (2027-01-01) `check_planted`, `check_wrong_target`, `check_code_against_others`, `check_loud_icu` and `check_many_lines` went over their 60 s in turn, and `check_rehearsal` over 300 s
+
+- [ ] The upgrade tests see a Ctrl-C that lands while the reader container is created
+  - Run: sonnet/low
+  - Agents: test-runner
+  - Acceptance: with `setsid -w` taken out of `start_reader` in a copy of `check-upgrade.sh`, `check_interrupted` goes red every time. Today its first signal comes after the container exists, so it stays green; 0.1 s after the temporary directory appears it was red in 1 of 3 runs (2027-01-01)
+
+- [ ] check-upgrade.sh does not lose a blocker whose error message starts with a line break
+  - Run: sonnet/medium
+  - Agents: test-runner → security-reviewer
+  - Acceptance: a partition key whose function runs `RAISE EXCEPTION '%', E'\nx'` on 18 is a BLOCKS finding and the exit code is 1. Today the answer is `0 BLOCKS, 0 ACTION` and 0 (tried 2027-01-01; with `'x'` it is found): `try_schema` takes an empty `reason` for "no error seen" but counts it, so the load also looks understood to the end
 
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium

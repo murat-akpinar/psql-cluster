@@ -57,5 +57,6 @@
 
 - Fail when a password can reach PostgreSQL's log
 - Leave no core dumps behind
+- Tell a busy machine from a real failure in the upgrade tests
 
 
