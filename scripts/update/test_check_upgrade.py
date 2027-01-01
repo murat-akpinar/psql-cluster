@@ -175,7 +175,7 @@ class Server:
     def check(self, stdin=subprocess.DEVNULL, through=(), **env):
         """through is a command that runs the script, which it gets as its last arguments."""
         run = subprocess.Popen([*through, SCRIPT, NEW], env=self.env(**env), stdin=stdin, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True, start_new_session=True)
+                               stderr=subprocess.PIPE, text=True, errors="surrogateescape", start_new_session=True)
         try:
             shown, errors = run.communicate(timeout=HANG_SECONDS)
         except subprocess.TimeoutExpired:
@@ -726,6 +726,22 @@ def check_clean():
             assert (code, len(findings(shown))) == (0, 1), f"run by root: {code} {shown}{errors}"
 
 
+# A shared catalog hands a name that a SQL_ASCII database has written to every other database as it is: here a C1
+# control, which a terminal can take for "ESC [", and a byte that is not UTF-8.
+BROKEN_NAME = r"""SET client_encoding = SQL_ASCII;
+SET password_encryption = md5;
+SELECT format('CREATE ROLE %I PASSWORD %L', E'z\xc2\x9bJ\xff', 'throwaway') \gexec"""
+
+
+def check_broken_names():
+    with server(OLD, "--data-checksums") as old:
+        old.sql("CREATE DATABASE ascii ENCODING 'SQL_ASCII' LOCALE 'C' TEMPLATE template0")
+        old.sql(BROKEN_NAME, "ascii")
+        code, shown, errors = old.check()
+        assert "md5 password" in shown, f"{code} {shown}{errors!a}"
+        assert "\x9b" not in shown + errors, f"a control sequence of the name reaches the terminal: {code} {shown!a}{errors!a}"
+
+
 def check_refused():
     with server(OLD, "--data-checksums") as old:
         old.sql("CREATE DATABASE locked")
@@ -861,7 +877,7 @@ def rehearsal_leftovers(temp, name):
 
 def rehearsal(temp, **env):
     return subprocess.Popen([REHEARSAL, NEW], env={**os.environ, "TMPDIR": temp, **env}, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+                            stderr=subprocess.PIPE, text=True, errors="surrogateescape", start_new_session=True)
 
 
 def check_rehearsal():

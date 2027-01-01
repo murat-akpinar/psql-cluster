@@ -49,6 +49,7 @@
 - Check HAProxy's health without a connection to the primary
 - Report a failed statement whose error message starts with a line break
 - Keep a blocker whose error message imitates what the upgrade check passes over
+- Keep a name with an invalid byte from carrying a control sequence to the terminal
 
 ### Maintenance
 

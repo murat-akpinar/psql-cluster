@@ -28,6 +28,9 @@ clean() {
   # Cut first: replacing takes bash quadratic time.
   local text=${1:0:MAX_LENGTH}
   text=${text//[[:cntrl:]]/?}
+  # With a byte that is not UTF-8 bash compares byte by byte and keeps a C1 control such as U+009B: drop the byte, again.
+  text=$(iconv -c -f UTF-8 -t UTF-8 <<< "$text" || true)
+  text=${text//[[:cntrl:]]/?}
   if [ "${#1}" -gt "$MAX_LENGTH" ]; then text+=...; fi
   printf '%s' "$text"
 }
