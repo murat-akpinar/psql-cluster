@@ -34,6 +34,10 @@ wait_ready() {
   ready || true
   exit 1
 }
+stop_here() {
+  echo "The database is fine, but $1 $2 after a minute. Do NOT update another node. See: docker compose logs $1" >&2
+  exit 1
+}
 # Without this a service that does not start would go down on one node after the other.
 wait_service() {
   local container
@@ -42,8 +46,19 @@ wait_service() {
     if [ "$(docker inspect -f '{{.State.Health.Status}}' "$container")" = healthy ]; then return; fi
     sleep 2
   done
-  echo "The database is fine, but $1 is not healthy after a minute. Do NOT update another node. See: docker compose logs $1" >&2
-  exit 1
+  stop_here "$1" "is not healthy"
+}
+# Not its health: that is bad too while an ntfy server cannot be reached, and an update must not wait for that.
+wait_monitor() {
+  local container before after
+  container=$(docker compose ps -aq monitor)
+  for _ in $(seq 6); do
+    before=$(docker inspect -f '{{.State.Status}} {{.State.StartedAt}}' "$container" || true)
+    sleep 10
+    after=$(docker inspect -f '{{.State.Status}} {{.State.StartedAt}}' "$container" || true)
+    if [[ "$after" = "running "* && "$after" = "$before" ]]; then return; fi
+  done
+  stop_here monitor "does not keep running"
 }
 
 confirm() {
@@ -124,4 +139,5 @@ wait_ready
 for service in haproxy pgbouncer; do
   if grep -qx "$service" <<< "$services"; then wait_service "$service"; fi
 done
+wait_monitor
 echo "Done. Next node."

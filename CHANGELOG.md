@@ -32,6 +32,7 @@
 - Keep the certificate alert until the services present the new one
 - Replace the CA node by node without an outage
 - Change the passwords and the backup cipher without an outage
+- Stop a node update when the monitor does not keep running
 
 ### Fixes
 

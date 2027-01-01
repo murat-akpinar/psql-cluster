@@ -798,6 +798,8 @@ def check_profiles():
 
 # Answers like a healthy cluster. The switchover makes this node a replica. LATER is what changes while the
 # question waits: the role, or "sick" for a cluster that is no longer healthy. HEALTHY=no: it never was.
+# MONITOR is its container's status; "crashing" starts anew each time it is looked at. Its health is always bad, as when
+# an alert cannot be sent.
 # MEMBERS is what etcd answers; LATE=yes: this node's etcd needs a moment after the restart.
 # Like the real one, "exec -T" reads its standard input to the end.
 FAKE_DOCKER = """#!/bin/sh
@@ -821,6 +823,13 @@ case "$*" in
   *"printenv NODE_NAME") echo node1 ;;
   *"patronictl switchover"*) touch "$STATE/switched" ;;
   *"ps -aq "*|*"ps -q "*) for last; do :; done; echo "id-$last" ;;
+  "inspect "*".State.Health"*"id-monitor") echo unhealthy ;;
+  "inspect "*"id-monitor")
+    case "$MONITOR" in
+      crashing) echo "running $(wc -l < "$STATE/calls")" ;;
+      gone) echo "Error: No such object" >&2; exit 1 ;;
+      *) echo "$MONITOR 2027-01-01T07:25:48.778554412Z" ;;
+    esac ;;
   "inspect "*"$SICK") echo unhealthy ;;
   "inspect "*) echo healthy ;;
 esac
@@ -842,7 +851,7 @@ def update_node(*arguments, role="replica", answer="", nodes=None, members=MEMBE
         executable(root / "sleep", "#!/bin/sh\n")
         (root / "calls").touch()
         env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "STATE": temp, "ROLE": role, "SICK": "none",
-               "LATER": "", "HEALTHY": "yes", "LATE": "no", "IMAGES": "there", "MEMBERS": "".join(members),
+               "LATER": "", "HEALTHY": "yes", "LATE": "no", "IMAGES": "there", "MONITOR": "running", "MEMBERS": "".join(members),
                **{name.upper(): value for name, value in fake.items()}}
         run = subprocess.run([source / "scripts/update-node.sh", *arguments], env=env, text=True, timeout=30,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -901,6 +910,9 @@ def check_update_node():
     for service in ("haproxy", "pgbouncer"):
         code, shown, _ = update_node("--yes", sick=f"id-{service}")
         assert code == 1 and f"logs {service}" in shown, f"a broken {service} was not noticed: {shown}"
+    for monitor in ("crashing", "restarting", "exited", "gone", "odd"):
+        code, shown, _ = update_node("--yes", monitor=monitor)
+        assert code == 1 and "logs monitor" in shown and "Done" not in shown, f"a monitor that is {monitor}: {shown}"
     code, shown, _ = update_node("--yes", late="yes")
     assert code == 0, f"did not wait for this node's etcd: {shown}"
     assert update_node("--force")[0] == 2

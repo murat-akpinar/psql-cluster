@@ -271,7 +271,7 @@ Rules:
   - Acceptance: what a stolen `BACKUP_CIPHER_PASS` means for the backups that exist, and how to move to a new one, is written down
   - Acceptance: the steps are in `docs/OPERASYON.md`
 
-- [ ] A node update notices a monitor that does not run
+- [x] A node update notices a monitor that does not run
   - Why: a wrong `NTFY_URL` makes `monitor` restart for ever, and `scripts/update-node.sh` still says "Done. Next node."
   - Run: sonnet/medium
   - Agents: test-runner
