@@ -13,6 +13,7 @@
 - Record the load test and keep etcd on the disk of PostgreSQL
 - Record that the certificate check asks the services, and which hosts an alert address may name
 - Mark the blocks that delete data or grant access
+- Mark the block that removes old backups
 
 ### Features
 

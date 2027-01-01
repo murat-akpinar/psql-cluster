@@ -15,6 +15,7 @@ Bookmarks, read in every session: one line per directory, no file or function li
 | Feature | Where |
 |---|---|
 | `drill-clean-up` | `image/drill.py` |
+| `backup-retention` | `image/cluster.py` |
 | `unfinished-push` | `image/cluster.py` |
 | `client-access` | `image/patroni.yml.tmpl` |
 | `pooler-lookup` | `image/pgbouncer-role.sql` |

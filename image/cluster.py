@@ -291,6 +291,9 @@ def unreadable(info):
     return failed[0] if failed else None
 
 
+# --- START FEATURE: backup-retention ---
+# Irreversible: deletes backups and their WAL. Called only once it is known which backups are abandoned, and there is
+# no retention while the newest full backup is damaged.
 def expire(info, ours):
     """Remove old backups. pgBackRest does not do it itself (expire-auto is off): it counts damaged full backups toward
     the retention, so a few in a row would push out every clean one. Here those that are not needed go first, and the
@@ -307,6 +310,7 @@ def expire(info, ours):
     for options in commands:
         if subprocess.run(["pgbackrest", *options, "expire"]).returncode:
             return
+# --- END FEATURE: backup-retention ---
 
 
 def take_backup(kind, info):
