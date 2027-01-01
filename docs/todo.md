@@ -319,7 +319,7 @@ Rules:
   - Agents: test-runner → security-reviewer
   - Acceptance: a partition key whose function raises on 18 is a BLOCKS finding and the exit code is 1 for both messages: `could not access file "x"`, and `x does not exist` followed by a line `Command was: ALTER TABLE x OWNER TO y`. Today each answers `0 BLOCKS, 0 ACTION` and 0 (tried 2027-01-01): `failed_statement` drops the first as a missing library and takes the second for a statement that only follows from an earlier one. A line of a message that starts with `ALTER`, `CREATE` and the like is taken for the statement, with or without `Command was:` (code review, 2027-01-01). The loop that reads the messages is split out of `try_schema`, which is over the complexity limit (security review)
 
-- [ ] Phase closure: security and tests
+- [x] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: tests pass → `python3 -B image/test_cluster.py`
@@ -333,3 +333,23 @@ Rules:
   - Acceptance: the re-check of the `close-phase` skill is done: review findings fixed or boxed, recurring kinds proposed as mechanisms
   - Acceptance: `.env.example` (if the project reads env variables) and `docs/MAP.md` up to date; a `MAP.md` directory line that has grown into a file list is cut back to its purpose
   - Acceptance: every `TODO` in code is done or turned into a box → `git grep --untracked -n "TODO" -- . ':!.claude' ':!docs' ':!*.md'`
+
+## Phase 4: Follow-ups
+
+- [ ] Important blocks carry their feature markers
+  - Why: `CLAUDE.md` asks for markers on blocks for authorization and data deletion; there is none in the project and the feature index of `docs/MAP.md` is empty (phase 3 code review)
+  - Uses: `image/drill.py` (`clean_up`), `scripts/create-app.sql`, `docs/MAP.md`
+  - Run: sonnet/low
+  - Agents: test-runner
+  - Acceptance: the marked blocks of the three phases that delete data or grant access are in the feature index of `docs/MAP.md`, and the grep of `CLAUDE.md` step 4 finds the same names; `compose.yaml` has a new image tag if a file of the image changed
+
+- [ ] The test functions keep the length limit
+  - Why: `.claude/rules/security.md` allows 50 lines; `check_init_secrets`, `check_snapshot_backup` and `check_exec_lint` of `image/test_cluster.py` are longer (phase 3 security review)
+  - Run: sonnet/low
+  - Agents: test-runner
+  - Acceptance: no function in `image/` or `scripts/` is longer than 50 lines; every assertion of the three functions is still there
+
+- [ ] Phase closure: security and tests
+  - Run: sonnet/medium
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: the gates of the phase 3 closure box, with the previous `chore: close phase` commit as the start
