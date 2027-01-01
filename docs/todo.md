@@ -612,7 +612,7 @@ Rules:
   - Agents: test-runner
   - Acceptance: red first: the frame has no version. No answer or an unexpected one leaves the title as it was; the frame keeps its width, also in the C locale
 
-- [ ] The upgrade check does not print the value of a setting
+- [x] The upgrade check does not print the value of a setting
   - Why: all settings of a database are loaded as one command and the report names its first line, so `ALTER DATABASE shop SET "app.jwt_secret" TO '...'` is printed with its value when any later setting fails. Found by the security review of the box before; older than that box
   - Uses: `take_statement`, `load_globals` of `scripts/update/check-upgrade.sh`; `CLUSTER`, `EXPECTED`, `FIXES` of `scripts/update/test_check_upgrade.py`
   - Produces: the third field of a failed `ALTER ROLE ... SET` or `ALTER DATABASE ... SET` ends before ` TO `
@@ -622,6 +622,27 @@ Rules:
   - Acceptance: `EXPECTED` and `FIXES` expect `ALTER ROLE tuned SET force_parallel_mode` without its value. This changes tests of earlier boxes: ask the user before the commit
   - Acceptance: a setting whose name or role has ` TO ` inside quotes is not cut there
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`
+
+- [ ] The upgrade check does not print a string of any failed statement
+  - Why: the box before cuts only `ALTER ROLE/DATABASE ... SET`. pg_dump writes a trigger with its `WHEN` and arguments on one line, so `... WHEN (pg_is_in_backup()) EXECUTE FUNCTION hook('Bearer ...')` is printed with its token; so is a default of a function argument. Found by the security review of the box before; older than that box
+  - Uses: `without_value`, `take_statement`, `load_globals` of `scripts/update/check-upgrade.sh`; `check_setting_values`, `EXPECTED`, `FIXES`, `check_imitating_error`, `HOSTILE` of `scripts/update/test_check_upgrade.py`
+  - Produces: the third field of a failed statement ends before its first `'` outside a quoted name
+  - Run: sonnet/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: a trigger with a secret argument and a function with a secret default, both refused by 18, print the secret
+  - Acceptance: a `'` inside a quoted name does not cut; a name with a line break, whose quotes cannot be told apart, prints no string either
+  - Acceptance: if a test of an earlier box expects a string, ask the user before the commit
+  - Acceptance: "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` says that planted code can read the settings and connection strings that are stored in the schema of its own database and put them into its error message; today it says that such code reaches no password
+  - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`
+
+- [ ] `check_control_characters` says what it got when the measured time is missing
+  - Why: on 2027-01-01 one of four full runs failed with `'NoneType' object is not subscriptable`: the exit code and the finding were right, but the errors had no line `user N`. Not seen again in 52 runs, 25 of them next to the full suite, so the cause is not known, and the failure does not show the text
+  - Uses: `check_control_characters` of `scripts/update/test_check_upgrade.py`
+  - Produces: an assertion that prints the errors of the script when they have no such line; no expectation changes
+  - Run: sonnet/medium
+  - Agents: test-runner
+  - Acceptance: with a `TIMEFORMAT` without `user` the failure shows the whole errors
+  - Acceptance: if the text then shows a cause in `check-upgrade.sh`, that is fixed too, red first
 
 - [ ] On a terminal the upgrade check is a readable list
   - Why: the user confirmed this layout (the real text is English): one line with mark, database, object and short reason, and below it what to do

@@ -23,6 +23,8 @@ MAX_FILE_MB=50
 MAX_LINE=16000
 # pg_dump's whole statement. The words alone can also be in a string or in a quoted name of another statement.
 OWNER_STATEMENT='^ALTER ([^"'\'']|"([^"]|"")*")* OWNER TO ([a-z_][a-z0-9_$]*|"([^"]|"")*");$'
+# Up to the value, which may be a secret. " TO " can also be in a quoted name.
+SETTING_STATEMENT='^(ALTER (ROLE|DATABASE) ([^"'\'']|"([^"]|"")*")* SET ([^ "'\'']+|"([^"]|"")*")) TO '
 
 # Names and server messages come from outside: a line break or an escape sequence must not reach the terminal.
 clean() {
@@ -324,6 +326,35 @@ start_trial() {
   die "The empty PostgreSQL $TARGET does not start: $(docker logs --tail 5 "$trial" 2>&1)"
 }
 
+without_value() {
+  # Byte by byte: in UTF-8 a name with an invalid byte would not match.
+  local LC_ALL=C
+  if [[ $1 =~ $SETTING_STATEMENT ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  elif [[ $1 =~ ^ALTER\ (ROLE|DATABASE)\  ]]; then
+    # The rest of a name with a line break: its quotes cannot be told apart.
+    printf '%s' "${1%% SET *}"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+# The first line of the statement of $work/globals that ends in line $1. That line itself can be a part of a value.
+global_statement() {
+  LC_ALL=C awk -v last="$1" '
+    !inside && /^(--|\\|$)/ { next }
+    !inside { first = $0; inside = 1 }
+    NR == last { print first; exit }
+    {
+      # Only the open quote goes on to the next line: a value can have millions of lines.
+      line = quote $0
+      gsub(/"[^"]*"|\047[^\047]*\047/, "", line)
+      quote = match(line, /["\047]/) ? substr(line, RSTART, 1) : ""
+      if (quote == "" && line ~ /;$/) inside = 0
+    }
+  ' "$work/globals"
+}
+
 # psql names only the line: the statement itself says which role it is about.
 load_globals() {
   local number reason statement failed=0
@@ -331,7 +362,7 @@ load_globals() {
   while IFS=: read -r number reason; do
     failed=$((failed + 1))
     [ "$globals_shown" = no ] || continue
-    statement=$(sed -n "${number}p" "$work/globals")
+    statement=$(without_value "$(global_statement "$number")")
     finding BLOCKS - "$statement" "$reason" "$(statement_fix "$statement")"
   done < <(sed -nE 's/^psql:<stdin>:([0-9]+): ERROR: +/\1:/p' "$work/errors")
   globals_shown=yes
@@ -367,6 +398,9 @@ take_statement() {
   [[ $wanted = 1 && $line =~ ^(CREATE|ALTER|GRANT|REVOKE|COMMENT|SET|UPDATE|SECURITY|DROP|INSERT)\  ]] || return 0
   # The connection string of a subscription may hold a password.
   line=${line%% CONNECTION *} wanted=0
+  # This can be the rest of a quoted name: which quote opens a string is not known, so the first value ends it.
+  if [ "$commands" -gt 1 ]; then line=${line%% TO \'*} line=${line%% TO E\'*}; fi
+  line=$(without_value "$line")
   # The message and the statement may have a "Command was:" too, and which one is pg_restore's cannot be told:
   # the name then has what follows the first one and what follows the last one.
   if [ -z "$first" ]; then

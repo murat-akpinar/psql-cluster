@@ -137,8 +137,8 @@ REWRITE = ("drop the object, or rewrite it without what 18 refuses "
 SHOWN_ODD = "a=b 'x\"??[31m"
 EXPECTED = {(level, "shop", name) for level, name in IN_SHOP} | {("BLOCKS", "shop", name) for name in UNSEEN} | {
     ("BLOCKS", SHOWN_ODD, "public.odd.f"), ("BLOCKS", SHOWN_ODD, "-"), ("BLOCKS", "closed", "-"),
-    ("BLOCKS", "-", "ALTER ROLE tuned SET force_parallel_mode TO 'on';"),
-    ("BLOCKS", "-", 'ALTER ROLE zoned SET "TimeZone" TO \'US/Eastern\';'),
+    ("BLOCKS", "-", "ALTER ROLE tuned SET force_parallel_mode"),
+    ("BLOCKS", "-", 'ALTER ROLE zoned SET "TimeZone"'),
     ("ACTION", "-", "app"), ("ACTION", "-", "data checksums"), ("ACTION", "-", "WAL segment size"),
 }
 
@@ -464,7 +464,7 @@ def check_imitating_error():
         expect("a follow-on with a 'CONTEXT:' line", after="COMMENT ON TABLE earlier IS E'x\\nCONTEXT: y';", earlier="boom")
         # Both parts together are a whole statement about a role that the old database chose: no command for it.
         code, reasons, errors = tried(**{"\"x';\ny\"": r"x\nCommand was: ALTER ROLE admin SET log_connections TO \'"})
-        forged = reasons.get("ALTER ROLE admin SET log_connections TO ' or CREATE TABLE public.\"x';")
+        forged = reasons.get("ALTER ROLE admin SET log_connections or CREATE TABLE public.\"x';")
         if (code, forged) != (1, f"x: {SETTING}"):
             failures.append(f"a forged statement gets a command: {code} {reasons} {errors[-300:]}")
         # More error lines than pg_restore counts: nothing in this answer can be trusted.
@@ -969,7 +969,7 @@ FIXES = {
     ("BLOCKS", "template0", "-", "accepts connections", "template0 must not: ALTER DATABASE template0 ALLOW_CONNECTIONS false;"),
     ("BLOCKS", "two?lines", "-", "line break in the database name", "rename the database"),
     ("BLOCKS", "shop", "left behind", "prepared transaction", "end it in this database with COMMIT PREPARED or ROLLBACK PREPARED"),
-    ("BLOCKS", "-", "ALTER ROLE tuned SET force_parallel_mode TO 'on';", 'unrecognized configuration parameter "force_parallel_mode"',
+    ("BLOCKS", "-", "ALTER ROLE tuned SET force_parallel_mode", 'unrecognized configuration parameter "force_parallel_mode"',
      SETTING),
     ("BLOCKS", "turkish", "CREATE DATABASE turkish", 'invalid LC_COLLATE locale name: "tr_TR.UTF-8"',
      "add the locale to the target image, or move the data to a database with another one"),
@@ -1321,6 +1321,73 @@ def check_samples():
         samples_upgraded()
     finally:
         samples("--remove", "--yes")
+
+
+# Settings whose value is a secret. The load of a database stops at a later one, which 18 does not know. The roles fail in 18
+# because their setting has the prefix of a loaded extension, and psql names the last line of such a statement.
+SECRET_SETTINGS = r"""
+CREATE ROLE "r TO s";
+CREATE ROLE "it's";
+CREATE ROLE odd;
+CREATE DATABASE shop;
+ALTER DATABASE shop SET "app.jwt_secret" = 'hidden TO hidden';
+ALTER DATABASE shop SET force_parallel_mode = on;
+CREATE DATABASE "b TO c";
+ALTER DATABASE "b TO c" SET "app.jwt_secret" = E'hidden\\ \nhidden';
+ALTER DATABASE "b TO c" SET force_parallel_mode = on;
+CREATE DATABASE other;
+ALTER ROLE "r TO s" IN DATABASE other SET "app.jwt_secret" = 'hidden';
+ALTER ROLE "r TO s" IN DATABASE other SET force_parallel_mode = on;
+ALTER ROLE "r TO s" SET "pg_stat_statements.one" = 'hidden';
+ALTER ROLE "it's" SET "pg_stat_statements.two" = E'hidden\n\n-- hidden;\nALTER ROLE hidden SET hidden TO hidden';
+ALTER ROLE odd SET "pg_stat_statements.three" = 'hidden';
+UPDATE pg_db_role_setting SET setconfig = ARRAY['pg_stat_statements.a TO "b=hidden'] WHERE setrole = 'odd'::regrole;
+CREATE DATABASE ascii ENCODING 'SQL_ASCII' LOCALE 'C' TEMPLATE template0;
+CREATE ROLE bytes;
+CREATE DATABASE forged;
+SELECT format('CREATE ROLE %I', E'x\nCommand was: ALTER ROLE y'),
+  format('ALTER ROLE %I IN DATABASE forged SET force_parallel_mode = on', E'x\nCommand was: ALTER ROLE y'),
+  format('ALTER ROLE %I IN DATABASE forged SET "app.jwt_secret" = %L', E'x\nCommand was: ALTER ROLE y', 'hidden') \gexec
+CREATE DATABASE forged_word;
+SELECT format('CREATE ROLE %I', E'x\nCommand was: GRANT y'),
+  format('ALTER ROLE %I IN DATABASE forged_word SET force_parallel_mode = on', E'x\nCommand was: GRANT y'),
+  format('ALTER ROLE %I IN DATABASE forged_word SET "app.jwt_secret" = %L', E'x\nCommand was: GRANT y', 'hidden') \gexec
+CREATE DATABASE forged_value;
+SELECT format('ALTER ROLE %I IN DATABASE forged_value SET force_parallel_mode = on', E'x\nCommand was: ALTER ROLE y'),
+  format('ALTER ROLE %I IN DATABASE forged_value SET "app.jwt_secret" = %L', E'x\nCommand was: ALTER ROLE y', 'hidden"q SET r TO s') \gexec
+CREATE DATABASE forged_name;
+ALTER DATABASE forged_name SET force_parallel_mode = on;
+UPDATE pg_db_role_setting SET setconfig = setconfig || ARRAY[E'app.x\nCommand was: ALTER ROLE y=hidden']
+WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = 'forged_name');
+CREATE ROLE long;
+SELECT format('ALTER ROLE long SET "app.long" = %L', repeat(E'\n', 300000)) \gexec
+ALTER ROLE long SET force_parallel_mode = on;
+"""
+# A name with a byte that is not UTF-8: pg_dumpall writes it as 0xC0 and a space, and the report drops the 0xC0.
+SECRET_BYTES = r"""SET client_encoding = SQL_ASCII;
+SELECT format('ALTER ROLE bytes SET %I = %L', E'pg_stat_statements.k\xe9', 'hidden') \gexec"""
+
+
+def check_setting_values():
+    with server(OLD, "--data-checksums") as old:
+        old.sql(SECRET_SETTINGS)
+        old.sql(SECRET_BYTES, "ascii")
+        code, shown, errors = old.check()
+        assert "hidden" not in shown + errors, f"the value of a setting is printed: {code} {shown}{errors}"
+        assert (code, sorted(findings(shown))) == (1, sorted([
+            ("BLOCKS", "-", 'ALTER ROLE "r TO s" SET "pg_stat_statements.one"'),
+            ("BLOCKS", "-", 'ALTER ROLE "it\'s" SET "pg_stat_statements.two"'),
+            ("BLOCKS", "-", 'ALTER ROLE odd SET "pg_stat_statements.a TO ""b"'),
+            ("BLOCKS", "-", 'ALTER ROLE bytes SET "pg_stat_statements.k "'),
+            ("BLOCKS", "-", "ALTER ROLE long SET force_parallel_mode"),
+            ("BLOCKS", "forged", 'ALTER ROLE "x or ALTER ROLE y" IN DATABASE forged'),
+            ("BLOCKS", "forged_word", 'ALTER ROLE "x or GRANT y" IN DATABASE forged_word SET "app.jwt_secret"'),
+            ("BLOCKS", "forged_value", 'ALTER ROLE "x or ALTER ROLE y" IN DATABASE forged_value'),
+            ("BLOCKS", "forged_name", 'ALTER DATABASE forged_name SET force_parallel_mode or ALTER ROLE y"'),
+            ("BLOCKS", "shop", 'ALTER DATABASE shop SET "app.jwt_secret"'),
+            ("BLOCKS", "b TO c", 'ALTER DATABASE "b TO c" SET "app.jwt_secret"'),
+            ("BLOCKS", "other", 'ALTER ROLE "r TO s" IN DATABASE other SET "app.jwt_secret"'),
+        ])), f"{code} {shown}{errors}"
 
 
 def check_other_version():

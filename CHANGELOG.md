@@ -16,6 +16,7 @@
 ### Fixes
 
 - Wait until every replica has the new database in the access test
+- Keep the value of a setting out of the upgrade check's report
 
 ## 1.0.0 — 2027-01-01
 
