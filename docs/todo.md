@@ -493,6 +493,22 @@ Rules:
   - Acceptance: the password step carries the marker `app-passwords`, listed in `docs/MAP.md`. The main menu still fits 24 lines and 80 columns
   - Acceptance: `README.md`, `README_TR.md` and "Bağlanmak" of `docs/OPERASYON.md` name the choice, and their `\password` commands get the quotes
 
+- [ ] The menu upgrades five filled sample databases from 14 to 18, to look at
+  - Why: `test-upgrade.sh` uses data it plants itself and removes everything at the end; the user wants to see real databases after each version. The user asked for this as the last work of the phase
+  - Uses: `scripts/update/test-upgrade.sh` (its steps, images and comparison), `scripts/update/check-upgrade.sh`, `choice`, `run`, `confirm`, `cleaned`, `menu()`; decision 007 (only in throwaway containers)
+  - Produces: a menu choice under "MAJOR UPGRADE" that runs the upgrade with sample data and keeps the result, and one that removes it
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: the choice is unknown in the menu test
+  - Acceptance: five different filled databases are loaded into PostgreSQL 14. Public samples (candidates: Pagila, Chinook, Northwind; confirm source, licence and that they load into 14) come from a fixed version and are checked against a SHA-256 in the repo; a wrong sum stops before anything is loaded. What cannot be found is generated. No dump is committed
+  - Acceptance: a dump is code from outside: it is loaded in a container without a published port, without a mount of the project and without a secret of `.env`; the network is only used for the download
+  - Acceptance: after 14 → 16 and again after 16 → 18 the screen shows one line per database with its version, tables, rows and `✓`/`✗`. Checked each time: every table has the same rows and content as in 14, `pg_amcheck` is clean, every index is valid, sequences go on, extensions, views and functions work, and a write succeeds
+  - Acceptance: a test changes one row between two versions, and that database is `✗` with a non-zero exit code
+  - Acceptance: a blocker that `check-upgrade.sh` reports is shown with its database; the upgrade does not go on over it
+  - Acceptance: at the end the server of 18 keeps running, and the menu prints the command that opens `psql` in it. The choice that removes it asks first and deletes only what carries the label of this run; a second start while one is there refuses
+  - Acceptance: the running cluster, its volumes and its images are not touched: its containers are the same before and after
+  - Acceptance: `README.md`, `README_TR.md` and the upgrade section of `docs/OPERASYON.md` name both choices; a deletion marker goes to `docs/MAP.md`
+
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high

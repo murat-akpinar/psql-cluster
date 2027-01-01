@@ -16,6 +16,7 @@
 - Mark the block that removes old backups
 - Mark the remaining blocks and record the limits' exceptions
 - Plan the health, backup and handover menus
+- Plan the upgrade of five sample databases
 
 ### Features
 
