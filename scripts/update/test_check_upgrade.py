@@ -1020,8 +1020,8 @@ def samples_left():
     return docker("ps", "-aq", "--filter", SAMPLE_LABEL).split() + docker("images", "-q", "--filter", SAMPLE_LABEL).split()
 
 
-def samples(*arguments, script=SAMPLES, **env):
-    run = subprocess.run([script, *arguments], env={**os.environ, **env}, capture_output=True, text=True, timeout=HANG_SECONDS)
+def samples(*arguments, script=SAMPLES, answer="", **env):
+    run = subprocess.run([script, *arguments], env={**os.environ, **env}, input=answer, capture_output=True, text=True, timeout=HANG_SECONDS)
     return run.returncode, run.stdout + run.stderr
 
 
@@ -1064,19 +1064,23 @@ def samples_without_vector():
 
 def samples_removed():
     """Only what has the label goes: a container with nearly the same name stays."""
+    before = samples_left()
+    for answer in ("", "n\n", "yes\n"):
+        code, shown = samples("--remove", answer=answer)
+        assert code == 1 and samples_left() == before and "Nothing was deleted" in shown, f"{answer!r} removed the samples: {code} {shown}"
     other = f"sample-upgrade-{secrets.token_hex(4)}"
     docker("create", "--name", other, "--label", "psql-cluster.sample=1", NEW)
     try:
-        code, shown = samples("--remove")
+        code, shown = samples("--remove", answer="y\n")
         assert code == 0 and not samples_left(), f"--remove: {code} {shown}"
         assert docker("ps", "-aq", "--filter", f"name=^{other}$"), "--remove deletes the container of somebody else"
-        assert samples("--remove")[0] == 0, "a second --remove fails"
+        assert samples("--remove", "--yes")[0] == 0, "a second --remove fails"
     finally:
         docker("rm", "-fv", other)
 
 
 def samples_without_docker():
-    code, shown = samples("--remove", DOCKER_CONTEXT="default", DOCKER_HOST="unix:///nonexistent")
+    code, shown = samples("--remove", "--yes", DOCKER_CONTEXT="default", DOCKER_HOST="unix:///nonexistent")
     assert code and "No sample databases" not in shown, f"--remove claims success without Docker: {code} {shown}"
 
 
@@ -1172,7 +1176,7 @@ def check_samples():
         samples_removed()
         samples_upgraded()
     finally:
-        samples("--remove")
+        samples("--remove", "--yes")
 
 
 def check_other_version():

@@ -654,7 +654,7 @@ docker exec -it sample-upgrade psql pagila      # ya da chinook, northwind, sear
 Her sürümden sonra veritabanı başına bir satır yazar: sürüm, tablo ve satır sayısı, eklentiler, `✓` ya da `✗`. `✓` şu demektir: her tablonun satırları ve içeriği, view'ların satır sayısı, fonksiyon ve arama sonuçları 14'tekiyle aynı; `pg_amcheck` temiz, index'ler geçerli, sequence'lar kaldığı yerden sürüyor, eklentiler yeni sunucunun sürümünde, yazma çalışıyor.
 
 - **Engel ya da fark çıkarsa** orada durur, nedenini yazar ve `1` döner; o sürümün sunucusu bakman için açık kalır. Başka bir hatada ve Ctrl-C'de her şeyi siler.
-- **Silmek:** `12`, menüsüz `scripts/update/sample-upgrade.sh --remove`. Yalnızca `psql-cluster.sample-upgrade` etiketini taşıyan konteyneri ve imajı siler. Silmeden ikinci kez başlamaz. Docker ya da makine yeniden başlarsa içindeki sunucu kendiliğinden açılmaz; sil, yeniden çalıştır.
+- **Silmek:** `12`, menüsüz `scripts/update/sample-upgrade.sh --remove`. Önce sorar; `--yes` soruyu atlar. Yalnızca `psql-cluster.sample-upgrade` etiketini taşıyan konteyneri ve imajı siler. Silmeden ikinci kez başlamaz. Docker ya da makine yeniden başlarsa içindeki sunucu kendiliğinden açılmaz; sil, yeniden çalıştır.
 - **Yalıtım:** dump dışarıdan gelen koddur. Ağı, açık portu, proje klasörü ve `.env` sırları olmayan bir konteynerde yüklenir. Ağ yalnızca imaj derlenirken kullanılır (örnekler, PGDG arşivinden pgvector); inen dosyanın SHA-256'sı betiktekiyle aynı değilse hiçbir şey yüklenmez.
 - **pgvector'süz bir hedef** (`scripts/update/sample-upgrade.sh postgres:18.7-trixie`), eksik eklentinin yükseltmeyi nasıl durdurduğunu gösterir: eklentiyi ve veritabanını yazar, 14 açık kalır.
 

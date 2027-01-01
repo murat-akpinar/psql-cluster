@@ -917,7 +917,7 @@ MENU = {"2": "check-access.sh", "3": "update-node.sh", "4": "init-secrets.sh", "
         "6": "update/test-upgrade.sh", "7": "init-secrets.sh lab/common.env", "8": "check-failover.sh",
         "9": "update-node.sh --handover-only", "11": "update/sample-upgrade.sh", "12": "update/sample-upgrade.sh --remove"}
 # These write at once and ask nothing themselves.
-MENU_ASKS = ("2", "4", "7", "12")
+MENU_ASKS = ("2", "4", "7")
 
 
 # What patronictl 4.1.6 prints with -f tsv.

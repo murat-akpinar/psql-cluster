@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Upgrades five filled sample databases from PostgreSQL 14 over 16 to 18 and leaves the server running, to look at.
 #   scripts/update/sample-upgrade.sh [target image]
-#   scripts/update/sample-upgrade.sh --remove
+#   scripts/update/sample-upgrade.sh --remove [--yes]
 # Everything is in one container without a network and an image of its own. Sources and licences: docs/OPERASYON.md
 # Returns 0 if every database is the same in 18 as in 14. After a blocker or a difference it stops there and returns 1;
 # the server of that version keeps running. Any other failure removes everything.
 set -euo pipefail
 # shellcheck source=scripts/update/steps.sh
 . "$(dirname "$0")/steps.sh"
+# shellcheck source=scripts/drop-typed.sh
+. "$(dirname "$0")/../drop-typed.sh"
 
 LABEL=psql-cluster.sample-upgrade
 bench="sample-upgrade"
@@ -334,6 +336,14 @@ main() {
 }
 
 if [ "${1:-}" = --remove ]; then
+  answer=""
+  if [ "${2:-}" = --yes ]; then
+    answer=y
+  else
+    drop_typed
+    read -r -p "Delete the container and the image of the sample databases, with everything that was changed in them? [y/N] " answer || true
+  fi
+  [ "$answer" = y ] || { echo "Nothing was deleted."; exit 1; }
   remove_samples "$LABEL"
   echo "No sample databases are left."
   exit

@@ -72,6 +72,7 @@
 - Keep the heartbeat address of the snapshots out of the process list
 - Do not take an answer typed before the question
 - Stop when the primary comes back to this node during a handover
+- Ask before the sample databases are deleted without the menu
 
 ### Maintenance
 

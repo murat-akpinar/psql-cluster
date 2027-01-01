@@ -689,10 +689,7 @@ while true; do
     9) run cleaned scripts/update-node.sh --handover-only ;;
     10) create_app ;;
     11) run scripts/update/sample-upgrade.sh ;;
-    12)
-      if confirm "Delete the container and the image of the sample databases?"; then
-        run scripts/update/sample-upgrade.sh --remove
-      fi ;;
+    12) run scripts/update/sample-upgrade.sh --remove ;;
     e | h)
       clear_screen
       if [ "$choice" = e ]; then extension_menu; else health_menu; fi
