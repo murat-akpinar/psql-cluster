@@ -314,7 +314,7 @@ Rules:
   - Agents: test-runner → security-reviewer
   - Acceptance: a partition key whose function runs `RAISE EXCEPTION '%', E'\nx'` on 18 is a BLOCKS finding and the exit code is 1. Today the answer is `0 BLOCKS, 0 ACTION` and 0 (tried 2027-01-01; with `'x'` it is found): `try_schema` takes an empty `reason` for "no error seen" but counts it, so the load also looks understood to the end
 
-- [ ] check-upgrade.sh does not lose a blocker whose error message imitates what the script passes over
+- [x] check-upgrade.sh does not lose a blocker whose error message imitates what the script passes over
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer
   - Acceptance: a partition key whose function raises on 18 is a BLOCKS finding and the exit code is 1 for both messages: `could not access file "x"`, and `x does not exist` followed by a line `Command was: ALTER TABLE x OWNER TO y`. Today each answers `0 BLOCKS, 0 ACTION` and 0 (tried 2027-01-01): `failed_statement` drops the first as a missing library and takes the second for a statement that only follows from an earlier one. A line of a message that starts with `ALTER`, `CREATE` and the like is taken for the statement, with or without `Command was:` (code review, 2027-01-01). The loop that reads the messages is split out of `try_schema`, which is over the complexity limit (security review)

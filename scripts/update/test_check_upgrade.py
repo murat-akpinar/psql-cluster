@@ -337,6 +337,116 @@ def check_silent_error():
         assert (code, reasons) == (1, expected), f"{code} {shown}{errors}"
 
 
+# Messages that imitate what the script passes over, or the lines of pg_restore around them. The text is the old database's choice.
+IMITATIONS = {
+    "a missing library": r'could not access file "x"',
+    "a follow-on with its statement": r"x does not exist\nCommand was: ALTER TABLE x OWNER TO y",
+    "a follow-on without 'Command was:'": r"x does not exist\nALTER TABLE x OWNER TO y",
+}
+# The function holds the message, so that the statement that fails does not.
+RAISES = """
+CREATE OR REPLACE FUNCTION {name}() RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN
+  IF current_setting('server_version_num')::int >= 180000 THEN RAISE EXCEPTION '%', E'{message}'; END IF;
+  RETURN 1;
+END $f$;
+CREATE TABLE {table} (a int) PARTITION BY RANGE ((a + public.{name}()));
+"""
+# The words of a real follow-on of another table: pg_dump loads "earlier" first, and its owner then misses it.
+EARLIER = 'relation "public.earlier" does not exist'
+# A statement with lines of its own that look like what pg_restore prints.
+IN_STATEMENTS = r"""
+CREATE FUNCTION quoted() RETURNS int LANGUAGE sql SET force_parallel_mode = on AS E'SELECT 1 /*\nCommand was: ALTER TABLE x OWNER TO y\n*/';
+"""
+FORGED_COUNT = (r"x does not exist\npg_restore: error: could not execute query: ERROR:  y does not exist"
+                r"\nCommand was: ALTER TABLE x OWNER TO y\npg_restore: warning: errors ignored on restore: 2")
+
+
+def check_imitating_error():
+    failures = []
+    with server(OLD, "--data-checksums") as old:
+        def tried(after="", **messages):
+            old.sql("".join(RAISES.format(name=f"raise_{table}", table=table, message=message) for table, message in messages.items()) + after)
+            code, shown, errors = old.check()
+            old.sql(f"DROP TABLE {', '.join(messages)}")
+            return code, {line.split("\t")[2]: line.split("\t")[3] for line in shown.splitlines() if line.startswith("BLOCKS\t")}, errors
+
+        def expect(case, after="", names=(), **messages):
+            code, reasons, errors = tried(after, **messages)
+            expected = {dict(names).get(table, f"CREATE TABLE public.{table} ("):
+                        message.partition(r"\n")[0] + "; pg_upgrade --check does not see it" for table, message in messages.items()}
+            if (code, reasons) != (1, expected):
+                failures.append(f"{case}: {code} {reasons} {errors[-300:]}")
+
+        for case, message in IMITATIONS.items():
+            # Which of two "Command was:" lines is pg_restore's cannot be told: the finding names what follows both.
+            two = {"trap": "ALTER TABLE x OWNER TO y or CREATE TABLE public.trap ("} if "Command was:" in message else {}
+            expect(case, names=two, trap=message)
+        expect("the words of a real follow-on", earlier="boom", later=EARLIER)
+        old.sql(IN_STATEMENTS)
+        code, shown, errors = old.check()
+        found = [line.split("\t")[2] for line in shown.splitlines() if line.startswith("BLOCKS\t")]
+        if (code, found) != (1, ["CREATE FUNCTION public.quoted() RETURNS integer or ALTER TABLE x OWNER TO y"]):
+            failures.append(f"a statement with a 'Command was:' line: {code} {found} {errors[-300:]}")
+        old.sql("DROP FUNCTION quoted()")
+        expect("a follow-on with a 'CONTEXT:' line", after="COMMENT ON TABLE earlier IS E'x\\nCONTEXT: y';", earlier="boom")
+        # More error lines than pg_restore counts: nothing in this answer can be trusted.
+        code, _, errors = tried(trap=FORGED_COUNT)
+        if code != 2 or "NOT CHECKED: database postgres" not in errors:
+            failures.append(f"a forged error and count: {code} {errors[-300:]}")
+    assert not failures, "\n".join(failures)
+
+
+# Statements that hold the words of pg_dump's "ALTER ... OWNER TO": in a string, also one that ends the line like it, and in a name.
+OWNER_WORDS = """
+CREATE VIEW in_string AS SELECT 'x'::text AS a;
+ALTER VIEW in_string ALTER a SET DEFAULT ' OWNER TO ' || pg_is_in_backup();
+CREATE VIEW in_line AS SELECT 'x'::text AS a;
+ALTER VIEW in_line ALTER a SET DEFAULT ' OWNER TO x;
+' || pg_is_in_backup();
+CREATE VIEW in_name AS SELECT 'x'::text AS "a OWNER TO b;
+c";
+ALTER VIEW in_name ALTER "a OWNER TO b;
+c" SET DEFAULT pg_is_in_backup()::text;
+"""
+# Lines that look like errors, in one error message; then the connection is gone, and the errors that follow are not "ERROR:".
+LOST_CONNECTION = r"""
+CREATE FUNCTION forge() RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN
+  IF current_setting('server_version_num')::int >= 180000 THEN
+    RAISE EXCEPTION '%', 'x' || repeat(E'\npg_restore: error: could not execute query: ERROR:  y\nCommand was: ALTER TABLE y OWNER TO z;', COUNT);
+  END IF;
+  RETURN 1;
+END $f$;
+CREATE FUNCTION leave() RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN
+  IF current_setting('server_version_num')::int >= 180000 THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF;
+  RETURN 1;
+END $f$;
+CREATE TABLE a_forging (a int) PARTITION BY RANGE ((a + public.forge()));
+CREATE TABLE b_leaving (a int) PARTITION BY RANGE ((a + public.leave()));
+CREATE VIEW monitor AS SELECT pg_is_in_backup();
+"""
+
+
+def check_imitating_statement():
+    with server(OLD, "--data-checksums") as old:
+        old.sql(OWNER_WORDS)
+        code, shown, errors = old.check()
+        found = sorted(line.split("\t")[2].split()[3] for line in shown.splitlines() if line.startswith("BLOCKS\t"))
+        assert (code, found) == (1, ["public.in_line", "public.in_name", "public.in_string"]), f"{code} {shown}{errors}"
+
+
+def check_lost_connection():
+    with server(OLD, "--data-checksums") as old:
+        for count in range(1, 9):
+            old.sql(f"CREATE DATABASE lost{count}")
+            old.sql(LOST_CONNECTION.replace("COUNT", str(count)), f"lost{count}")
+        code, shown, errors = old.check()
+        trusted = [count for count in range(1, 9) if f"NOT CHECKED: database lost{count}:" not in errors]
+        assert code == 2 and not trusted, f"forged lines make up for errors that were not read: {code} {trusted} {shown}"
+
+
 def check_many_lines():
     """Reading the messages counts toward the time limit too: bash needs a minute for a million empty lines."""
     with server(OLD, "--data-checksums") as old:

@@ -20,6 +20,8 @@ TRIAL_SECONDS=${TRIAL_SECONDS:-900}
 MAX_FILE_MB=50
 # For one line of it: longer than what is looked for below.
 MAX_LINE=16000
+# pg_dump's whole statement. The words alone can also be in a string or in a quoted name of another statement.
+OWNER_STATEMENT='^ALTER ([^"'\'']|"([^"]|"")*")* OWNER TO ([a-z_][a-z0-9_$]*|"([^"]|"")*");$'
 
 # Names and server messages come from outside: a line break or an escape sequence must not reach the terminal.
 clean() {
@@ -293,27 +295,76 @@ load_globals() {
   [ "$(grep -c 'ERROR: ' "$work/errors")" = "$failed" ]
 }
 
-# One failed statement of the trial load. A missing library is a finding of the rules already.
+# One failed statement of the trial load. A message is the choice of code in the old database and can hold any words.
+# Such code can add lines to what pg_restore prints but not take one away, and an error that it raises has a "CONTEXT:".
+# So only an error with no such line and one "Command was:" ($4 is then 1:0) may be passed over.
 failed_statement() {
   local database=$1 reason=$2 statement=$3
-  [[ $reason != 'could not access file "'* ]] || return 0
-  # pg_dump sets the owner right after it creates the object, so an object that is missing here has failed before.
-  # What fails later with the same words only follows from that.
-  if [[ $statement == ALTER*' OWNER TO '* && $reason != 'role "'* && $reason == *' does not exist' ]]; then
-    followed+=("$reason")
-    return 0
+  if [ "$4" = 1:0 ]; then
+    # A missing library is a finding of the rules already.
+    [[ $reason != 'could not access file "'* ]] || return 0
+    # pg_dump sets the owner right after it creates the object, so an object that is missing here has failed before.
+    # What fails later with the same words only follows from that.
+    if [[ $statement =~ $OWNER_STATEMENT && $reason != 'role "'* && $reason == *' does not exist' ]]; then
+      followed+=("$reason")
+      return 0
+    fi
+    local known
+    for known in "${followed[@]}"; do
+      if [ "$known" = "$reason" ]; then return 0; fi
+    done
   fi
-  local known
-  for known in "${followed[@]}"; do
-    if [ "$known" = "$reason" ]; then return 0; fi
-  done
+  finding BLOCKS "$database" "$statement" "$reason; pg_upgrade --check does not see it"
+}
+
+# Sets the name of the finding from a line of the caller's error, if it is the one that names the statement.
+take_statement() {
+  local line=$1
+  [[ $wanted = 1 && $line =~ ^(CREATE|ALTER|GRANT|REVOKE|COMMENT|SET|UPDATE|SECURITY|DROP|INSERT)\  ]] || return 0
   # The connection string of a subscription may hold a password.
-  finding BLOCKS "$database" "${statement%% CONNECTION *}" "$reason; pg_upgrade --check does not see it"
+  line=${line%% CONNECTION *} wanted=0
+  # The message and the statement may have a "Command was:" too, and which one is pg_restore's cannot be told:
+  # the name then has what follows the first one and what follows the last one.
+  if [ -z "$first" ]; then
+    first=$line statement=$line
+  elif [ "$line" != "$first" ]; then
+    statement="${first:0:MAX_LENGTH/3} or ${line:0:MAX_LENGTH/3}"
+  fi
+}
+
+# "ERROR: reason" and what else the server says, then "Command was:" with the statement, which may start with lines that
+# only set OIDs. Counts into failed of the caller; returns 1 when the time is up.
+read_errors() {
+  local database=$1 line message reason='' statement='' first='' wanted=0 commands=0 context=0 late=0 end
+  local -a followed=()
+  end=$((SECONDS + TRIAL_SECONDS))
+  while IFS= read -r line; do
+    if [ "$SECONDS" -ge "$end" ]; then late=1; break; fi
+    line=${line:0:MAX_LINE}
+    if [[ $line =~ ^pg_restore:\ error:\ could\ not\ execute\ query:\ ERROR:\ +(.*)$ ]]; then
+      # Before failed_statement, which matches too.
+      message=${BASH_REMATCH[1]}
+      if [ -n "$reason" ]; then failed_statement "$database" "$reason" "$statement" "$commands:$context"; fi
+      # Never empty: an empty reason means that no statement has failed, and this one is counted.
+      reason=${message:-its error message has no text on the first line}
+      failed=$((failed + 1))
+      statement='' first='' wanted=0 commands=0 context=0
+      continue
+    fi
+    # The server's comes before the statement, whose own text may have such a line.
+    [[ $commands != 0 || $line != CONTEXT:* ]] || context=1
+    if [[ $line == 'Command was: '* ]]; then
+      commands=$((commands + 1)) wanted=1 line=${line#Command was: }
+    fi
+    take_statement "$line"
+  done < "$work/restore"
+  if [ -n "$reason" ]; then failed_statement "$database" "$reason" "$statement" "$commands:$context"; fi
+  return "$late"
 }
 
 try_schema() {
-  local database=$1 line reason='' failed=0 ignored into=template1 end
-  local -a options=(--create) followed=() status
+  local database=$1 failed=0 ignored into=template1
+  local -a options=(--create) status
   # --clean drops the database, so the load cannot start in it.
   case "$database" in
     template1) options+=(--clean --if-exists) into=postgres ;;
@@ -326,25 +377,12 @@ try_schema() {
   [ "${status[0]}" = 0 ] || return 1
   # Names of an SQL_ASCII database can be in any encoding.
   iconv -c -f UTF-8 -t UTF-8 "$work/output" > "$work/restore" || true
-  # "ERROR: reason", then "Command was:" with the statement, which may start with lines that only set OIDs.
-  end=$((SECONDS + TRIAL_SECONDS))
-  while IFS= read -r line; do
-    if [ "$SECONDS" -ge "$end" ]; then status[1]=124; break; fi
-    line=${line:0:MAX_LINE}
-    if [[ $line =~ ^pg_restore:\ error:\ could\ not\ execute\ query:\ ERROR:\ +(.*)$ ]]; then
-      if [ -n "$reason" ]; then failed_statement "$database" "$reason" ""; fi
-      # Never empty: an empty reason means that no statement has failed, and this one is counted.
-      reason=${BASH_REMATCH[1]:-its error message has no text on the first line}
-      failed=$((failed + 1))
-    elif [[ -n $reason && ${line#Command was: } =~ ^(CREATE|ALTER|GRANT|REVOKE|COMMENT|SET|UPDATE|SECURITY|DROP|INSERT)\  ]]; then
-      failed_statement "$database" "$reason" "${line#Command was: }"
-      reason=""
-    fi
-  done < "$work/restore"
-  if [ -n "$reason" ]; then failed_statement "$database" "$reason" ""; fi
+  read_errors "$database" || status[1]=124
   ignored=$(sed -nE 's/^pg_restore: warning: errors ignored on restore: ([0-9]+)$/\1/p' "$work/restore")
   # Anything but a load that ran to its end with every error understood: killed, out of memory, no such database.
-  if ! { [ "${status[1]}" = 0 ] && [ "$failed" = 0 ]; } && ! { [ "${status[1]}" = 1 ] && [ "$failed" -gt 0 ] && [ "$ignored" = "$failed" ]; }; then
+  # Every error line counts: text can only add some, so an equal number means that none of them is forged.
+  if ! { [ "${status[1]}" = 0 ] && [ "$failed" = 0 ]; } && ! { [ "${status[1]}" = 1 ] && [ "$failed" -gt 0 ] && [ "$ignored" = "$failed" ] &&
+    [ "$(grep -c '^pg_restore: error: ' "$work/restore")" = "$failed" ]; }; then
     # Not the other lines: they are statements and may hold a password.
     { echo "its schema was not tried to the end (status ${status[1]}, 124: longer than $TRIAL_SECONDS s; at most $MAX_FILE_MB MB of messages are read):"
       grep '^pg_restore: ' "$work/restore" | tail -n 3 || true
