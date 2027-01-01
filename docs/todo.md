@@ -379,3 +379,22 @@ Rules:
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: the gates of the phase 3 closure box, with the previous `chore: close phase` commit as the start; `image/` is `docker/` in its commands
+
+## Phase 5: A better menu
+
+- [x] The menu shows the state of the cluster and keeps each result on the screen
+  - Why: the user wants to see at a glance whether the cluster is healthy and which node is the primary, and to read a result before the menu returns
+  - Uses: `scripts/cluster.sh`, `cluster.py healthy`, `patronictl list main -f tsv`, `menu()` and `check_menu()` of `docker/test_cluster.py`, `README.md`, `README_TR.md`
+  - Produces: in `scripts/cluster.sh`: `frame`, `plain NAME`, `heading TITLE [NOTE]`, `choice KEY LABEL NOTE [COLOR]`, `run COMMAND...`, `confirm QUESTION`, `pause`, `terminal` (yes/no); in `docker/test_cluster.py`: `menu(typed, ...)`, where a list of `(text to wait for, answer)` runs it on a terminal, and `in_terminal(command, typed, env)`
+  - Run: sonnet/medium
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: `check_menu_frame` and `check_menu_terminal` fail on the old menu because the frame and the pause are missing
+  - Acceptance: the frame has a green dot only when `cluster.py healthy` exits 0; otherwise red with `not healthy`, or `not reachable` when the `db` container gives no answer. Every choice still works then
+  - Acceptance: the menu appears within 10 seconds when the query hangs, and no process of the query is left in the container: the limit is inside the container too
+  - Acceptance: a node name with an escape sequence is shown as `unknown`; every line of the frame has the same width and fits 80 columns
+  - Acceptance: choices 1 to 8 keep number, action and questions: what `check_menu` expects is unchanged, the query of the frame is only kept out of its `calls`. Choice 8 is red with a warning
+  - Acceptance: on a terminal `✓ Done.` (green), `✗ Failed: exit code N.` (red), `Nothing was done.` and an unknown choice stay until Enter; then the screen is cleared
+  - Acceptance: without a terminal there is no colour, no clearing and no wait; a redirected stdout or stderr gets no colour code, and `NO_COLOR` is honoured. `q` and the end of the input leave with 0, the latter also at the Enter question
+  - Acceptance: Enter pressed while a script runs does not clear its result; Ctrl-C leaves while choice 1 waits for a slow cluster
+  - Acceptance: a terminal under 40 lines hides the logo, so that the frame and the choices fit 24 lines
+  - Acceptance: the menu row of `README.md` and `README_TR.md` names the status line

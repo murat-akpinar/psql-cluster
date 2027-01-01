@@ -3,21 +3,26 @@ import base64
 import contextlib
 import copy
 import errno
+import fcntl
 import hashlib
 import hmac
 import io
 import json
 import os
 import pathlib
+import pty
 import re
+import select
 import shutil
 import signal
 import socket
 import ssl
 import string
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import urllib.error
@@ -868,7 +873,54 @@ MENU = {"2": "check-access.sh", "3": "update-node.sh", "4": "init-secrets.sh", "
 MENU_ASKS = ("2", "4", "7")
 
 
-def menu(typed, exit_code=0, env_file=True):
+# What patronictl 4.1.6 prints with -f tsv.
+MENU_MEMBERS = """Cluster\tMember\tHost\tRole\tState\tTL
+main\tnode1\t127.0.0.11\tSync Standby\tstreaming\t38
+main\tnode2\t127.0.0.12\tReplica\tstreaming\t38
+main\tnode3\t127.0.0.13\tLeader\trunning\t38
+"""
+# The question of the status frame is answered here and kept out of the calls.
+MENU_DOCKER = """#!/bin/sh
+cat > /dev/null
+case "$*" in *NODE_NAME*) printf '%s' "$FRAME"; exit "$FRAME_CODE" ;; esac
+echo "docker $*" >> "$CALLS"
+printf '%s' "$STATUS"
+sleep "${SLOW:-0}"
+exit "$EXIT_CODE"
+"""
+
+
+def in_terminal(command, typed, env):
+    """Exit code and output of a command on a terminal of 24 lines. Each (text, answer) waits for the text first."""
+    child, terminal = pty.fork()
+    if child == 0:
+        os.chdir("/")
+        # A job in the background starts with Ctrl-C ignored, and would hand that on.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        os.execve(command, [command], env)
+    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    shown = ""
+    seen = 0
+    try:
+        for text, answer in [*typed, (None, "")]:
+            while text is None or text not in shown[seen:]:
+                if not select.select([terminal], [], [], 10)[0]:
+                    os.kill(child, signal.SIGKILL)
+                    raise AssertionError(f"no {text!r} within 10 seconds: {shown[seen:]!r}")
+                try:
+                    shown += os.read(terminal, 65536).decode(errors="replace")
+                except OSError:
+                    assert text is None, f"the menu ended before {text!r}: {shown[seen:]!r}"
+                    break
+            seen = len(shown)
+            os.write(terminal, answer.encode()) if answer else None
+    finally:
+        os.close(terminal)
+        status = os.waitpid(child, 0)[1]
+    return os.waitstatus_to_exitcode(status), shown
+
+
+def menu(typed, exit_code=0, env_file=True, frame="node1\n" + MENU_MEMBERS, frame_code=0, **more):
     """Exit code, output and calls of cluster.sh, started in another directory, with scripts that only ask and report."""
     source = pathlib.Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory() as temp:
@@ -881,9 +933,13 @@ def menu(typed, exit_code=0, env_file=True):
         calls.touch()
         for name in {call.split()[0] for call in MENU.values()}:
             executable(root / "scripts" / name, f'#!/bin/bash\nread -r answer\necho "{name}${{*:+ $*}} [$answer]" >> {calls}\nexit {exit_code}\n')
-        executable(root / "docker", f'#!/bin/sh\ncat > /dev/null\necho "docker $*" >> {calls}\nexit {exit_code}\n')
+        executable(root / "docker", MENU_DOCKER)
+        env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TERM": "xterm-256color", "CALLS": str(calls),
+               "EXIT_CODE": str(exit_code), "STATUS": "", "FRAME": frame, "FRAME_CODE": str(frame_code), **more}
+        if not isinstance(typed, str):
+            return *in_terminal(str(root / "scripts/cluster.sh"), typed, env), calls.read_text().splitlines()
         run = subprocess.run([root / "scripts/cluster.sh"], cwd="/", input=typed, text=True, capture_output=True, timeout=30,
-                             env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TERM": "xterm-256color"})
+                             env=env)
         return run.returncode, run.stdout + run.stderr, calls.read_text().splitlines()
 
 
@@ -906,6 +962,45 @@ def check_menu():
         assert (code, calls) == (0, []), f"{typed!r} ran {calls} or did not leave cleanly ({code}): {shown}"
     code, shown, calls = menu("3\nn\n1\nq\n", exit_code=7)
     assert code == 0 and "exit code 7" in shown and len(calls) == 3, f"a failure is hidden or ended the menu: {calls} {shown}"
+
+
+def check_menu_frame():
+    border = "─" * 41
+    for frame, code, expected in (
+            ("node1\n" + MENU_MEMBERS, 0, "│  ● healthy        primary node3    this node: node1    │"),
+            ("node1\n" + MENU_MEMBERS, 1, "│  ● not healthy    primary node3    this node: node1    │"),
+            ("node1\n" + MENU_MEMBERS.replace("Leader", "Replica"), 1, "│  ● not healthy    primary unknown  this node: node1    │"),
+            ("node1\n", 124, "│  ● not healthy    primary unknown  this node: node1    │"),
+            ("", 1, "│  ● not reachable                                       │"),
+            ("no\x1b[2Jde\n" + MENU_MEMBERS.replace("node3", "a\x1b[31m"), 0, "│  ● healthy        primary unknown  this node: unknown  │")):
+        status, shown, _ = menu("q\n", frame=frame, frame_code=code)
+        assert status == 0 and f"╭─ psql-cluster {border}╮\n{expected}\n" in shown, f"{frame!r}, {code}: {shown}"
+        assert "\x1b" not in shown, f"an escape sequence of the cluster reached the screen: {shown!r}"
+    _, shown, _ = menu("1\nq\n", STATUS="| no\x1b[2J\x9bde1 |\n")
+    assert "| no[2Jde1 |\n" in shown and "\x1b" not in shown, f"the status lets an escape sequence through: {shown!r}"
+    _, shown, _ = menu("1\nq\n", STATUS="x" * 100_000)
+    assert 0 < shown.count("x" * 100) < 500 and "Failed" in shown, f"an endless status is not cut: {len(shown)} characters"
+
+
+def check_menu_terminal():
+    clear = "\x1b[H\x1b[2J"
+    code, shown, calls = menu([("Choice", "3\n"), ("", "y\n"), ("Enter", "\n"), ("Choice", "q\n")])
+    assert code == 0 and calls == ["update-node.sh [y]"], f"{code} {calls} {shown!r}"
+    assert "\x1b[32m✓ Done" in shown and shown.index("✓ Done") < shown.index(clear), f"the result was cleared unseen: {shown!r}"
+    assert "\x1b[32m●" in shown, f"no green dot: {shown!r}"
+    # On 24 lines the logo would push the frame off the screen.
+    screen = shown.split(clear)[-1]
+    assert "██" not in screen and screen.count("\n") <= 24, f"{screen.count(chr(10))} lines do not fit: {screen}"
+    code, shown, _ = menu([("Choice", "1\n"), ("Enter", "\n"), ("Choice", "q\n")], exit_code=7, frame_code=1)
+    assert code == 0 and "\x1b[31m✗ Failed: exit code 7" in shown and "\x1b[31m●" in shown, f"{code} {shown!r}"
+    began = time.monotonic()
+    code, shown, _ = menu([("Choice", "1\n"), ("one line", "\x03")], STATUS="one line\n", SLOW="6")
+    assert code and time.monotonic() - began < 4, f"Ctrl-C waits for a cluster that is slow: {code} {shown!r}"
+    # Enter pressed while the script still runs must not send its result away unread.
+    code, shown, _ = menu([("Choice", "3\n"), ("", "y\n\n\n"), ("Enter", "was read\n"), ("Choice", "q\n")])
+    assert code == 0 and -1 < shown.find("was read") < shown.index(clear), f"an early Enter cleared the result: {shown!r}"
+    code, shown, _ = menu([("Choice", "q\n")], NO_COLOR="1")
+    assert code == 0 and not re.search("\x1b\\[[0-9;]*m", shown), f"colours although NO_COLOR is set: {shown!r}"
 
 
 # Answers like a healthy cluster. The switchover makes this node a replica. LATER is what changes while the
@@ -2058,6 +2153,8 @@ check_unfinished_restore()
 check_profiles()
 check_haproxy_health()
 check_menu()
+check_menu_frame()
+check_menu_terminal()
 check_update_node()
 check_update_refused()
 check_update_from_disk()

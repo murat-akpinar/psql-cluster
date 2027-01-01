@@ -3,10 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-blue="" bold="" reset=""
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
-  blue=$'\e[36m' bold=$'\e[1m' reset=$'\e[0m'
+blue="" bold="" dim="" red="" green="" reset=""
+if [ -t 1 ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+  blue=$'\e[36m' bold=$'\e[1m' dim=$'\e[2m' red=$'\e[31m' green=$'\e[32m' reset=$'\e[0m'
 fi
+terminal=no
+if [ -t 0 ] && [ -t 1 ]; then terminal=yes; fi
 
 logo() {
   printf '%s' "$blue"
@@ -28,36 +30,71 @@ LOGO
   printf '%s' "$reset"
 }
 
-choices() {
-  cat << CHOICES
+# On a small terminal it would push the status frame off the screen.
+logo_fits() {
+  local lines
+  [ "$terminal" = yes ] || return 0
+  lines=$(stty size 2> /dev/null | cut -d ' ' -f 1)
+  [ "${lines:-0}" -ge 40 ]
+}
 
-${bold}This node${reset} (settings: ${COMPOSE_ENV_FILES:-.env})
-  1  Cluster status                      any node
-  2  Test the access rules               the primary's node
-  3  Update this node                    one node at a time, the primary last
-${bold}Setup${reset}
-  4  Create secrets and certificates     one machine, once .env has the addresses
-${bold}Major upgrade, PostgreSQL 14 to 18${reset}
-  5  Check the old server (read-only)    needs PGHOST, PGUSER and PGPASSWORD
-  6  Rehearse it in throwaway containers needs the image of compose.yaml here
-${bold}Lab only${reset}
-  7  Create secrets and certificates     for the three nodes on this machine
-  8  Test a failover                     kills the primary of the lab
-  q  Quit
-CHOICES
+# Also inside: ending the client alone leaves the command running in the container. --foreground: Ctrl-C reaches it.
+ask_db() { timeout --foreground -k 2 10 docker compose exec -T db timeout -k 1 8 "$@" < /dev/null; }
+printable() { stdbuf -o0 head -c 20000 | LC_ALL=C tr -cd '\11\12\40-\176'; }
+
+# A name comes from the cluster: nothing but a plain one may reach the terminal.
+plain() { if [[ $1 =~ ^[A-Za-z0-9_-]{1,9}$ ]]; then echo "$1"; else echo unknown; fi; }
+
+frame() {
+  local answer code=0 node primary color=$red text
+  [ "$terminal" = no ] || printf 'Asking the cluster...'
+  answer=$(ask_db sh -c \
+    'printenv NODE_NAME; patronictl list main -f tsv; cluster.py healthy' 2> /dev/null) || code=$?
+  [ "$terminal" = no ] || printf '\r\e[K'
+  if [ -z "$answer" ]; then
+    text="not reachable"
+  else
+    node=$(plain "${answer%%$'\n'*}")
+    primary=$(plain "$(awk -F '\t' '$4 == "Leader" { print $2 }' <<< "$answer")")
+    text="not healthy"
+    if [ "$code" = 0 ]; then text=healthy color=$green; fi
+    text=$(printf '%-14s primary %-8s this node: %s' "$text" "$primary" "$node")
+  fi
+  printf '\n%s╭─ psql-cluster ─────────────────────────────────────────╮%s\n' "$blue" "$reset"
+  printf '%s│%s  %s●%s %-52s%s│%s\n' "$blue" "$reset" "$color" "$reset" "$text" "$blue" "$reset"
+  printf '%s╰────────────────────────────────────────────────────────╯%s\n' "$blue" "$reset"
+}
+
+heading() { printf '%s%s%s%s %s%s%s\n' "$bold" "$blue" "$1" "$reset" "$dim" "${2:-}" "$reset"; }
+choice() { printf '  %s%s%s  %-35s %s%s%s\n' "$bold" "$1" "$reset" "$2" "${4:-$dim}" "$3" "$reset"; }
+
+choices() {
+  heading "THIS NODE" "${COMPOSE_ENV_FILES:-.env}"
+  choice 1 "Cluster status" "any node"
+  choice 2 "Test the access rules" "the primary's node"
+  choice 3 "Update this node" "one at a time, the primary last"
+  heading "SETUP"
+  choice 4 "Create secrets and certificates" "one machine, after .env is filled in"
+  heading "MAJOR UPGRADE" "PostgreSQL 14 to 18"
+  choice 5 "Check the old server" "read-only; PGHOST, PGUSER, PGPASSWORD"
+  choice 6 "Rehearse it in throwaway containers" "needs the image of compose.yaml"
+  heading "LAB ONLY"
+  choice 7 "Create secrets and certificates" "three nodes on this machine"
+  choice 8 "Test a failover" "⚠ kills the primary of the lab" "$red"
+  choice q "Quit" ""
 }
 
 status() {
   local code=0
-  docker compose exec -T db patronictl list main < /dev/null || code=$?
-  docker compose exec -T db cluster.py healthy < /dev/null || code=$?
+  ask_db patronictl list main 2>&1 | printable || code=$?
+  ask_db cluster.py healthy 2>&1 | printable || code=$?
   return "$code"
 }
 
 run() {
   local code=0
   "$@" || code=$?
-  if [ "$code" = 0 ]; then echo "Done."; else echo "Failed: exit code $code." >&2; fi
+  if [ "$code" = 0 ]; then echo "$green✓ Done.$reset"; else echo "$red✗ Failed: exit code $code.$reset" >&2; fi
 }
 
 confirm() {
@@ -68,10 +105,21 @@ confirm() {
 
 secrets_question="Create what is missing of .env and certs/ for the addresses in"
 
-logo
+# The result stays on the screen until it was read.
+pause() {
+  [ "$terminal" = yes ] || return 0
+  # Enter pressed while the script was running would clear its result unread.
+  while read -r -s -t 0.05 -n 1000 _; do :; done
+  read -r -p "${dim}Enter: back to the menu$reset" || { echo; exit 0; }
+  printf '\e[H\e[2J'
+  if logo_fits; then logo; fi
+}
+
+if logo_fits; then logo; fi
 while true; do
+  frame
   choices
-  read -r -p "Choice: " choice || { echo; exit 0; }
+  read -r -p "${bold}Choice ›$reset " choice || { echo; exit 0; }
   case "$choice" in
     1) run status ;;
     2)
@@ -93,4 +141,5 @@ while true; do
     q) exit 0 ;;
     *) echo "There is no such choice." >&2 ;;
   esac
+  pause
 done

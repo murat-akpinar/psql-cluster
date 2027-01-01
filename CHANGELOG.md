@@ -39,6 +39,7 @@
 - Stop a node update when the monitor does not keep running
 - Fail the lint on a docker exec that reads the caller's input
 - Open the operation scripts from one menu
+- Show the state of the cluster in the menu
 
 ### Fixes
 
