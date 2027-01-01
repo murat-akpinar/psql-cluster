@@ -37,6 +37,7 @@
 - Change the passwords and the backup cipher without an outage
 - Stop a node update when the monitor does not keep running
 - Fail the lint on a docker exec that reads the caller's input
+- Open the operation scripts from one menu
 
 ### Fixes
 

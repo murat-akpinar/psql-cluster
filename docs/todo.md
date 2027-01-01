@@ -357,6 +357,24 @@ Rules:
   - Acceptance: every text of one list is tried as the name of a database, role, table, view, subscription and prepared transaction, and as an error message; the report shows each finding on one line of its own, loses none and lets no control character through
   - Acceptance: the check goes red when the cleaning of a name or the distrust of an error message is taken out of `check-upgrade.sh`
 
+- [x] One menu with a logo opens the operation scripts
+  - Why: the user does not want to remember the commands; the scripts themselves stay as they are
+  - Uses: `scripts/*.sh`, `scripts/update/*.sh`, `README.md`, `README_TR.md`
+  - Run: opus/medium
+  - Agents: test-runner → security-reviewer
+  - Acceptance: `scripts/cluster.sh` shows the logo and numbered choices, each with the machine it belongs on; the lab-only choices have a section of their own
+  - Acceptance: a choice runs the existing script unchanged; where a script writes without asking, the menu asks first; an unknown choice runs nothing; a failed script shows its exit code and the menu goes on
+  - Acceptance: `q` and the end of the input leave the menu; no colour codes reach a file or a pipe
+
+- [ ] The folder `image/` is called `docker/`
+  - Why: the user read `image` as pictures
+  - Uses: `image/`, `compose.yaml`, `scripts/`, `README.md`, `README_TR.md`, `docs/MAP.md`, `docs/OPERASYON.md`, `CLAUDE.md`, `.claude/`
+  - Run: sonnet/medium
+  - Agents: test-runner
+  - Acceptance: moved with `git mv`; `docker compose build` works and the lab's three nodes stay healthy
+  - Acceptance: no live file names the old path; decision records and finished boxes keep it, they are history
+  - Acceptance: the Test and lint commands of `CLAUDE.md`, the hooks and the phase closure box use the new path
+
 - [ ] Phase closure: security and tests
   - Run: sonnet/medium
   - Agents: test-runner → security-reviewer opus/high

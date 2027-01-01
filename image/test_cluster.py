@@ -858,6 +858,52 @@ def check_haproxy_health():
         assert not healthy("10.0.0.11:5000", node_ip="10.0.0.1"), "healthy through the address of another node"
 
 
+MENU = {"2": "check-access.sh", "3": "update-node.sh", "4": "init-secrets.sh", "5": "update/check-upgrade.sh",
+        "6": "update/test-upgrade.sh", "7": "init-secrets.sh lab/common.env", "8": "check-failover.sh"}
+# These write at once and ask nothing themselves.
+MENU_ASKS = ("2", "4", "7")
+
+
+def menu(typed, exit_code=0, env_file=True):
+    """Exit code, output and calls of cluster.sh, started in another directory, with scripts that only ask and report."""
+    source = pathlib.Path(__file__).resolve().parent.parent
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        (root / "scripts/update").mkdir(parents=True)
+        shutil.copy(source / "scripts/cluster.sh", root / "scripts")
+        if env_file:
+            (root / ".env").touch()
+        calls = root / "calls"
+        calls.touch()
+        for name in {call.split()[0] for call in MENU.values()}:
+            executable(root / "scripts" / name, f'#!/bin/bash\nread -r answer\necho "{name}${{*:+ $*}} [$answer]" >> {calls}\nexit {exit_code}\n')
+        executable(root / "docker", f'#!/bin/sh\ncat > /dev/null\necho "docker $*" >> {calls}\nexit {exit_code}\n')
+        run = subprocess.run([root / "scripts/cluster.sh"], cwd="/", input=typed, text=True, capture_output=True, timeout=30,
+                             env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TERM": "xterm-256color"})
+        return run.returncode, run.stdout + run.stderr, calls.read_text().splitlines()
+
+
+def check_menu():
+    for choice, call in MENU.items():
+        code, shown, calls = menu(f"{choice}\n{'y' if choice in MENU_ASKS else ''}\ny\nq\n".replace("\n\n", "\n"))
+        assert (code, calls) == (0, [f"{call} [y]"]), f"choice {choice} ran {calls}, or its question did not get the answer: {shown}"
+    for choice in MENU_ASKS:
+        for answer in ("", "n\nq\n", "\nq\n"):
+            code, shown, calls = menu(f"{choice}\n{answer}")
+            assert (code, calls) == (0, []), f"choice {choice} ran {calls} without a yes: {shown}"
+    code, shown, calls = menu("4\ny\nq\n", env_file=False)
+    assert calls == [] and ".env.example" in shown, f"certificates for the example addresses: {calls} {shown}"
+    code, shown, calls = menu("1\nq\n")
+    assert code == 0 and len(calls) == 2, f"the status took the next choice as its input: {calls}"
+    assert calls[0].endswith("patronictl list main") and calls[1].endswith("cluster.py healthy"), calls
+    assert "\x1b" not in shown and "██" in shown, f"no logo, or colour codes in a pipe: {shown!r}"
+    for typed in ("", "q\n", "99\n", "\n", "1; 3\n", "$(3)\n", "*\n", "3 --yes\nq\n"):
+        code, shown, calls = menu(typed)
+        assert (code, calls) == (0, []), f"{typed!r} ran {calls} or did not leave cleanly ({code}): {shown}"
+    code, shown, calls = menu("3\nn\n1\nq\n", exit_code=7)
+    assert code == 0 and "exit code 7" in shown and len(calls) == 3, f"a failure is hidden or ended the menu: {calls} {shown}"
+
+
 # Answers like a healthy cluster. The switchover makes this node a replica. LATER is what changes while the
 # question waits: the role, or "sick" for a cluster that is no longer healthy. HEALTHY=no: it never was.
 # MONITOR is its container's status; "crashing" starts anew each time it is looked at. Its health is always bad, as when
@@ -2007,6 +2053,7 @@ check_restore()
 check_unfinished_restore()
 check_profiles()
 check_haproxy_health()
+check_menu()
 check_update_node()
 check_update_refused()
 check_update_from_disk()
