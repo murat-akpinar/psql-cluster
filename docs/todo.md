@@ -460,7 +460,7 @@ Rules:
   - Acceptance: the three lab nodes get the new tag through `scripts/update-node.sh`; after 5 and 6, 1 of `h` exits 0 on each
   - Acceptance: `README.md`, `README_TR.md`, and "Yedek" and "Geri yükleme tatbikatı" of `docs/OPERASYON.md` name the choices and the command; `docs/MAP.md` lists `cluster.py backup-now` under Shared helpers
 
-- [ ] The menu hands the primary over
+- [x] The menu hands the primary over
   - Why: a handover exists only as a part of an update, or as five commands to copy
   - Uses: `choice`, `run`, `cleaned`; `scripts/update-node.sh`: `ready`, `wait_ready`, `confirm`, `drop_typed`, its second look after the question; `cluster.py role`, `cluster.py sync-standby`; `update_node()`, `FAKE_DOCKER`, `in_terminal()`
   - Produces: `scripts/update-node.sh --handover-only [--yes]`; menu choice 9

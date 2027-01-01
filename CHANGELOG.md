@@ -47,6 +47,7 @@
 - Add a health menu with a full check and a test alert
 - Show logs, connections and backups in the health menu
 - Take a backup and run a restore drill from the health menu
+- Hand the primary over from the menu
 
 ### Fixes
 

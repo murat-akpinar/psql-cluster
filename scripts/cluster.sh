@@ -4,6 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/drop-typed.sh
 . scripts/drop-typed.sh
+# shellcheck source=scripts/cleaned.sh
+. scripts/cleaned.sh
 
 blue="" bold="" dim="" red="" green="" reset=""
 if [ -t 1 ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -50,17 +52,6 @@ ask() {
 ask_db() { ask 8 db "$@"; }
 ask_compose() { timeout --foreground -k 2 10 docker compose "$@" < /dev/null; }
 
-output_limit=20000
-# cleaned COMMAND...
-# Its output and errors, at most output_limit bytes, line by line as they come, without control characters. Keeps its exit code.
-# Nor what turns the reading direction, breaks a line or is invisible: a log line could look like another one.
-# One pass keeps whole UTF-8 characters and drops every other byte: removing bytes first could join two halves of a C1 one.
-cleaned() {
-  "$@" 2>&1 | stdbuf -o0 head -c "$output_limit" | LC_ALL=C sed -uE \
-    -e 's/([\t -~]|\xc2[\xa0-\xbf]|[\xc3-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xef][\x80-\xbf]{2}|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2})|./\1/g' \
-    -e 's/\xd8\x9c|\xe2\x80[\x8b-\x8f\xa8-\xae]|\xe2\x81[\xa0-\xaf]|\xef\xbb\xbf//g'
-}
-
 # A name comes from the cluster: nothing but a plain one may reach the terminal.
 plain() { if [[ $1 =~ ^[A-Za-z0-9_-]{1,9}$ ]]; then echo "$1"; else echo unknown; fi; }
 
@@ -92,6 +83,7 @@ choices() {
   choice 1 "Cluster status" "any node"
   choice 2 "Test the access rules" "the primary's node"
   choice 3 "Update this node" "one at a time, the primary last"
+  choice 9 "Hand the primary over" "the primary's node; cuts connections"
   choice h "Health and backup" "checks, logs, connections, backups"
   heading "SETUP"
   choice 4 "Create secrets and certificates" "one machine, after .env is filled in"
@@ -273,7 +265,7 @@ health_menu() {
       4) run backups ;;
       5)
         echo "A full backup when one is due or the last one is damaged, otherwise only what changed since the last full one."
-        echo "Ctrl-C does not stop it: the backup goes on in the container. Do not update this node before it has finished."
+        echo "Ctrl-C does not stop it: the backup goes on in the container. Do not update or hand over this node before it has finished."
         if confirm "Take a backup now?"; then run backup_now; fi ;;
       6)
         echo "Restores the last backup on this node, checks it and deletes the copy. The cluster is not touched."
@@ -310,6 +302,7 @@ while true; do
     6) run scripts/update/test-upgrade.sh ;;
     7) if confirm "$secrets_question lab/common.env?"; then run scripts/init-secrets.sh lab/common.env; fi ;;
     8) run scripts/check-failover.sh ;;
+    9) run cleaned scripts/update-node.sh --handover-only ;;
     h)
       clear_screen
       health_menu

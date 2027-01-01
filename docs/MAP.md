@@ -37,4 +37,4 @@ Bookmarks, read in every session: one line per directory, no file or function li
 | Bütün izleme denetimlerinin şu anki sonucu, grup başına bir satır | `docker/monitor.py check` |
 | Son yedek gerçekten açılıyor mu | `docker/drill.py now` |
 | Sorudan önce terminale yazılanı atar | `scripts/drop-typed.sh` |
-| Menüde bir komutun çıktısını kontrol karakterlerinden arındırır, çıkış kodunu korur | `scripts/cluster.sh` `cleaned` |
+| Bir komutun çıktısını kontrol karakterlerinden arındırır, çıkış kodunu korur | `scripts/cleaned.sh` |

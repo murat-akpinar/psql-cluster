@@ -914,7 +914,8 @@ def check_haproxy_health():
 
 
 MENU = {"2": "check-access.sh", "3": "update-node.sh", "4": "init-secrets.sh", "5": "update/check-upgrade.sh",
-        "6": "update/test-upgrade.sh", "7": "init-secrets.sh lab/common.env", "8": "check-failover.sh"}
+        "6": "update/test-upgrade.sh", "7": "init-secrets.sh lab/common.env", "8": "check-failover.sh",
+        "9": "update-node.sh --handover-only"}
 # These write at once and ask nothing themselves.
 MENU_ASKS = ("2", "4", "7")
 
@@ -980,7 +981,7 @@ def menu(typed, exit_code=0, env_file=True, frame="node1\n" + MENU_MEMBERS, fram
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         (root / "scripts/update").mkdir(parents=True)
-        for name in ("cluster.sh", "drop-typed.sh"):
+        for name in ("cluster.sh", "cleaned.sh", "drop-typed.sh"):
             shutil.copy(source / "scripts" / name, root / "scripts")
         if env_file:
             (root / ".env").touch()
@@ -1151,7 +1152,7 @@ def check_menu_details():
 
 
 def check_menu_backup_and_drill():
-    for choice, call, warnings in (("5", "backup cluster.py backup-now", ("Ctrl-C", "update")),
+    for choice, call, warnings in (("5", "backup cluster.py backup-now", ("Ctrl-C", "update", "hand over")),
                                    ("6", "drill drill.py now", ("1 GB", "asynchronous"))):
         for answer in ("", "n\nb\nq\n", "\nb\nq\n", "yes\nb\nq\n"):
             code, shown, calls = menu(f"h\n{choice}\n{answer}")
@@ -1190,6 +1191,7 @@ def check_menu_health_terminal():
 # an alert cannot be sent.
 # MEMBERS is what etcd answers; LATE=yes: this node's etcd needs a moment after the restart.
 # Like the real one, "exec -T" reads its standard input to the end.
+# SWITCH: "works", "stuck" when this node stays the primary, "slow" when it does so for a while, "breaks" when the cluster is not healthy afterwards.
 # BUILD is how long the build takes; "sleep" itself does nothing in these tests.
 FAKE_DOCKER = """#!/bin/sh
 echo "$*" >> "$STATE/calls"
@@ -1204,14 +1206,19 @@ case "$*" in
     if [ "$LATE" = yes ] && grep -q ' up -d$\\| up -d --no-build$' "$STATE/calls" && [ ! -e "$STATE/late" ]; then
       touch "$STATE/late"; exit 1
     fi ;;
-  *"cluster.py healthy") [ "$HEALTHY" = yes ] || exit 1; [ "$LATER" != sick ] || [ "$(grep -c 'cluster.py healthy' "$STATE/calls")" = 1 ] ;;
+  *"cluster.py healthy")
+    [ "$HEALTHY" = yes ] || exit 1
+    [ "$SWITCH" != breaks ] || [ ! -e "$STATE/switched" ] || exit 1
+    [ "$LATER" != sick ] || [ "$(grep -c 'cluster.py healthy' "$STATE/calls")" = 1 ] ;;
   *"cluster.py role")
-    if [ -e "$STATE/switched" ]; then echo replica
+    if [ -e "$STATE/switched" ] && { [ "$SWITCH" != slow ] || [ "$(grep -c 'cluster.py role' "$STATE/calls")" -gt 5 ]; }; then echo replica
     elif [ "$(grep -c 'cluster.py role' "$STATE/calls")" = 1 ]; then echo "$ROLE"
     else echo "${LATER:-$ROLE}"; fi ;;
   *"cluster.py sync-standby") echo node2 ;;
   *"printenv NODE_NAME") echo node1 ;;
-  *"patronictl switchover"*) touch "$STATE/switched" ;;
+  *"patronictl switchover"*)
+    printf 'Successfully switched over to "node2"\\033[2J\\n'
+    [ "$SWITCH" = stuck ] || touch "$STATE/switched" ;;
   *"ps -aq "*|*"ps -q "*) for last; do :; done; echo "id-$last" ;;
   "inspect "*".State.Health"*"id-monitor") echo unhealthy ;;
   "inspect "*"id-monitor")
@@ -1232,8 +1239,8 @@ MEMBERS = [f"{number}ff332a83e1ce8ff, started, node{number}, https://127.0.0.4{n
 ADDED_NOT_STARTED = "3ff332a83e1ce8ff, unstarted, , https://127.0.0.43:2380, , false\n"
 
 
-def update_node(*arguments, role="replica", answer="", nodes=None, members=MEMBERS, **fake):
-    """Exit code, output and docker calls of update-node.sh against a fake docker.
+def update_node(*arguments, role="replica", answer="", nodes=None, members=MEMBERS, script="update-node.sh", **fake):
+    """Exit code, output and docker calls of update-node.sh, or the menu that starts it, against a fake docker.
 
     Its input is answer or the file nodes; a list of (text, answer) is typed on a terminal."""
     source = pathlib.Path(__file__).resolve().parent.parent
@@ -1243,14 +1250,14 @@ def update_node(*arguments, role="replica", answer="", nodes=None, members=MEMBE
         executable(root / "sleep", "#!/bin/sh\n")
         (root / "calls").touch()
         env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "STATE": temp, "ROLE": role, "SICK": "none",
-               "LATER": "", "HEALTHY": "yes", "LATE": "no", "BUILD": "0", "IMAGES": "there", "MONITOR": "running", "MEMBERS": "".join(members),
+               "LATER": "", "HEALTHY": "yes", "LATE": "no", "SWITCH": "works", "BUILD": "0", "IMAGES": "there", "MONITOR": "running", "MEMBERS": "".join(members),
                **{name.upper(): value for name, value in fake.items()}}
         if isinstance(answer, list):
-            return *in_terminal(str(source / "scripts/update-node.sh"), answer, env, arguments), (root / "calls").read_text()
+            return *in_terminal(str(source / "scripts" / script), answer, env, arguments), (root / "calls").read_text()
         run = subprocess.run([source / "scripts/update-node.sh", *arguments], env=env, text=True, timeout=30,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              **({"stdin": nodes} if nodes else {"input": answer}))
-        return run.returncode, run.stdout + run.stderr, (root / "calls").read_text()
+        return run.returncode, f"{run.stdout}\nSTDERR:\n{run.stderr}", (root / "calls").read_text()
 
 
 def check_update_refused():
@@ -1321,6 +1328,57 @@ def check_update_typed_early():
                 f"{role}: {early[:9]!r} typed during the build was taken as the answer: {shown!r}"
         code, shown, calls = update_node(role=role, answer=[("2/5 build", "n\n"), ("Continue?", "y\n")], build="1")
         assert code == 0 and "up -d" in calls, f"{role}: a y typed at the question was not taken: {shown!r}"
+
+
+def check_handover():
+    switchover = "patronictl switchover main --leader node1 --candidate node2 --force"
+    for arguments, answer in (((), "y\n"), (("--yes",), "")):
+        code, shown, calls = update_node("--handover-only", *arguments, role="leader", answer=answer)
+        assert code == 0 and calls.count(switchover) == 1, f"{code} {calls} {shown}"
+        assert "node1 is the PRIMARY. Hand over to node2? All connections to the primary are cut, and a backup that runs on it fails.\n" in shown, shown
+        assert 'to "node2"[2J' in shown and "\x1b" not in shown, f"the switchover lets an escape sequence through: {shown!r}"
+        assert "cluster.py role" in calls.split(switchover)[1], f"it does not look whether the role has moved: {calls}"
+        for other in (" build", " pull", " up ", "restart", "backup-check"):
+            assert other not in calls, f"a handover calls{other}: {calls}"
+    for answer in ("", "n\n", "yes\n"):
+        code, shown, calls = update_node("--handover-only", role="leader", answer=answer)
+        assert code == 1 and "switchover" not in calls, f"{answer!r} handed over: {shown}"
+        assert "Continue? [y/N]\n" in shown, f"a pipe holds the question back: {shown!r}"
+    refused = {"a replica": {"role": "replica"}, "an unknown role": {"role": "odd"}, "a node is down": {"healthy": "no"},
+               "an etcd member was removed": {"members": MEMBERS[:2]}, "a hostile role": {"role": "le\x1b[2Jader"},
+               "a hostile etcd member": {"members": [*MEMBERS[:2], MEMBERS[2].replace("node3", "no\x1b[2Jde3").replace("started", "odd")]}}
+    for reason, fake in refused.items():
+        code, shown, calls = update_node("--handover-only", answer="y\n", **{"role": "leader", **fake})
+        assert code == 1 and "switchover" not in calls and "Continue?" not in shown, f"{reason}: {code} {shown}"
+        assert "\x1b" not in shown and ("hostile" not in reason or "[2J" in shown), f"{reason}: {shown!r}"
+        assert "role" not in reason and reason != "a replica" or "not the primary" in shown, f"{reason}: {shown}"
+    for arguments in (("--handover-only", "--yes"), ("--yes",)):
+        _, shown, _ = update_node(*arguments, role="leader", members=MEMBERS[:2])
+        assert "etcd does not have" in shown.split("STDERR:")[1], f"{arguments}: the reason is not in the error output: {shown}"
+    for later in ("replica", "sick"):
+        code, shown, calls = update_node("--handover-only", role="leader", answer="y\n", later=later)
+        assert code == 1 and "switchover" not in calls, f"handed over although the cluster changed to {later} at the question"
+    for switch, text in (("stuck", "node1 is still the primary"), ("breaks", "still not healthy")):
+        code, shown, _ = update_node("--handover-only", "--yes", role="leader", switch=switch)
+        assert code == 1 and text in shown and "Done" not in shown, f"{switch}: {code} {shown}"
+    # Patroni stops waiting after 20 seconds; a long checkpoint holds the old primary longer.
+    for arguments in (("--handover-only", "--yes"), ("--yes",)):
+        code, shown, _ = update_node(*arguments, role="leader", switch="slow")
+        assert code == 0 and "Done" in shown, f"{arguments}: a slow switchover is called a failed one: {shown}"
+    for other in ("--no-build", "--recreate"):
+        for arguments in (("--handover-only", other), (other, "--handover-only")):
+            code, _, calls = update_node(*arguments, "--yes", role="leader")
+            assert (code, calls) == (2, ""), f"{arguments}: {code} {calls}"
+
+
+def check_handover_in_menu():
+    """The real script behind the real menu: its output goes through a pipe, its answer comes from the terminal."""
+    for typed, answer, switched in (("9\n", "y\n", True), ("9\n", "n\n", False), ("9\ny\n", "n\n", False)):
+        steps = [("Choice", typed), ("Hand over to node2?", ""), ("Continue? [y/N]", answer), ("Enter", "\n"), ("Choice", "q\n")]
+        code, shown, calls = update_node(role="leader", script="cluster.sh", answer=steps)
+        assert code == 0 and ("patronictl switchover" in calls) == switched, f"{typed!r}, {answer!r}: {calls} {shown!r}"
+        assert ("✓ Done" in shown) == switched, f"{typed!r}, {answer!r} shows the wrong result: {shown!r}"
+        assert ('to "node2"[2J' in shown) == switched, f"no output of the switchover, or its ESC reached the screen: {shown!r}"
 
 
 # The lab before the check: pg1 is the primary. Any statement fails, so a check that goes on ends at once.
@@ -2498,6 +2556,8 @@ check_menu_backup_and_drill()
 check_menu_health_terminal()
 check_update_node()
 check_update_typed_early()
+check_handover()
+check_handover_in_menu()
 check_failover_typed_early()
 check_update_refused()
 check_update_from_disk()

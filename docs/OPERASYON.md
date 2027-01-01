@@ -159,7 +159,7 @@ Bir rolün aynı anda tek parolası olur. 2. adımdan sonra, henüz yeniden baş
      docker compose exec -T -e POSTGRES_PASSWORD -e REPLICATION_PASSWORD -e REWIND_PASSWORD db psql -U postgres -X < scripts/change-passwords.sql)
    ```
 3. İki replikada, sırayla: `scripts/update-node.sh --no-build`.
-4. **Primary'de `update-node.sh` kullanma:** rolü devreden düğüm eski parolayla replika olamaz, betik de onu 10 dakika bekleyip durur. Yerine, primary'de:
+4. **Primary'de `update-node.sh` kullanma:** rolü devreden düğüm eski parolayla replika olamaz, betik de onu 10 dakika bekleyip durur. `--handover-only` ve menüdeki `9` da aynı nedenle olmaz. Yerine, primary'de:
 
    ```bash
    docker compose exec -T db cluster.py healthy &&
@@ -569,6 +569,7 @@ CREATE TABLE sehir (ad text COLLATE "tr-x-icu");       -- ya da sütunun kendisi
 Betik; küme sağlıklı değilse, etcd'nin oy kullanan üç üyesi yoksa ya da son yedek 30 saatten eskiyse imajı derlemeden, hiçbir şeye dokunmadan durur. Sonra düğümün adını ve rolünü yazıp onay ister; `--yes` soruyu atlar. Sorudan önce terminalde yazılan sayılmaz; uzaktan çalıştırırken bunun için `ssh -t` kullan, yoksa girdi terminal değildir. Primary'yi önce senkron replikaya devreder. HAProxy ve PgBouncer bir dakikada sağlıklı olmazsa durur. `monitor` bir dakikada ayakta kalamazsa da durur (`.env`'de hatalı `NTFY_URL` gibi); ntfy'ye ulaşılamaması güncellemeyi durdurmaz.
 
 - Bir etcd üyesi eksikse: "Ölen makineyi değiştirmek", "Bir makine öldü".
+- **Yalnızca devretmek** (makineye bakım gibi): primary'nin düğümünde `scripts/cluster.sh` → `9`, menüsüz `scripts/update-node.sh --handover-only`. Rolü senkron replikaya verir, kümenin sağlıklı olmasını bekler; imaj derlemez, konteyner yeniden başlatmaz, yedeğin yaşına bakmaz. Primary'ye açık bağlantılar kopar, o sırada süren yedek başarısız olur; lab'da yazan istemci en çok 7,5 saniye bekledi. `y`'den sonra Ctrl-C devretmeyi durdurmayabilir: `docker compose exec db patronictl list main`'e bak.
 - **Etiketi artırmadan derleme.** Aynı etiketle derlenen imaj eskisinin yerine geçer, geri dönecek imaj kalmaz. Yalnızca `.env` ya da `compose.yaml` ayarı değiştiyse `--no-build` ver.
 - Güncellemeden memnun kalana kadar `docker image prune -a` çalıştırma: eski imajı siler.
 
@@ -692,7 +693,7 @@ docker compose exec -T backup cluster.py backup-now < /dev/null; echo "çıkış
 ```
 
 - Fark yedeği alır. Tam yedeğin süresi dolduysa ya da son tam yedek bozuksa veya terk edilmiş bir zaman çizgisindeyse tam yedek alır. Replikada yedek almaz, hata verir.
-- Ctrl-C yedeği durdurmaz, konteynerde sürer; bittiğini `4` gösterir. Bitene kadar bu düğümü güncelleme: konteyner yenilenince yedek yarıda kalır.
+- Ctrl-C yedeği durdurmaz, konteynerde sürer; bittiğini `4` gösterir. Bitene kadar bu düğümü güncelleme, primary'yi de devretme: ikisinde de yedek yarıda kalır.
 - O sırada başka bir yedek sürüyorsa yenisi alınmaz, süren yedek etkilenmez.
 - Yedek bozuk sayfa içeriyorsa hata verir: [Yedek bozuk sayfa içeriyor](#yedek-bozuk-sayfa-içeriyor).
 - Eski yedekleri kendisi silmez; `backup` servisi yeni yedeği görünce saklama süresini uygular.
@@ -810,7 +811,7 @@ docker compose exec db psql -U postgres -Atc "SELECT datname FROM pg_database WH
 docker compose exec db psql -U postgres -d <ad> -Atc "SELECT pg_filenode_relation(0, <dosya>)"
 ```
 
-Replikaların kendi kopyası çoğunlukla sağlamdır: primary'yi bir replikaya devret, sonra yeni primary'de `docker compose exec backup pgbackrest --type=full backup`. `info` bu yedekte hata göstermiyorsa bozukluk yalnızca eski primary'nin diskindedir; o düğümün diskini denetle ve verisini yeniden kur.
+Replikaların kendi kopyası çoğunlukla sağlamdır: primary'yi bir replikaya devret (primary'nin düğümünde `scripts/cluster.sh` → `9` ya da `scripts/update-node.sh --handover-only`; temiz yedek istemez), sonra yeni primary'de `docker compose exec backup pgbackrest --type=full backup`. `info` bu yedekte hata göstermiyorsa bozukluk yalnızca eski primary'nin diskindedir; o düğümün diskini denetle ve verisini yeniden kur.
 
 ### Yedek diski bağlı değil
 
