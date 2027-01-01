@@ -7,6 +7,10 @@
 - Announce v1.0.0 and link the READMEs to the exact sections
 - Plan phase 7, the upgrade check says what to fix
 
+### Features
+
+- Say how to fix each finding of the upgrade check and whether it may start
+
 ### Fixes
 
 - Wait until every replica has the new database in the access test

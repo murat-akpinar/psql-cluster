@@ -587,7 +587,7 @@ Rules:
   - Acceptance: 10 runs in a row with node2 or node3 as the primary pass
   - Acceptance: "Erişim kurallarını denemek" of `docs/OPERASYON.md` names the wait and its failure
 
-- [ ] Every finding says how to fix it, and the end says whether the upgrade may start
+- [x] Every finding says how to fix it, and the end says whether the upgrade may start
   - Why: the user fixes by hand and runs the check again, so each line needs a short reason, its cure and a plain answer at the end
   - Uses: `cluster_sql`, `database_sql`, `collation_sql`, `report`, `load_globals`, `failed_statement`, `finding`, `die`, `main` of `scripts/update/check-upgrade.sh`; `check_planted` of `scripts/update/test_check_upgrade.py`
   - Produces: `finding LEVEL DATABASE NAME REASON FIX`; the SQL rules return the fix as a fifth column. The fourth field of a line is `REASON: FIX`, each cleaned and cut on its own, so a long reason cannot push the fix out; `check_fixes` in the tests
@@ -603,6 +603,17 @@ Rules:
   - Acceptance: after the line `N BLOCKS, M ACTION` comes `The upgrade must not start. Fix the blockers and run this again.`; with 0 blocks, that nothing found stops it and which work is left. With exit code 2 the last line says that the answer is not complete and the upgrade must not start
   - Acceptance: exit codes 0, 1 and 2, the first three fields and the number of four fields stay → `scripts/update/test-upgrade.sh` passes and `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`
   - Acceptance: `README.md`, `README_TR.md` and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` describe the loop: check, fix, check again. The latter says, in place of the old mark, that `pg_upgrade --check` does not see a failed statement
+
+- [ ] The upgrade check does not print the value of a setting
+  - Why: all settings of a database are loaded as one command and the report names its first line, so `ALTER DATABASE shop SET "app.jwt_secret" TO '...'` is printed with its value when any later setting fails. Found by the security review of the box before; older than that box
+  - Uses: `take_statement`, `load_globals` of `scripts/update/check-upgrade.sh`; `CLUSTER`, `EXPECTED`, `FIXES` of `scripts/update/test_check_upgrade.py`
+  - Produces: the third field of a failed `ALTER ROLE ... SET` or `ALTER DATABASE ... SET` ends before ` TO `
+  - Run: sonnet/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: a database with a secret as its first setting and a removed setting after it prints the secret
+  - Acceptance: `EXPECTED` and `FIXES` expect `ALTER ROLE tuned SET force_parallel_mode` without its value. This changes tests of earlier boxes: ask the user before the commit
+  - Acceptance: a setting whose name or role has ` TO ` inside quotes is not cut there
+  - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`
 
 - [ ] On a terminal the upgrade check is a readable list
   - Why: the user confirmed this layout (the real text is English): one line with mark, database, object and short reason, and below it what to do

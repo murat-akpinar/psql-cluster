@@ -616,19 +616,32 @@ PGHOST=10.0.0.5 PGUSER=postgres scripts/update/check-upgrade.sh
 
 İki yoldan bakar: `pg_upgrade --check`'in reddettiklerini ve sonradan iş çıkaranları sorgularla bulur; gerisi için şemayı (veri olmadan) `pg_upgrade` gibi okuyup geçici, boş bir PostgreSQL 18'e yükler ve hata veren her komutu yazar. Şemayı yüklemek içindeki kodu da çalıştırabilir; bu yüzden o sunucu ağı, parolası ve bağlı dosyası olmayan ayrı bir konteynerdir, her veritabanı için yenisi açılır (veritabanı başına birkaç saniye, en çok 2 GB bellek). 15 dakikada bitmeyen yükleme "NOT CHECKED" sayılır; çok büyük şemada `TRIAL_SECONDS` ile uzat. Konteynerler iş bitince ve Ctrl-C'de silinir. Şema okunurken tablolarda `ACCESS SHARE` kilidi durur: o sırada `ALTER TABLE` bekler, okuma ve yazma beklemez.
 
-Satırlar sekmeyle ayrılır: sınıf, veritabanı, nesne ya da komut, neden. Dönüş: `0` engel yok (`ACTION` olabilir), `1` engel var, `2` denetim tamamlanamadı; `2`'de liste eksiktir.
+Denetle, düzelt, yeniden denetle:
 
-- `BLOCKS`: `pg_upgrade`'i durdurur. Yanında "`--check` does not see it" yazanlarda `pg_upgrade --check` temiz der, asıl yükseltme yarıda kalır.
+1. Betiği çalıştır. Satırlar sekmeyle ayrılır: sınıf, veritabanı, nesne ya da komut, `neden: çare`.
+2. `BLOCKS` satırlarını çarelerine göre elle düzelt. Çaredeki komut, ikinci sütundaki veritabanında çalıştırılır; `ALTER DATABASE … ALLOW_CONNECTIONS`, `DROP DATABASE` ve `-` satırlarında `postgres`'te. Başarısız bir komutun çaresinde hazır SQL yoktur: komutun ve iletinin metnini eski veritabanındaki kod seçebilir. Bu satırların üçüncü ve dördüncü sütunundaki SQL'i yapıştırma. Betik kendisi hiçbir şeyi düzeltmez.
+3. Son satır "Nothing that was found stops the upgrade" diyene kadar 1'e dön. `ACTION` satırlarını sakla.
+
+| Dönüş | Son satır | Anlamı |
+|---|---|---|
+| `0` | `Nothing that was found stops the upgrade…` | engel yok, `ACTION` olabilir |
+| `1` | `The upgrade must not start. Fix the blockers and run this again.` | engel var |
+| `2` | `…(This answer is not complete: the upgrade must not start.)` | denetim tamamlanamadı, liste eksik |
+
+- `BLOCKS`: `pg_upgrade`'i durdurur. Üçüncü sütunda bir nesne değil de başarısız olan komut (`CREATE VIEW …`, `ALTER ROLE …`) yazıyorsa `pg_upgrade --check` bunu görmez: temiz der, asıl yükseltme yarıda kalır. Adında satır sonu olan veritabanı da böyledir.
 - `ACTION`: yükseltmeden önce ya da sonra yapılacak iş.
 
 Bilinmesi gerekenler:
 
+- **Eksik kitaplık ya da eklentinin iki çaresi var:** paketini hedef imaja kur ya da kullanan yoksa `DROP EXTENSION`. `CASCADE` ekleme: eklentinin türündeki kolonları da siler.
+- **Çarede "no command here" yazıyorsa** nesnenin adında ekranda gösterilemeyen karakter var ya da ad çok uzun. Kısaltılmış adla yazılan komut başka nesneye giderdi; gerçek adı `psql`'de bul.
+- **Aynı veritabanının ayarları ve hakları tek komutta yüklenir.** Üçüncü sütun o komutun ilk satırıdır; asıl sorunlu ayarın ya da fonksiyonun adı iletidedir.
 - **Bir engel başka satırlar da doğurur.** Kitaplığı eksik bir eklentinin türünü kullanan tablolar da hata verir. Önce eklentiyi çöz, yeniden çalıştır.
 - **`search_path` satırları olasılıktır.** Fonksiyonun gerçekten başka şema kullanıp kullanmadığı dışarıdan anlaşılmaz. Kullanıyorsa sonraki `REINDEX` ya da `REFRESH` hata verir. SQL dilindeki bir fonksiyona kurulu index yükseltmeyi de durdurabilir; o zaman ayrıca `BLOCKS` olarak çıkar.
 - **Unlogged partitioned table** listelenmez: yükseltmeyi durdurmadı. Ana tablo kendiliğinden logged oldu, parçalar olduğu gibi kaldı.
 - **Metin olarak saklanan fonksiyon gövdeleri denenmez.** 18'de olmayan bir şeyi (`pg_start_backup`, `pg_stat_bgwriter.buffers_backend`) kullanan fonksiyon yükseltmeyi durdurmaz, ilk çağrıda hata verir.
-- **Bağlantıya kapalı veritabanı** engel olarak yazılır, içi denetlenmez. Açtıktan sonra yeniden çalıştır.
-- **Aynı veritabanında nesne yaratabilen biri** kasıtlı kodla o veritabanındaki bir engeli ya da ICU index'inin `REINDEX` satırını gizleyebilir. Parolaya, eski sunucuya ve öteki veritabanlarının sonucuna ulaşamaz.
+- **Bağlantıya kapalı veritabanı** engel olarak yazılır, içi denetlenmez. Açtıktan sonra yeniden çalıştır. Bağlantıya açık `template0` da yalnızca engel olarak yazılır.
+- **Aynı veritabanında nesne yaratabilen biri** kasıtlı kodla o veritabanındaki bir engeli ya da ICU index'inin `REINDEX` satırını gizleyebilir ya da olmayan bir engel yazdırabilir. Giriş yapabilen her rol kendi ayarıyla `-` satırı da yazdırabilir. Başkasının tablosunu düzeltirken o tablonun sahibi olarak bağlan (`SET ROLE` yetmez): tetikleyicileri senin yetkinle çalışır. Parolaya, eski sunucuya ve öteki veritabanlarının sonucuna ulaşamaz.
 - **Metin index'leri:** eski sunucunun glibc'si ya da ICU'su hedef imajdakinden farklıysa sıralama değişmiş olabilir; `pg_upgrade` index'i olduğu gibi kopyalar ve sorgular satır kaçırabilir. Bu index'ler `REINDEX` ile listelenir. `C`, `C.UTF-8`, `text_pattern_ops` ve hash index'leri etkilenmez, listelenmez.
 - **Denetlenmeyenler:** tablespace'ler, metni kendi içinde sıralayan bir fonksiyona ya da satır karşılaştırmasına (`ROW(a, b) < ROW(c, d)`) kurulu index'ler ve metne göre `RANGE` ile bölünmüş tablolar (sıralama değiştiyse satır yanlış parçada kalabilir, `REINDEX` bunu düzeltmez).
 - **Ayarlar taşınmaz:** `pg_upgrade` `postgresql.conf`'u kopyalamaz. `shared_preload_libraries` isteyen eklentilerde (pgAudit, pg_cron) yeni kümede de ayarla.
@@ -673,7 +686,7 @@ Her sürümden sonra veritabanı başına bir satır yazar: sürüm, tablo ve sa
 
 Prova bunları bu sırayla yapar. Çalışan Patroni kümesine taşımak ayrı bir iştir (`docs/decisions/007-major-yukseltme.md`). Gerçek veride önce yedek al. 16 durağı zorunlu değildir, `pg_upgrade` 14'ten 18'e doğrudan da geçer.
 
-1. Kesintiden önce `check-upgrade.sh`; `BLOCKS` satırlarını düzelt, `0` dönene kadar yinele. `ACTION` satırlarını sakla.
+1. Kesintiden önce `check-upgrade.sh`; `BLOCKS` satırlarını çarelerine göre düzelt, `0` dönene kadar yinele. `ACTION` satırlarını sakla.
 2. Uygulamayı durdur, mantıksal slot'ları sil, eski sunucuyu düzgün kapat.
 3. Eskisinde sağlama yoksa: `pg_checksums --enable -D <eski>`.
 4. Yeni sürümle boş dizin: `initdb --data-checksums -U <kuran rol> -D <yeni>`.

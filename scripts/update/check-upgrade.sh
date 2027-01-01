@@ -2,6 +2,7 @@
 # Lists what stands in the way of pg_upgrade from PostgreSQL 14 to 18, in every database. Changes nothing there.
 #   PGHOST=10.0.0.5 PGUSER=postgres PGPASSWORD=... scripts/update/check-upgrade.sh [target image]
 # BLOCKS stops pg_upgrade, part of it only after "pg_upgrade --check" has passed. ACTION is work before or after it.
+# Each line says why and how to fix it. Fix what blocks and run this again, until the last line says that nothing does.
 # Returns 1 if something blocks, 2 if the check itself failed, so its answer is not complete.
 # Rules cover what pg_upgrade --check refuses and what needs work. For the rest the schema is loaded into an empty
 # server of the new version, the way pg_upgrade does it: docs/OPERASYON.md
@@ -38,7 +39,7 @@ clean() {
 warn() { printf '%s\n' "$(clean "$1")" >&2; }
 
 die() {
-  warn "$1"
+  printf '%s (This answer is not complete: the upgrade must not start.)\n' "$(clean "$1")" >&2
   exit 2
 }
 
@@ -64,29 +65,37 @@ query() {
 
 cluster_sql() {
   cat << 'SQL'
-SELECT 'BLOCKS', datname, '-', 'accepts no connections; pg_upgrade refuses that and it was NOT checked here'
-FROM pg_database WHERE datname <> 'template0' AND (NOT datallowconn OR datconnlimit = -2)
+SELECT 'BLOCKS', datname, '-', 'accepts no connections, so it was not checked',
+  format('allow them, or drop the database: ALTER DATABASE %I ALLOW_CONNECTIONS true;', datname)
+FROM pg_database WHERE datname <> 'template0' AND NOT datallowconn AND datconnlimit <> -2
 UNION ALL
-SELECT 'BLOCKS', datname, '-', 'template0 must not accept connections' FROM pg_database WHERE datname = 'template0' AND datallowconn
+SELECT 'BLOCKS', datname, '-', 'left by a DROP DATABASE that was interrupted', format('finish it: DROP DATABASE %I;', datname)
+FROM pg_database WHERE datconnlimit = -2
 UNION ALL
-SELECT 'BLOCKS', datname, '-', 'line break in the database name: rename it; pg_upgrade --check does not see it' FROM pg_database WHERE datname ~ '[\n\r]'
+SELECT 'BLOCKS', datname, '-', 'accepts connections', 'template0 must not: ALTER DATABASE template0 ALLOW_CONNECTIONS false;'
+FROM pg_database WHERE datname = 'template0' AND datallowconn
 UNION ALL
-SELECT 'BLOCKS', database, gid, 'prepared transaction: commit it or roll it back' FROM pg_prepared_xacts
+SELECT 'BLOCKS', datname, '-', 'line break in the database name', 'rename the database' FROM pg_database WHERE datname ~ '[\n\r]'
 UNION ALL
-SELECT 'ACTION', '-', 'data checksums', 'off here, on by default in ' || :'target' || ', and both must match: pg_checksums --enable on the stopped old server, or initdb --no-data-checksums'
+SELECT 'BLOCKS', database, gid, 'prepared transaction', 'end it in this database with COMMIT PREPARED or ROLLBACK PREPARED' FROM pg_prepared_xacts
+UNION ALL
+SELECT 'ACTION', '-', 'data checksums', 'off here, on by default in ' || :'target', 'pg_checksums --enable on the stopped old server, or initdb --no-data-checksums'
 WHERE current_setting('data_checksums') = 'off'
 UNION ALL
-SELECT 'ACTION', '-', 'WAL segment size', format('%s here, 16MB by default, and both must match: initdb --wal-segsize', current_setting('wal_segment_size'))
+SELECT 'ACTION', '-', 'WAL segment size', format('%s here, 16MB by default', current_setting('wal_segment_size')),
+  'create the new cluster with initdb --wal-segsize=' || pg_size_bytes(current_setting('wal_segment_size')) / 1048576
 WHERE current_setting('wal_segment_size') <> '16MB'
 UNION ALL
-SELECT 'ACTION', '-', rolname, 'the server was created with this role, not with postgres: run initdb and pg_upgrade with -U and this name'
+SELECT 'ACTION', '-', rolname, 'the role that created the server, not postgres', 'run initdb and pg_upgrade with -U and this name'
 FROM pg_roles WHERE oid = 10 AND rolname <> 'postgres'
 UNION ALL
-SELECT 'ACTION', '-', rolname, 'md5 password, deprecated in 18: set it again with password_encryption = scram-sha-256' FROM pg_authid WHERE rolpassword LIKE 'md5%'
+SELECT 'ACTION', '-', rolname, 'md5 password, deprecated in 18', 'set it again with password_encryption = scram-sha-256' FROM pg_authid WHERE rolpassword LIKE 'md5%'
 UNION ALL
-SELECT 'ACTION', database, slot_name, 'logical replication slot, not carried over from before 17: create it again' FROM pg_replication_slots WHERE slot_type = 'logical' AND NOT temporary
+SELECT 'ACTION', database, slot_name, 'logical replication slot, does not come over', 'create it again after the upgrade'
+FROM pg_replication_slots WHERE slot_type = 'logical' AND NOT temporary
 UNION ALL
-SELECT 'ACTION', datname, subname, 'subscription, comes over disabled and without its table states: set it up again' FROM pg_subscription JOIN pg_database d ON d.oid = subdbid
+SELECT 'ACTION', datname, subname, 'subscription, comes over disabled', 'set it up again after the upgrade, its table states are lost'
+FROM pg_subscription JOIN pg_database d ON d.oid = subdbid
 SQL
 }
 
@@ -127,7 +136,9 @@ library AS (
       OR regexp_replace(probin, '^\$libdir/|\.so$', '', 'g') <> ALL (string_to_array(:'libraries', E'\n')))
 ),
 extension AS (
-  SELECT e.oid, format('%I.%I', nspname, extname) AS name, extname FROM pg_extension e JOIN pg_namespace n ON n.oid = extnamespace
+  SELECT e.oid, format('%I.%I', nspname, extname) AS name, extname,
+    format('install its package in the target image, or, if nothing uses it and without CASCADE, which drops columns: DROP EXTENSION %I;', extname) AS fix
+  FROM pg_extension e JOIN pg_namespace n ON n.oid = extnamespace
 ),
 -- Everything an index or a materialized view calls, also through views, operators and other functions.
 uses(name, classid, objid) AS (
@@ -149,29 +160,33 @@ uses(name, classid, objid) AS (
     WHERE refclassid = 'pg_class'::regclass AND ev_class = refobjid AND relkind = 'v'
   ) next(classid, objid)
 ),
-finding(level, name, reason) AS (
-  SELECT 'BLOCKS', format('%s.%I', name, attname), format('column type %s: %s', format_type(atttypid, NULL), reason)
+finding(level, name, reason, fix) AS (
+  SELECT 'BLOCKS', format('%s.%I', name, attname), format('column type %s: %s', format_type(atttypid, NULL), reason),
+    CASE relkind WHEN 'r' THEN 'change the column to text, or drop it' ELSE 'drop it, and create it again without this type' END
   FROM pg_attribute a JOIN relation r ON r.oid = attrelid JOIN refused ON refused.oid = atttypid
   WHERE NOT attisdropped AND relkind IN ('r', 'm', 'i')
   UNION ALL
-  SELECT 'BLOCKS', format('%s.%I', name, child.attname), 'NOT NULL in the parent table but not here: ALTER TABLE ... SET NOT NULL'
+  SELECT 'BLOCKS', format('%s.%I', name, child.attname), 'NOT NULL in the parent table but not here',
+    format('connect as the owner of the table, not as a superuser, and fill its empty values, then: ALTER TABLE %s ALTER %I SET NOT NULL;', name, child.attname)
   FROM pg_inherits JOIN relation r ON r.oid = inhrelid
   JOIN pg_attribute child ON child.attrelid = inhrelid
   JOIN pg_attribute parent ON parent.attrelid = inhparent AND parent.attname = child.attname
   WHERE parent.attnum > 0 AND parent.attnotnull AND NOT child.attnotnull
   UNION ALL
-  SELECT 'BLOCKS', coalesce(e.name, function), 'needs a library that the target image does not have: ' || probin
+  SELECT 'BLOCKS', coalesce(e.name, function), format('not in %s: library %s', :'target', probin),
+    coalesce(e.fix, format('install the library in the target image, or drop the function: DROP ROUTINE %s;', function))
   FROM library LEFT JOIN extension e ON e.oid = library.extension
   UNION ALL
-  SELECT 'ACTION', name, 'extension not in the target image: it comes over, but cannot be updated or restored from a dump'
+  SELECT 'ACTION', name, format('not in %s, cannot be updated', :'target'), fix
   FROM extension e WHERE extname <> ALL (string_to_array(:'extensions', E'\n')) AND NOT EXISTS (SELECT FROM library WHERE extension = e.oid)
   UNION ALL
-  SELECT 'ACTION', name, format('calls %s, which has no search_path of its own: since 17 it finds only pg_catalog during REINDEX and REFRESH. If it uses other names: ALTER FUNCTION ... SET search_path before the upgrade', p.oid::regprocedure)
+  SELECT 'ACTION', name, format('calls %s, which sets no search_path', p.oid::regprocedure),
+    format('since 17 REINDEX and REFRESH see only pg_catalog, so if it uses other names, before the upgrade: ALTER FUNCTION %s SET search_path = ...;', p.oid::regprocedure)
   FROM uses JOIN pg_proc p ON classid = 'pg_proc'::regclass AND objid = p.oid
   WHERE p.oid >= 16384 AND prosqlbody IS NULL AND prolang IN (SELECT oid FROM pg_language WHERE lanname NOT IN ('c', 'internal'))
     AND NOT EXISTS (SELECT FROM unnest(proconfig) setting WHERE setting LIKE 'search_path=%')
 )
-SELECT DISTINCT level, current_database(), name, reason FROM finding ORDER BY level DESC, name, reason
+SELECT DISTINCT level, current_database(), name, reason, fix FROM finding ORDER BY level DESC, name, reason, fix
 SQL
 }
 
@@ -231,25 +246,49 @@ sorted(name, collation_oid) AS (
   FROM indexes CROSS JOIN LATERAL regexp_matches(expressions, '\{MINMAX [^{}]*:inputcollid (\d+)', 'g') found
 )
 SELECT DISTINCT 'ACTION', current_database(), sorted.name,
-  format('sorted by %s of %s %s, the target image has %s: REINDEX after the upgrade', s.name, CASE WHEN is_icu THEN 'ICU' ELSE 'glibc' END,
-    CASE WHEN recorded IS DISTINCT FROM target THEN coalesce(recorded, 'unknown') ELSE coalesce(actual, 'unknown') END, coalesce(target, 'unknown'))
+  format('sorted by %s of %s %s, the target image has %s', s.name, CASE WHEN is_icu THEN 'ICU' ELSE 'glibc' END,
+    CASE WHEN recorded IS DISTINCT FROM target THEN coalesce(recorded, 'unknown') ELSE coalesce(actual, 'unknown') END, coalesce(target, 'unknown')),
+  'REINDEX after the upgrade'
 FROM sorted JOIN compared s ON s.oid = collation_oid
 WHERE recorded IS DISTINCT FROM target OR actual IS DISTINCT FROM target
 ORDER BY 3, 4
 SQL
 }
 
+# LEVEL DATABASE NAME REASON FIX. In a fix a command comes last, after ": ", and the words before it hold no name.
 finding() {
-  printf '%s\t%s\t%s\t%s\n' "$1" "$(clean "$2")" "$(clean "$3")" "$(clean "$4")"
+  local fix
+  fix=$(clean "$5")
+  # With a changed name the command would be for another object.
+  if [ "$fix" != "$5" ]; then fix="${5%%: *} (no command here: the name cannot be shown as it is)"; fi
+  printf '%s\t%s\t%s\t%s: %s\n' "$1" "$(clean "$2")" "$(clean "$3")" "$(clean "$4")" "$fix"
   if [ "$1" = BLOCKS ]; then blocks=$((blocks + 1)); else actions=$((actions + 1)); fi
+}
+
+# How to fix the statement $1 that failed. Never with a command: code in the old database can choose what the statement and
+# the message say. And never "drop" for a table or a database: they hold data, and a table often only follows from another blocker.
+statement_fix() {
+  case "$1" in
+    'ALTER ROLE '* | 'ALTER DATABASE '*) echo "take the setting that the message names back with RESET, or set a value that $TARGET accepts" ;;
+    'GRANT '*) echo 'take the right back with REVOKE' ;;
+    'REVOKE '*) echo 'give the right back with GRANT' ;;
+    'CREATE DATABASE '*) echo 'add the locale to the target image, or move the data to a database with another one' ;;
+    'CREATE TABLE '* | 'CREATE UNLOGGED TABLE '* | 'CREATE FOREIGN TABLE '*)
+      echo 'fix the other blockers first, this can follow from them; if it stays, change the part of the table that the message is about'
+      ;;
+    'ALTER TABLE '*) echo 'change or drop the constraint or property that the message is about, not the table' ;;
+    'CREATE '*) echo "drop the object, or rewrite it without what $TARGET refuses (a view on a removed column is dropped and created again without that column)" ;;
+    *) echo 'fix the other blockers first; if it stays, change what the message is about' ;;
+  esac
 }
 
 # Prints and counts the findings of one database.
 report() {
-  local database=$1 level where name reason
+  local database=$1 level where name reason fix
   "$2" | query "$database" > "$work/rows" 2> "$work/errors" || return 1
-  while IFS= read -r -d '' level && IFS= read -r -d '' where && IFS= read -r -d '' name && IFS= read -r -d '' reason; do
-    finding "$level" "$where" "$name" "$reason"
+  while IFS= read -r -d '' level && IFS= read -r -d '' where && IFS= read -r -d '' name && IFS= read -r -d '' reason &&
+    IFS= read -r -d '' fix; do
+    finding "$level" "$where" "$name" "$reason" "$fix"
   done < "$work/rows"
 }
 
@@ -287,11 +326,13 @@ start_trial() {
 
 # psql names only the line: the statement itself says which role it is about.
 load_globals() {
-  local number reason failed=0
+  local number reason statement failed=0
   limited docker exec -i "$trial" psql -Xqd template1 -f - < "$work/globals" > /dev/null 2> "$work/errors" || return 1
   while IFS=: read -r number reason; do
     failed=$((failed + 1))
-    if [ "$globals_shown" = no ]; then finding BLOCKS - "$(sed -n "${number}p" "$work/globals")" "$reason; pg_upgrade --check does not see it"; fi
+    [ "$globals_shown" = no ] || continue
+    statement=$(sed -n "${number}p" "$work/globals")
+    finding BLOCKS - "$statement" "$reason" "$(statement_fix "$statement")"
   done < <(sed -nE 's/^psql:<stdin>:([0-9]+): ERROR: +/\1:/p' "$work/errors")
   globals_shown=yes
   # An error in another form than the one above must not get lost.
@@ -317,7 +358,7 @@ failed_statement() {
       if [ "$known" = "$reason" ]; then return 0; fi
     done
   fi
-  finding BLOCKS "$database" "$statement" "$reason; pg_upgrade --check does not see it"
+  finding BLOCKS "$database" "$statement" "$reason" "$(statement_fix "$statement")"
 }
 
 # Sets the name of the finding from a line of the caller's error, if it is the one that names the statement.
@@ -453,6 +494,21 @@ start_reader() {
     --security-opt no-new-privileges "${options[@]}" --entrypoint sleep "$image" infinity > /dev/null || die "Cannot start $image."
 }
 
+# The end of the report and the exit code. $1 is the number of databases that could not be checked.
+answer() {
+  echo "$blocks BLOCKS, $actions ACTION"
+  [ "$1" -eq 0 ] || die "$1 database(s) could not be checked to the end."
+  if [ "$blocks" -gt 0 ]; then
+    echo "The upgrade must not start. Fix the blockers and run this again."
+    exit 1
+  fi
+  if [ "$actions" -gt 0 ]; then
+    echo "Nothing that was found stops the upgrade. The ACTION lines are the work that is left, before or after it."
+  else
+    echo "Nothing that was found stops the upgrade, and no work is left."
+  fi
+}
+
 main() {
   local first=${PGDATABASE:-postgres} version creator standby preload database unread=0
   blocks=0 actions=0 globals_shown=no icu='{}'
@@ -489,7 +545,7 @@ SQL
   report "$first" cluster_sql || die "Cannot read the server: $(< "$work/errors")"
   old "$first" pg_dumpall -w --globals-only --binary-upgrade --no-role-passwords --no-tablespaces < /dev/null > "$work/globals" 2> "$work/errors" ||
     die "Cannot read the roles: $(< "$work/errors")"
-  query "$first" <<< "SELECT datname FROM pg_database WHERE datallowconn AND datconnlimit <> -2 ORDER BY datname" \
+  query "$first" <<< "SELECT datname FROM pg_database WHERE datallowconn AND datconnlimit <> -2 AND datname <> 'template0' ORDER BY datname" \
     > "$work/databases" 2> "$work/errors" || die "Cannot list the databases: $(< "$work/errors")"
   while IFS= read -r -d '' database; do
     if ! check_database "$database"; then
@@ -498,9 +554,7 @@ SQL
     fi
   done < "$work/databases"
 
-  echo "$blocks BLOCKS, $actions ACTION"
-  [ "$unread" -eq 0 ] || die "$unread database(s) could not be checked to the end, so this answer is not complete."
-  [ "$blocks" -eq 0 ] || exit 1
+  answer "$unread"
 }
 
 image=${1:-$(sed -n 's/^ *image: \(psql-cluster:.*\)/\1/p' "$(dirname "$0")/../../compose.yaml")}

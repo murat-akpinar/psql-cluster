@@ -127,6 +127,13 @@ UNSEEN = {"CREATE VIEW s.monitor AS", "CREATE VIEW s.in_backup AS", "CREATE VIEW
           "CREATE INDEX span_index ON s.spans USING btree (((one)::text));",
           "CREATE INDEX spans_index ON s.spans USING btree (((v)::text[]));",
           "CREATE INDEX stopping_index ON s.numbers USING btree (s.looks_up(a));"}
+# The fixes of a statement that fails in the new version. None has a command: the old database can choose what the statement
+# says. None says to drop a table or a database: those hold data, and often only follow from another blocker.
+SETTING = "take the setting that the message names back with RESET, or set a value that 18 accepts"
+TABLE = "fix the other blockers first, this can follow from them; if it stays, change the part of the table that the message is about"
+PART = "change or drop the constraint or property that the message is about, not the table"
+REWRITE = ("drop the object, or rewrite it without what 18 refuses "
+           "(a view on a removed column is dropped and created again without that column)")
 SHOWN_ODD = "a=b 'x\"??[31m"
 EXPECTED = {(level, "shop", name) for level, name in IN_SHOP} | {("BLOCKS", "shop", name) for name in UNSEEN} | {
     ("BLOCKS", SHOWN_ODD, "public.odd.f"), ("BLOCKS", SHOWN_ODD, "-"), ("BLOCKS", "closed", "-"),
@@ -325,7 +332,7 @@ def check_planted_code():
         old.sql(PLANTED_CODE.replace("PORT", old.port))
         code, shown, errors = old.check()
         assert "planted: ran" in shown, f"the planted code did not run, so this shows nothing: {code} {shown}{errors}"
-        assert "planted: ran;" in shown, f"it reaches the password or the old server: {shown}"
+        assert "planted: ran: " in shown, f"it reaches the password or the old server: {shown}"
 
 
 # The same trick aimed at the databases that are tried after this one: they are copied from the trial's template0.
@@ -396,9 +403,9 @@ def check_silent_error():
         old.sql(OTHER_SILENT_CODE)
         code, shown, errors = old.check()
         reasons = {line.split("\t")[2]: line.split("\t")[3] for line in shown.splitlines() if line.startswith("BLOCKS\t")}
-        silent = "its error message has no text on the first line; pg_upgrade --check does not see it"
+        silent = f"its error message has no text on the first line: {TABLE}"
         expected = {f"CREATE TABLE public.{name} (": silent for name in ("line_break", "empty", "spaces", "breaks")}
-        expected["CREATE TABLE public.control ("] = "?; pg_upgrade --check does not see it"
+        expected["CREATE TABLE public.control ("] = f"?: {TABLE}"
         assert (code, reasons) == (1, expected), f"{code} {shown}{errors}"
 
 
@@ -431,7 +438,7 @@ def check_imitating_error():
     failures = []
     with server(OLD, "--data-checksums") as old:
         def tried(after="", **messages):
-            old.sql("".join(RAISES.format(name=f"raise_{table}", table=table, message=message) for table, message in messages.items()) + after)
+            old.sql("".join(RAISES.format(name=f"raise_{number}", table=table, message=message) for number, (table, message) in enumerate(messages.items())) + after)
             code, shown, errors = old.check()
             old.sql(f"DROP TABLE {', '.join(messages)}")
             return code, {line.split("\t")[2]: line.split("\t")[3] for line in shown.splitlines() if line.startswith("BLOCKS\t")}, errors
@@ -439,7 +446,7 @@ def check_imitating_error():
         def expect(case, after="", names=(), **messages):
             code, reasons, errors = tried(after, **messages)
             expected = {dict(names).get(table, f"CREATE TABLE public.{table} ("):
-                        message.partition(r"\n")[0] + "; pg_upgrade --check does not see it" for table, message in messages.items()}
+                        f"{message.partition(chr(92) + 'n')[0]}: {PART if table in dict(names) else TABLE}" for table, message in messages.items()}
             if (code, reasons) != (1, expected):
                 failures.append(f"{case}: {code} {reasons} {errors[-300:]}")
 
@@ -455,6 +462,11 @@ def check_imitating_error():
             failures.append(f"a statement with a 'Command was:' line: {code} {found} {errors[-300:]}")
         old.sql("DROP FUNCTION quoted()")
         expect("a follow-on with a 'CONTEXT:' line", after="COMMENT ON TABLE earlier IS E'x\\nCONTEXT: y';", earlier="boom")
+        # Both parts together are a whole statement about a role that the old database chose: no command for it.
+        code, reasons, errors = tried(**{"\"x';\ny\"": r"x\nCommand was: ALTER ROLE admin SET log_connections TO \'"})
+        forged = reasons.get("ALTER ROLE admin SET log_connections TO ' or CREATE TABLE public.\"x';")
+        if (code, forged) != (1, f"x: {SETTING}"):
+            failures.append(f"a forged statement gets a command: {code} {reasons} {errors[-300:]}")
         # More error lines than pg_restore counts: nothing in this answer can be trusted.
         code, _, errors = tried(trap=FORGED_COUNT)
         if code != 2 or "NOT CHECKED: database postgres" not in errors:
@@ -503,7 +515,7 @@ def shown_for_hostile(number, text, shown):
     if "Command was: " in rest:
         view, trap = f'{view} or ALTER TABLE x OWNER TO y" AS', f"ALTER TABLE x OWNER TO y or {trap}"
     return [("BLOCKS", f'public."{quoted}".f', None), ("ACTION", shown, None), ("BLOCKS", view, None),
-            ("BLOCKS", trap, (first if broken else shown) + "; pg_upgrade --check does not see it")]
+            ("BLOCKS", trap, f"{first if broken else shown}: {PART if trap.startswith('ALTER') else TABLE}")]
 
 
 def expected_for_hostile():
@@ -898,6 +910,138 @@ def check_planted():
         code, shown, errors = old.check()
         assert "BLOCKS\tturkish\tCREATE DATABASE turkish" in shown, f"a locale the image does not have: {shown}{errors}"
         assert code == 2 and "turkish" in errors, f"what is inside was never tried: {code} {errors}"
+
+
+# One of each kind of finding. The last two functions have names that the report cannot show as they are.
+TO_FIX_IN_CLUSTER = r"""
+CREATE ROLE tuned;
+ALTER ROLE tuned SET force_parallel_mode = on;
+CREATE ROLE barman;
+SET password_encryption = md5;
+CREATE ROLE app PASSWORD 'throwaway';
+CREATE DATABASE turkish TEMPLATE template0 LOCALE 'tr_TR.UTF-8';
+CREATE DATABASE "Closed one" ALLOW_CONNECTIONS false;
+CREATE DATABASE half;
+UPDATE pg_database SET datconnlimit = -2 WHERE datname = 'half';
+SELECT format('CREATE DATABASE %I', E'two\nlines') \gexec
+ALTER DATABASE template0 ALLOW_CONNECTIONS true;
+CREATE DATABASE shop CONNECTION LIMIT 50;
+ALTER DATABASE shop SET work_mem = '64MB';
+ALTER DATABASE shop SET force_parallel_mode = on;
+"""
+TO_FIX = r"""
+CREATE SCHEMA s;
+CREATE TABLE s.reg (f regproc);
+CREATE MATERIALIZED VIEW s.kept AS SELECT 'now'::regproc AS f;
+CREATE TABLE s.par (a int NOT NULL);
+CREATE TABLE s."Nullable" () INHERITS (s.par);
+ALTER TABLE s."Nullable" ALTER a DROP NOT NULL;
+CREATE EXTENSION adminpack;
+CREATE EXTENSION only_sql SCHEMA s;
+CREATE FUNCTION s."C function"() RETURNS void LANGUAGE c AS '$libdir/adminpack', 'pg_file_sync';
+CREATE VIEW s.monitor AS SELECT pg_is_in_backup();
+GRANT EXECUTE ON FUNCTION pg_start_backup(text, boolean, boolean) TO barman;
+REVOKE EXECUTE ON FUNCTION pg_stop_backup() FROM public;
+REVOKE EXECUTE ON FUNCTION pg_is_in_backup() FROM public;
+CREATE SUBSCRIPTION sub CONNECTION 'host=127.0.0.1' PUBLICATION p WITH (connect = false);
+CREATE COLLATION s.nd (provider = icu, locale = 'und', deterministic = false);
+CREATE TABLE s.pk (a text COLLATE s.nd PRIMARY KEY);
+CREATE TABLE s.fk (a text COLLATE "C" CONSTRAINT mixed REFERENCES s.pk);
+CREATE TABLE s.words (a text PRIMARY KEY);
+UPDATE pg_collation SET collversion = '2.31' WHERE collversion = '2.41';
+CREATE FUNCTION s.f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1; END';
+CREATE INDEX calling ON s.par (s.f(a));
+SELECT format('CREATE FUNCTION s.%I(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS %L', E'od\x01d', 'BEGIN RETURN $1; END'),
+  format('CREATE INDEX calling_odd ON s.par (s.%I(a))', E'od\x01d'),
+  format('CREATE SCHEMA %I', repeat('"', 63)),
+  format('CREATE FUNCTION %I.%1$I(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS %L', repeat('"', 63), 'BEGIN RETURN $1; END'),
+  format('CREATE INDEX calling_long ON s.par (%I.%1$I(a))', repeat('"', 63)) \gexec
+"""
+DROP_EXTENSION = "install its package in the target image, or, if nothing uses it and without CASCADE, which drops columns: DROP EXTENSION"
+SET_PATH = "since 17 REINDEX and REFRESH see only pg_catalog, so if it uses other names, before the upgrade"
+NO_COMMAND = "(no command here: the name cannot be shown as it is)"
+LONG = '"' * 128
+# Level, database, name, reason and fix, as a reader needs them.
+FIXES = {
+    ("BLOCKS", "Closed one", "-", "accepts no connections, so it was not checked",
+     'allow them, or drop the database: ALTER DATABASE "Closed one" ALLOW_CONNECTIONS true;'),
+    ("BLOCKS", "half", "-", "left by a DROP DATABASE that was interrupted", "finish it: DROP DATABASE half;"),
+    ("BLOCKS", "template0", "-", "accepts connections", "template0 must not: ALTER DATABASE template0 ALLOW_CONNECTIONS false;"),
+    ("BLOCKS", "two?lines", "-", "line break in the database name", "rename the database"),
+    ("BLOCKS", "shop", "left behind", "prepared transaction", "end it in this database with COMMIT PREPARED or ROLLBACK PREPARED"),
+    ("BLOCKS", "-", "ALTER ROLE tuned SET force_parallel_mode TO 'on';", 'unrecognized configuration parameter "force_parallel_mode"',
+     SETTING),
+    ("BLOCKS", "turkish", "CREATE DATABASE turkish", 'invalid LC_COLLATE locale name: "tr_TR.UTF-8"',
+     "add the locale to the target image, or move the data to a database with another one"),
+    ("BLOCKS", "shop", "ALTER DATABASE shop", 'unrecognized configuration parameter "force_parallel_mode"', SETTING),
+    ("BLOCKS", "shop", "s.reg.f", "column type regproc: it stores OIDs that change", "change the column to text, or drop it"),
+    ("BLOCKS", "shop", "s.kept.f", "column type regproc: it stores OIDs that change", "drop it, and create it again without this type"),
+    ("BLOCKS", "shop", 's."Nullable".a', "NOT NULL in the parent table but not here",
+     'connect as the owner of the table, not as a superuser, and fill its empty values, then: ALTER TABLE s."Nullable" ALTER a SET NOT NULL;'),
+    ("BLOCKS", "shop", 'CREATE TABLE s."Nullable" (', 'column "a" in child table "Nullable" must be marked NOT NULL', TABLE),
+    ("BLOCKS", "shop", "pg_catalog.adminpack", "not in 18: library $libdir/adminpack", f"{DROP_EXTENSION} adminpack;"),
+    ("BLOCKS", "shop", 's."C function"()', "not in 18: library $libdir/adminpack",
+     'install the library in the target image, or drop the function: DROP ROUTINE s."C function"();'),
+    ("BLOCKS", "shop", "CREATE VIEW s.monitor AS", "function pg_is_in_backup() does not exist", REWRITE),
+    ("BLOCKS", "shop", 'GRANT ALL ON FUNCTION pg_catalog.pg_start_backup(label text, fast boolean, exclusive boolean) TO barman;',
+     "function pg_catalog.pg_start_backup(text, boolean, boolean) does not exist",
+     "take the right back with REVOKE"),
+    ("BLOCKS", "shop", "ALTER TABLE ONLY s.fk", 'foreign key constraint "mixed" cannot be implemented', PART),
+    ("BLOCKS", "shop", "REVOKE ALL ON FUNCTION pg_catalog.pg_is_in_backup() FROM PUBLIC;", "function pg_catalog.pg_is_in_backup() does not exist",
+     "give the right back with GRANT"),
+    ("ACTION", "-", "data checksums", "off here, on by default in 18", "pg_checksums --enable on the stopped old server, or initdb --no-data-checksums"),
+    ("ACTION", "-", "WAL segment size", "64MB here, 16MB by default", "create the new cluster with initdb --wal-segsize=64"),
+    ("ACTION", "-", "app", "md5 password, deprecated in 18", "set it again with password_encryption = scram-sha-256"),
+    ("ACTION", "shop", "cdc", "logical replication slot, does not come over", "create it again after the upgrade"),
+    ("ACTION", "shop", "sub", "subscription, comes over disabled", "set it up again after the upgrade, its table states are lost"),
+    ("ACTION", "shop", "s.only_sql", "not in 18, cannot be updated", f"{DROP_EXTENSION} only_sql;"),
+    ("ACTION", "shop", "s.words_pkey", 'sorted by pg_catalog."default" of glibc 2.31, the target image has 2.41', "REINDEX after the upgrade"),
+    ("ACTION", "shop", "s.calling", "calls s.f(integer), which sets no search_path", f"{SET_PATH}: ALTER FUNCTION s.f(integer) SET search_path = ...;"),
+    ("ACTION", "shop", "s.calling_odd", 'calls s."od?d"(integer), which sets no search_path', f"{SET_PATH} {NO_COMMAND}"),
+    ("ACTION", "shop", "s.calling_long", f'calls "{LONG[1:]}.{LONG}(integer), which sets no search_path', f"{SET_PATH} {NO_COMMAND}"),
+}
+NOT_COMPLETE = "(This answer is not complete: the upgrade must not start.)"
+
+
+def check_fixes():
+    with server(OLD, "--wal-segsize=64", before=ONLY_HERE) as old:
+        old.sql(TO_FIX_IN_CLUSTER)
+        old.sql(SLOT + TO_FIX + PREPARED, "shop")
+        code, shown, errors = old.check()
+        rows = [line.split("\t") for line in shown.splitlines()[:-1]]
+        found = {(level, database, "CREATE DATABASE turkish" if name.startswith("CREATE DATABASE turkish ") else name, text)
+                 for level, database, name, text in rows}
+        expected = {(*row[:3], f"{row[3]}: {row[4]}") for row in FIXES}
+        assert found == expected, "\n".join(["missing", *map(str, sorted(expected - found)), "too much", *map(str, sorted(found - expected)), errors])
+        assert code == 2 and errors.endswith(f"1 database(s) could not be checked to the end. {NOT_COMPLETE}\n"), f"{code} {errors}"
+
+        # As the reader does: paste each command that is complete, write those that are only named, and check again.
+        old.sql('DROP DATABASE turkish; ALTER DATABASE "two\nlines" RENAME TO one_line; ALTER ROLE tuned RESET force_parallel_mode')
+        old.sql("ALTER DATABASE shop RESET force_parallel_mode; REVOKE ALL ON FUNCTION pg_start_backup(text, boolean, boolean) FROM barman", "shop")
+        for _, database, _, text in rows:
+            command = re.search(r": ((?:ALTER|DROP) [^:]*;)$", text)
+            if command and "..." not in command[1]:
+                old.sql(command[1], "postgres" if database in ("-", "Closed one", "half", "template0") else database)
+        code, shown, errors = old.check()
+        left = {name for level, _, name in findings(shown) if level == "BLOCKS"}
+        assert (code, left) == (1, {"left behind", "s.reg.f", "s.kept.f", "CREATE VIEW s.monitor AS", "ALTER TABLE ONLY s.fk",
+                                    "REVOKE ALL ON FUNCTION pg_catalog.pg_is_in_backup() FROM PUBLIC;"}), f"the commands do not help: {code} {shown}{errors}"
+
+
+def check_answer():
+    """The last line says whether the upgrade may start."""
+    with server(OLD, "--data-checksums") as old:
+        for change, expected, total, answer in (
+                ("", 0, "0 BLOCKS, 0 ACTION", "Nothing that was found stops the upgrade, and no work is left."),
+                ("SET password_encryption = md5; CREATE ROLE app PASSWORD 'throwaway'", 0, "0 BLOCKS, 1 ACTION",
+                 "Nothing that was found stops the upgrade. The ACTION lines are the work that is left, before or after it."),
+                ("CREATE VIEW monitor AS SELECT pg_is_in_backup()", 1, "1 BLOCKS, 1 ACTION",
+                 "The upgrade must not start. Fix the blockers and run this again.")):
+            old.sql(change)
+            code, shown, errors = old.check()
+            assert (code, shown.splitlines()[-2:]) == (expected, [total, answer]), f"{code} {shown}{errors}"
+        code, shown, errors = old.check(PGPASSWORD="wrong")
+        assert (code, shown) == (2, "") and errors.endswith(f" {NOT_COMPLETE}\n"), f"{code} {shown}{errors}"
 
 
 # The database sorts by en_US. The indexes in the first part depend on an order that another glibc or ICU can change.
