@@ -319,7 +319,7 @@ main() {
   unset "${!PG@}"
   export LC_ALL=C.UTF-8
   if has_samples; then die "The sample databases are there already: docker exec -it $bench psql pagila. Remove them first: $0 --remove, in the menu choice 12."; fi
-  docker image inspect "$target" > /dev/null 2>&1 || die "The target image $target is not on this machine: docker compose build"
+  require_target "$target"
   work=$(mktemp -d)
   id=${work##*/} kept=no
   trap cleanup EXIT

@@ -28,6 +28,7 @@ SAMPLE_LABEL = "label=psql-cluster.sample-upgrade"
 SAMPLE_DATABASES = ["pagila", "chinook", "northwind", "search", "ledger"]
 OLD = "postgres:14.25-trixie"
 NEW = "postgres:18.7-trixie"
+MIDDLE = "postgres:16.16-trixie"
 OTHER_GLIBC = "postgres:14.25-bookworm"
 ODD = "a=b 'x\"\n\x1b[31m"
 # Only ends a run that hangs: a busy machine must never reach it. What a check says about time, it says by other evidence.
@@ -202,9 +203,9 @@ class Server:
         # Both write a random key into their output.
         return re.sub(r"\\(un)?restrict .*", "", shown)
 
-    def check(self, stdin=subprocess.DEVNULL, through=(), **env):
+    def check(self, stdin=subprocess.DEVNULL, through=(), image=NEW, **env):
         """through is a command that runs the script, which it gets as its last arguments."""
-        run = subprocess.Popen([*through, SCRIPT, NEW], env=self.env(**env), stdin=stdin, stdout=subprocess.PIPE,
+        run = subprocess.Popen([*through, SCRIPT, image], env=self.env(**env), stdin=stdin, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True, errors="surrogateescape", start_new_session=True)
         try:
             shown, errors = run.communicate(timeout=HANG_SECONDS)
@@ -1513,9 +1514,10 @@ def check_rehearsal_interrupted():
 
 
 def check_rehearsal_refuses():
-    for arguments, env, words in (([NEW], {"ROWS": "5; x"}, "ROWS"), (["no-such-image:1"], {}, "no-such-image:1")):
+    for arguments, env, words in (([NEW], {"ROWS": "5; x"}, "ROWS"), (["no-such-image:1"], {}, "no-such-image:1"),
+                                  ([MIDDLE], {}, "is not PostgreSQL 18")):
         run = subprocess.run([REHEARSAL, *arguments], env={**os.environ, **env}, capture_output=True, text=True, timeout=HANG_SECONDS)
-        assert run.returncode == 1 and words in run.stderr, f"{words}: {run.returncode} {run.stderr}"
+        assert (run.returncode, run.stdout) == (1, "") and words in run.stderr, f"{words}: {run.returncode} {run.stdout}{run.stderr}"
 
 
 def samples_left():
@@ -1584,6 +1586,11 @@ def samples_removed():
 def samples_without_docker():
     code, shown = samples("--remove", "--yes", DOCKER_CONTEXT="default", DOCKER_HOST="unix:///nonexistent")
     assert code and "No sample databases" not in shown, f"--remove claims success without Docker: {code} {shown}"
+
+
+def samples_to_16():
+    code, shown = samples(MIDDLE)
+    assert code == 1 and "is not PostgreSQL 18" in shown and "Downloading" not in shown, f"it always ends at 18: {code} {shown}"
 
 
 def samples_behind(before, *arguments):
@@ -1667,6 +1674,7 @@ def check_samples():
     assert not samples_left(), "there are sample databases on this machine, and this test would remove them: sample-upgrade.sh --remove"
     try:
         samples_without_docker()
+        samples_to_16()
         samples_with_wrong_sum()
         samples_interrupted()
         samples_with_hostile_dump()
@@ -1981,6 +1989,71 @@ def check_long_bodies():
         code, shown, errors = old.check()
         row = "ACTION\tpostgres\tpublic.long()\tlook at this: its body is too long to search for removed names: read it yourself"
         assert code == 1 and row in shown.splitlines(), f"a body that was not searched: {code} {shown}{errors}"
+
+
+# Some of it stops or follows the step to 16, and the rest only the one to 18.
+IN_BOTH_STEPS = """
+SET password_encryption = md5;
+CREATE ROLE app LOGIN PASSWORD 'throwaway';
+CREATE EXTENSION adminpack;
+CREATE EXTENSION only_sql;
+CREATE VIEW in_backup AS SELECT pg_is_in_backup();
+CREATE VIEW monitor AS SELECT buffers_backend FROM pg_stat_bgwriter;
+CREATE TABLE rights (a aclitem);
+CREATE TABLE par (a int NOT NULL);
+CREATE TABLE nullable () INHERITS (par);
+ALTER TABLE nullable ALTER a DROP NOT NULL;
+CREATE FUNCTION f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1; END';
+CREATE INDEX calling ON par (f(a));
+CREATE FUNCTION several() RETURNS bigint LANGUAGE plpgsql AS 'BEGIN
+  PERFORM pg_start_backup(''a''), current_setting(''promote_trigger_file'');
+  RETURN (SELECT buffers_backend FROM pg_stat_bgwriter);
+END';
+"""
+# effective_io_concurrency has the default of 18, hash_mem_multiplier the one of 16 and 18.
+CONFIGURED_FOR_16 = """
+effective_io_concurrency = 16
+hash_mem_multiplier = 2
+old_snapshot_threshold = 1h
+ssl_ecdh_curve = 'secp384r1'
+force_parallel_mode = off
+vacuum_defer_cleanup_age = 0
+"""
+STEP_TO_16 = {
+    ("BLOCKS", "postgres", "CREATE VIEW public.in_backup AS", f"function pg_is_in_backup() does not exist: {REWRITE.replace('18', '16')}"),
+    ("BLOCKS", "postgres", "public.rights.a", "column type aclitem: its format changed in 16: change the column to text, or drop it"),
+    ("BLOCKS", "postgres", "public.nullable.a", "NOT NULL in the parent table but not here: connect as the owner of the table, not as a superuser, and fill its empty values, "
+     "then: ALTER TABLE public.nullable ALTER a SET NOT NULL;"),
+    ("BLOCKS", "postgres", "CREATE TABLE public.nullable (", f'column "a" in child table must be marked NOT NULL: {TABLE}'),
+    ("ACTION", "postgres", "public.only_sql", f"not in 16, cannot be updated: {DROP_EXTENSION} only_sql;"),
+    ("ACTION", "postgres", "public.several()", f"look at this: names pg_start_backup, removed in 15 {NO_PROOF}: after the upgrade call pg_backup_start, which has no exclusive mode"),
+    ("ACTION", "postgres", "public.several()", f"look at this: names promote_trigger_file, removed in 16 {NO_PROOF}: call pg_promote"),
+    ("ACTION", "-", "effective_io_concurrency = 16", f"{NOT_COPIED}: {SET_AGAIN}"),
+    ("ACTION", "-", "old_snapshot_threshold = 1h", f"{NOT_COPIED}: {SET_AGAIN}"),
+    ("ACTION", "-", "ssl_ecdh_curve", f"{NOT_COPIED}: {SET_AGAIN}"),
+    ("ACTION", "-", "force_parallel_mode = off", f"called debug_parallel_query in 16: {SET_AGAIN}, under its new name"),
+    ("ACTION", "-", "vacuum_defer_cleanup_age = 0", f"not in 16: {LEAVE_OUT}"),
+}
+
+
+def check_step_to_16():
+    with server(OLD, before=ONLY_HERE, settings=()) as old:
+        old.sql(IN_BOTH_STEPS)
+        old.configure(CONFIGURED_FOR_16)
+        code, shown, errors = old.check(image=MIDDLE)
+        found = [tuple(line.split("\t")) for line in shown.splitlines() if "\t" in line]
+        assert (code, sorted(found)) == (1, sorted(STEP_TO_16)), \
+            f"missing {STEP_TO_16 - set(found)}, too much {set(found) - STEP_TO_16}: {code} {errors}"
+        code, shown = old.screen(command=(SCRIPT, MIDDLE), NO_COLOR="1")
+        assert code == 1 and shown.startswith("Upgrade check: PostgreSQL 14 \u2192 16\n"), f"{code} {shown}"
+
+        code, shown, errors = old.check(image=OLD)
+        assert (code, shown) == (2, "") and "not PostgreSQL 16 or 18" in errors, f"an image of another version: {code} {shown}{errors}"
+
+    with server(OLD, "--data-checksums", settings=()) as old:
+        code, shown, errors = old.check(image=MIDDLE)
+        row = "ACTION\t-\tdata checksums\ton here, off by default in 16: create the new cluster with initdb --data-checksums"
+        assert (code, shown.splitlines()[:-1]) == (0, [row, "0 BLOCKS, 1 ACTION"]), f"initdb of 16 makes no checksums: {code} {shown}{errors}"
 
 
 def check_other_version():

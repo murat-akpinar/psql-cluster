@@ -15,6 +15,13 @@ die() {
   exit 1
 }
 
+# The image $1 must be here and have PostgreSQL 18, where the last step goes.
+require_target() {
+  local settings
+  settings=$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2> /dev/null) || die "The target image $1 is not on this machine: docker compose build"
+  grep -qx PG_MAJOR=18 <<< "$settings" || die "The target image $1 is not PostgreSQL 18."
+}
+
 # For a Dockerfile: takes the servers of 14 and 16 from the official images of the same Debian release, or from the stages $1 and $2.
 copy_binaries() {
   set -- "${1:-$BINARIES_14}" "${2:-$BINARIES_16}"

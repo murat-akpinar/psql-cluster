@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Lists what stands in the way of pg_upgrade from PostgreSQL 14 to 18, in every database. Changes nothing there.
+# Lists what stands in the way of pg_upgrade from PostgreSQL 14 to the version of the target image, 16 or 18, in every
+# database. Changes nothing there.
 #   PGHOST=10.0.0.5 PGUSER=postgres PGPASSWORD=... scripts/update/check-upgrade.sh [target image]
 # BLOCKS stops pg_upgrade, part of it only after "pg_upgrade --check" has passed. ACTION is work before or after it.
 # A terminal gets a list to read, a pipe one line per finding with four fields, separated by tabs.
@@ -18,7 +19,6 @@ if [ -t 1 ]; then screen=yes; fi
 if [ -t 1 ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then red=$'\e[31m' yellow=$'\e[33m' reset=$'\e[0m'; fi
 
 SOURCE=14
-TARGET=18
 MAX_LENGTH=400
 # It goes to psql as one argument, and Linux allows 128 KiB for that.
 MAX_ICU_BYTES=120000
@@ -149,7 +149,10 @@ SELECT 'BLOCKS', database, gid, 'prepared transaction', 'end it in this database
 FROM pg_prepared_xacts
 UNION ALL
 SELECT 'ACTION', '-', 'data checksums', 'off here, on by default in ' || :'target', 'pg_checksums --enable on the stopped old server, or initdb --no-data-checksums', 'data checksums'
-WHERE current_setting('data_checksums') = 'off'
+WHERE :target >= 18 AND current_setting('data_checksums') = 'off'
+UNION ALL
+SELECT 'ACTION', '-', 'data checksums', 'on here, off by default in ' || :'target', 'create the new cluster with initdb --data-checksums', 'data checksums'
+WHERE :target < 18 AND current_setting('data_checksums') = 'on'
 UNION ALL
 SELECT 'ACTION', '-', 'WAL segment size', format('%s here, 16MB by default', current_setting('wal_segment_size')),
   'create the new cluster with initdb --wal-segsize=' || pg_size_bytes(current_setting('wal_segment_size')) / 1048576, 'WAL segment size'
@@ -159,7 +162,7 @@ SELECT 'ACTION', '-', rolname, 'the role that created the server, not postgres',
 FROM pg_roles WHERE oid = 10 AND rolname <> 'postgres'
 UNION ALL
 SELECT 'ACTION', '-', rolname, 'md5 password, deprecated in 18', 'set it again with password_encryption = scram-sha-256', 'role: ' || rolname
-FROM pg_authid WHERE rolpassword LIKE 'md5%'
+FROM pg_authid WHERE :target >= 18 AND rolpassword LIKE 'md5%'
 UNION ALL
 SELECT 'ACTION', database, slot_name, 'logical replication slot, does not come over', 'create it again after the upgrade', 'slot: ' || slot_name
 FROM pg_replication_slots WHERE slot_type = 'logical' AND NOT temporary
@@ -256,7 +259,7 @@ finding(level, name, reason, fix, object) AS (
   SELECT 'ACTION', name, format('calls %s, which sets no search_path', p.oid::regprocedure),
     format('since 17 REINDEX and REFRESH see only pg_catalog, so if it uses other names, before the upgrade: ALTER FUNCTION %s SET search_path = ...;', p.oid::regprocedure), object
   FROM uses JOIN pg_proc p ON classid = 'pg_proc'::regclass AND objid = p.oid
-  WHERE p.oid >= 16384 AND prosqlbody IS NULL AND prolang IN (SELECT oid FROM pg_language WHERE lanname NOT IN ('c', 'internal'))
+  WHERE :target >= 17 AND p.oid >= 16384 AND prosqlbody IS NULL AND prolang IN (SELECT oid FROM pg_language WHERE lanname NOT IN ('c', 'internal'))
     AND NOT EXISTS (SELECT FROM unnest(proconfig) setting WHERE setting LIKE 'search_path=%')
 )
 SELECT DISTINCT level, current_database(), name, reason, fix, object FROM finding ORDER BY level DESC, name, reason, fix
@@ -303,7 +306,7 @@ body AS MATERIALIZED (
 SELECT 'ACTION', current_database(), function,
   format('look at this: names %s, removed in %s (a name search, no proof)', string_agg(concat_ws('.', view, name), ', ' ORDER BY name), release), fix, 'function: ' || function
 FROM body CROSS JOIN removed CROSS JOIN LATERAL unnest(names) name
-WHERE name = ANY (words) AND (view IS NULL OR view = ANY (words))
+WHERE release <= :target AND name = ANY (words) AND (view IS NULL OR view = ANY (words))
 GROUP BY function, release, fix
 UNION ALL
 SELECT 'ACTION', current_database(), function, 'look at this: its body is too long to search for removed names', 'read it yourself', 'function: ' || function
@@ -855,7 +858,8 @@ main() {
   trap cleanup EXIT
   trap 'exit 130' INT TERM HUP
   start_reader
-  [ "$(docker exec "$reader" printenv PG_MAJOR)" = "$TARGET" ] || die "The target image is not PostgreSQL $TARGET."
+  TARGET=$(docker exec "$reader" printenv PG_MAJOR) || true
+  [[ $TARGET =~ ^(16|18)$ ]] || die "The target image is not PostgreSQL 16 or 18."
   extensions=$(files "/usr/share/postgresql/$TARGET/extension" .control) || die "The target image is not one of the Debian based ones."
   libraries=$(files "/usr/lib/postgresql/$TARGET/lib" .so) || die "The target image is not one of the Debian based ones."
   glibc=$(docker exec "$reader" getconf GNU_LIBC_VERSION) || die "The target image is not one of the Debian based ones."

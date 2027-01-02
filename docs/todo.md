@@ -699,7 +699,7 @@ Rules:
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
   - Acceptance: "Metin olarak saklanan fonksiyon gövdeleri denenmez" of `docs/OPERASYON.md` names the hint, and that no hint does not mean the function is fine
 
-- [ ] The upgrade check can look at the step to 16 alone
+- [x] The upgrade check can look at the step to 16 alone
   - Why: the user goes 14 → 16 → 18, and today only 18 can be the target
   - Uses: `TARGET`, `main`, `cluster_sql`, `database_sql`, the settings and the list of removed names of `scripts/update/check-upgrade.sh`; `BINARIES_16` of `scripts/update/steps.sh` (`postgres:16.16-trixie`); `upgrade`, `new_directory`, `fix_blockers` of `scripts/update/test-upgrade.sh`
   - Produces: `check-upgrade.sh IMAGE` checks the one step from 14 to the major of that image, 16 or 18; `check_step_to_16` in the tests
@@ -707,8 +707,8 @@ Rules:
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: red first: with the image of 16 the script ends with "The target image is not PostgreSQL 18."
   - Acceptance: the target comes from the image; another major than 16 or 18 exits 2. Reasons and heading name the version that was checked
-  - Acceptance: with 16, a view on `pg_is_in_backup()` and an `aclitem` column are BLOCKS, a view on `buffers_backend` is not. Rules of a later release stay silent: NOT NULL of a child table, checksums and md5 (18), `search_path` (17), names removed after 16. Settings are compared with the defaults of 16
-  - Acceptance: `pg_upgrade` itself agrees → `scripts/update/test-upgrade.sh` also runs `upgrade 14 16 16-check --check` twice within `fix_blockers`: with the `aclitem` column left it is refused, and with only the NOT NULL case and `adminpack` left it is accepted. It still ends with `The rehearsal passed.`
+  - Acceptance: with 16, a view on `pg_is_in_backup()` and an `aclitem` column are BLOCKS, a view on `buffers_backend` is not. Rules of a later release stay silent: checksums that are off and md5 (18), `search_path` (17), names removed after 16. Checksums that are on are an ACTION (decided 2027-01-02: `initdb` of 16 creates none, and `pg_upgrade` refuses the difference). NOT NULL of a child table is BLOCKS here too (decided 2027-01-02: `pg_upgrade` 16.16 refuses it). Settings are compared with the defaults of 16
+  - Acceptance: `pg_upgrade` itself agrees → `scripts/update/test-upgrade.sh` also runs `upgrade 14 16 16-check --check` three times within `fix_blockers`: with the `aclitem` column left it is refused, with the NOT NULL case left too, and with only `adminpack` left it is accepted. It still ends with `The rehearsal passed.`
   - Acceptance: with the image of 18 the piped output is byte for byte as before this box
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
   - Acceptance: both READMEs and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` name this form, and an own image of 16 for extensions that the official one does not have

@@ -184,21 +184,31 @@ check_report() {
   ok "check-upgrade.sh reports everything that was planted"
 }
 
+# The step to $2, or to 18, must be refused with the words $1.
 refused() {
-  if upgrade 14 18 18-check --check; then die "pg_upgrade --check accepts: $1"; fi
-  grep -qF "$1" "$work/output" || die "pg_upgrade --check does not say \"$1\": $(< "$work/output")"
-  ok "pg_upgrade --check refuses: $1"
+  local to=${2:-18}
+  if upgrade 14 "$to" "$to-check" --check; then die "pg_upgrade --check to $to accepts: $1"; fi
+  grep -qF "$1" "$work/output" || die "pg_upgrade --check to $to does not say \"$1\": $(< "$work/output")"
+  ok "pg_upgrade --check to $to refuses: $1"
 }
 
 # Every problem has to be the reason for a refusal before it is fixed.
 fix_blockers() {
-  local entry database words fix
+  local entry database name words fix
   new_directory 18 18-check
+  new_directory 16 16-check
   refused "old cluster does not use data checksums but the new one does"
   pg 14 pg_checksums --enable --no-sync -D /work/14 < /dev/null > "$work/output" 2>&1 || die "pg_checksums: $(< "$work/output")"
   for entry in "${BLOCKERS[@]}"; do
-    IFS='|' read -r database _ words fix <<< "$entry"
+    IFS='|' read -r database name words fix <<< "$entry"
     refused "$words"
+    case "$name" in
+      public.rights.a | public.nullable.a) refused "$words" 16 ;;
+      pg_catalog.adminpack)
+        upgrade 14 16 16-check --check || die "pg_upgrade --check to 16 refuses: $(< "$work/output")"
+        ok "pg_upgrade --check to 16 accepts adminpack"
+        ;;
+    esac
     # A database that accepts no connections is changed from another one.
     if [ "$database" = closed ]; then database=postgres; fi
     start_server 14
@@ -289,7 +299,7 @@ main() {
   unset "${!PG@}"
   export LC_ALL=C.UTF-8 PGPASSWORD
   if ! [[ $ROWS =~ ^[1-9][0-9]{2,8}$ ]]; then die "ROWS must be a number from 100 to 999999999."; fi
-  docker image inspect "$target" > /dev/null 2>&1 || die "The target image $target is not on this machine: docker compose build"
+  require_target "$target"
   PGPASSWORD=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
   work=$(mktemp -d)
   local id=${work##*/}

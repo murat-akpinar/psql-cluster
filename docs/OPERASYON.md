@@ -612,9 +612,26 @@ read -rs PGPASSWORD && export PGPASSWORD
 PGHOST=10.0.0.5 PGUSER=postgres scripts/update/check-upgrade.sh
 ```
 
-**Primary'ye**, sunucuyu kuran rolle bağlan (çoğunlukla `postgres`; `pg_upgrade` başkasını kabul etmez). Bağlantı libpq'nun `PG*` değişkenleriyle kurulur. `psql` ve `pg_dump` hedef imajdan gelir, makinede kurulu olmaları gerekmez. Bu yüzden evdeki `~/.pgpass` ve `~/.postgresql` görünmez, dosyaları tam yoluyla ver (`PGPASSFILE`, `PGSSLROOTCERT`). Hedef imaj `compose.yaml`'daki imajdır ve bu makinede bulunmalıdır; başkası için adını argüman olarak ver (Debian tabanlı olmalı).
+**Primary'ye**, sunucuyu kuran rolle bağlan (çoğunlukla `postgres`; `pg_upgrade` başkasını kabul etmez). Bağlantı libpq'nun `PG*` değişkenleriyle kurulur. `psql` ve `pg_dump` hedef imajdan gelir, makinede kurulu olmaları gerekmez. Bu yüzden evdeki `~/.pgpass` ve `~/.postgresql` görünmez, dosyaları tam yoluyla ver (`PGPASSFILE`, `PGSSLROOTCERT`). Hedef imaj `compose.yaml`'daki imajdır ve bu makinede bulunmalıdır; başkası için adını argüman olarak ver (Debian tabanlı, PostgreSQL 16 ya da 18 olmalı; başka sürümde `2` döner).
 
-İki yoldan bakar: `pg_upgrade --check`'in reddettiklerini ve sonradan iş çıkaranları sorgularla bulur; gerisi için şemayı (veri olmadan) `pg_upgrade` gibi okuyup geçici, boş bir PostgreSQL 18'e yükler ve hata veren her komutu yazar. Şemayı yüklemek içindeki kodu da çalıştırabilir; bu yüzden o sunucu ağı, parolası ve bağlı dosyası olmayan ayrı bir konteynerdir, her veritabanı için yenisi açılır (veritabanı başına birkaç saniye, en çok 2 GB bellek). 15 dakikada bitmeyen yükleme "NOT CHECKED" sayılır; çok büyük şemada `TRIAL_SECONDS` ile uzat. Konteynerler iş bitince ve Ctrl-C'de silinir. Şema okunurken tablolarda `ACCESS SHARE` kilidi durur: o sırada `ALTER TABLE` bekler, okuma ve yazma beklemez.
+**Yalnızca 14 → 16 adımı** için 16'nın imajını ver. Denetlenen sürümü imaj belirler; başlıkta ve nedenlerde 16 yazar, ayarlar 16'nın varsayılanlarıyla karşılaştırılır:
+
+```bash
+docker pull postgres:16.16-trixie
+PGHOST=10.0.0.5 PGUSER=postgres scripts/update/check-upgrade.sh postgres:16.16-trixie
+```
+
+Yalnızca sonraki adımı ilgilendirenler burada çıkmaz: 17 ve 18'de kaldırılan adlar, `search_path`, md5 parola ve kapalı data checksums. Açık checksum ise burada `ACTION` olur: 16'nın `initdb`'si onu kendiliğinden açmaz, `pg_upgrade` da farkı reddeder. Bu yüzden temiz bir sonuç 18 için bir şey söylemez; argümansız da çalıştır. Resmi imajda olmayan bir eklenti (örneğin pgvector) bu adımda `BLOCKS` ya da `not in 16` olur. Kullanılıyorsa kendi 16 imajını kur ve onun adını ver; 16'ya yükseltirken de aynı paket gerekir:
+
+```bash
+docker build -t my-postgres:16 - << 'DOCKERFILE'
+FROM postgres:16.16-trixie
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-16-pgvector
+DOCKERFILE
+PGHOST=10.0.0.5 PGUSER=postgres scripts/update/check-upgrade.sh my-postgres:16
+```
+
+İki yoldan bakar: `pg_upgrade --check`'in reddettiklerini ve sonradan iş çıkaranları sorgularla bulur; gerisi için şemayı (veri olmadan) `pg_upgrade` gibi okuyup hedef sürümde geçici, boş bir PostgreSQL'e yükler ve hata veren her komutu yazar. Şemayı yüklemek içindeki kodu da çalıştırabilir; bu yüzden o sunucu ağı, parolası ve bağlı dosyası olmayan ayrı bir konteynerdir, her veritabanı için yenisi açılır (veritabanı başına birkaç saniye, en çok 2 GB bellek). 15 dakikada bitmeyen yükleme "NOT CHECKED" sayılır; çok büyük şemada `TRIAL_SECONDS` ile uzat. Konteynerler iş bitince ve Ctrl-C'de silinir. Şema okunurken tablolarda `ACCESS SHARE` kilidi durur: o sırada `ALTER TABLE` bekler, okuma ve yazma beklemez.
 
 Denetle, düzelt, yeniden denetle:
 
@@ -656,7 +673,7 @@ Bilinmesi gerekenler:
 - **Bir engel başka satırlar da doğurur.** Kitaplığı eksik bir eklentinin türünü kullanan tablolar da hata verir. Önce eklentiyi çöz, yeniden çalıştır.
 - **`search_path` satırları olasılıktır.** Fonksiyonun gerçekten başka şema kullanıp kullanmadığı dışarıdan anlaşılmaz. Kullanıyorsa sonraki `REINDEX` ya da `REFRESH` hata verir. SQL dilindeki bir fonksiyona kurulu index yükseltmeyi de durdurabilir; o zaman ayrıca `BLOCKS` olarak çıkar.
 - **Unlogged partitioned table** listelenmez: yükseltmeyi durdurmadı. Ana tablo kendiliğinden logged oldu, parçalar olduğu gibi kaldı.
-- **Metin olarak saklanan fonksiyon gövdeleri denenmez.** 18'de olmayan bir şeyi (`pg_start_backup`, `pg_stat_bgwriter.buffers_backend`) kullanan fonksiyon yükseltmeyi durdurmaz, ilk çağrıda hata verir. Denetim gövdelerde 15–18 sürüm notlarının kaldırdığı adları arar ve bulduğunu `ACTION` olarak yazar: `look at this: names pg_start_backup, removed in 15`.
+- **Metin olarak saklanan fonksiyon gövdeleri denenmez.** 18'de olmayan bir şeyi (`pg_start_backup`, `pg_stat_bgwriter.buffers_backend`) kullanan fonksiyon yükseltmeyi durdurmaz, ilk çağrıda hata verir. Denetim gövdelerde 15'ten hedef sürüme kadarki sürüm notlarının kaldırdığı adları arar ve bulduğunu `ACTION` olarak yazar: `look at this: names pg_start_backup, removed in 15`.
   - Bu yalnızca bir ad aramasıdır, kanıt değildir: ad bir yorumda ya da başka bir anlamda geçiyor olabilir. Gövdeyi aç ve bak; gövdenin kendisi ekrana yazılmaz.
   - İpucu çıkmaması fonksiyonun sağlam olduğunu göstermez. Parçalardan kurulan adlar, listede olmayan adlar ve davranışı değişen fonksiyonlar görünmez. 1 MB'tan uzun gövde aranmaz, `its body is too long to search` satırı olur. `NOT CHECKED` yazan veritabanında bu satırlar eksik olabilir. Önemli fonksiyonları provada çağırarak dene.
   - Eklentilerin fonksiyonlarına bakılmaz. C fonksiyonlarını ve `BEGIN ATOMIC` gövdelerini deneme yüklemesi zaten sınar.
@@ -680,7 +697,7 @@ ROWS=3000000 scripts/update/test-upgrade.sh postgres:18.7-trixie   # daha çok s
 
 Kendi kurduğu PostgreSQL 14'e örnek veri ve engeller koyar, 14 → 16 → 18 geçişini yapar. Kendi konteynerleri, volume'ü ve imajı vardır; bitince ve Ctrl-C'de siler, pg1–pg3'e dokunmaz. Gerçek veriyi denemez. İlk çalıştırmada iki resmi PostgreSQL 14 imajını ve 16'yı indirir. Dönüş: `0` her adım beklendiği gibi, `1` ilk sapmada durdu.
 
-Denedikleri: ön kontrol her engeli yazıyor ve `pg_upgrade --check` aynılarını reddediyor; yarıda kalan adımdan sonra eski sürüm aynı içerikle yeniden açılıyor; her adımda bütün tabloların satır sayısı ve içerik özeti eşit, `pg_amcheck` temiz, sequence'lar kaldığı yerden sürüyor, eklentiler çalışıyor.
+Denedikleri: ön kontrol her engeli yazıyor ve `pg_upgrade --check` aynılarını reddediyor, `aclitem` ile NOT NULL farkını 16 adımında da; yarıda kalan adımdan sonra eski sürüm aynı içerikle yeniden açılıyor; her adımda bütün tabloların satır sayısı ve içerik özeti eşit, `pg_amcheck` temiz, sequence'lar kaldığı yerden sürüyor, eklentiler çalışıyor.
 
 ### Örnek veritabanlarıyla, sonucu görerek
 
