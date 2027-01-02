@@ -34,6 +34,8 @@ MAX_FILE_MB=50
 MAX_LINE=16000
 # pg_dump's whole statement. The words alone can also be in a string or in a quoted name of another statement.
 OWNER_STATEMENT='^ALTER ([^"'\'']|"([^"]|"")*")* OWNER TO ([a-z_][a-z0-9_$]*|"([^"]|"")*");$'
+# What pg_restore is at: the OIDs of the catalog and of the object in the old server.
+ORIGIN='^pg_restore: from TOC entry [0-9]+; ([0-9]+ [0-9]+) '
 # For the body of one function: its words need many times that in the memory of the old server.
 MAX_BODY_BYTES=1000000
 # Up to the value, which may be a secret. " TO " can also be in a quoted name.
@@ -272,6 +274,10 @@ finding(level, name, reason, fix, object) AS (
   FROM uses JOIN pg_proc p ON classid = 'pg_proc'::regclass AND objid = p.oid
   WHERE :target >= 17 AND p.oid >= 16384 AND prosqlbody IS NULL AND prolang IN (SELECT oid FROM pg_language WHERE lanname NOT IN ('c', 'internal'))
     AND NOT EXISTS (SELECT FROM unnest(proconfig) setting WHERE setting LIKE 'search_path=%')
+  UNION ALL
+  -- No finding: what fails with an extension whose library is missing, for failed_statement.
+  SELECT 'MEMBER', format('%s %s', classid::oid, objid), '', '', ''
+  FROM pg_depend WHERE refclassid = 'pg_extension'::regclass AND deptype = 'e' AND refobjid IN (SELECT extension FROM library)
 )
 SELECT DISTINCT level, current_database(), name, reason, fix, object FROM finding ORDER BY level DESC, name, reason, fix
 SQL
@@ -640,11 +646,11 @@ report() {
   "$2" | query "$1" > "$work/rows" 2> "$work/errors" || return 1
   while IFS= read -r -d '' level && IFS= read -r -d '' where && IFS= read -r -d '' name && IFS= read -r -d '' reason &&
     IFS= read -r -d '' fix && IFS= read -r -d '' object; do
-    if [ "$level" = BLOCKS ]; then
-      blocker "$where" "$name" "$reason" "$fix" "$object"
-    else
-      action "$where" "$name" "$reason" "$fix" "$object"
-    fi
+    case "$level" in
+      MEMBER) members["$name"]=yes ;;
+      BLOCKS) blocker "$where" "$name" "$reason" "$fix" "$object" ;;
+      *) action "$where" "$name" "$reason" "$fix" "$object" ;;
+    esac
   done < "$work/rows"
 }
 
@@ -727,31 +733,37 @@ load_globals() {
   mark_checked server
 }
 
+# REASON STATEMENT of an error: whether it only follows from another finding. Adds to followed of the caller.
+follows() {
+  local reason=$1 statement=$2 known
+  # A missing library is a finding of the rules already.
+  if [[ $reason == 'could not access file "'* ]]; then return 0; fi
+  # pg_dump sets the owner right after it creates the object, so an object that is missing here has failed before.
+  # What fails later with the same words only follows from that.
+  if [[ $statement =~ $OWNER_STATEMENT && $reason != 'role "'* && $reason == *' does not exist' ]]; then
+    followed+=("$reason")
+    return 0
+  fi
+  # It comments only on what it creates too.
+  if [[ $statement == 'COMMENT ON '* && $reason == *' does not exist'* ]]; then return 0; fi
+  # Only the first half of the type could be created. Any other right can be on a function of the system that the new
+  # version does not have.
+  if [[ $statement =~ ^(COMMENT|(GRANT|REVOKE)\ .*)\ ON\ TYPE\  && $reason == 'type "'*'" is only a shell' ]]; then return 0; fi
+  for known in "${followed[@]}"; do
+    if [ "$known" = "$reason" ]; then return 0; fi
+  done
+  return 1
+}
+
 # One failed statement of the trial load. A message is the choice of code in the old database and can hold any words.
 # Such code can add lines to what pg_restore prints but not take one away, and an error that it raises has a "CONTEXT:".
-# So only an error with no such line and one "Command was:" ($4 is then 1:0) may be passed over.
+# So only an error with no such line and one "Command was:" ($4 is then 1:0) may be passed over, or one of an object that
+# the old server lists as a part of an extension whose library is missing ($5 is then yes): that is a finding already.
 failed_statement() {
   local database=$1 reason=$2 statement=$3 object=''
-  if [ "$4" = 1:0 ]; then
-    # A missing library is a finding of the rules already.
-    if [[ $reason == 'could not access file "'* ]]; then
-      pass_over "$database" "$statement"
-      return
-    fi
-    # pg_dump sets the owner right after it creates the object, so an object that is missing here has failed before.
-    # What fails later with the same words only follows from that.
-    if [[ $statement =~ $OWNER_STATEMENT && $reason != 'role "'* && $reason == *' does not exist' ]]; then
-      followed+=("$reason")
-      pass_over "$database" "$statement"
-      return
-    fi
-    local known
-    for known in "${followed[@]}"; do
-      if [ "$known" = "$reason" ]; then
-        pass_over "$database" "$statement"
-        return
-      fi
-    done
+  if { [ "$4" = 1:0 ] && follows "$reason" "$statement"; } || [ "$5" = yes ]; then
+    pass_over "$database" "$statement"
+    return
   fi
   # After more than one "Command was:" it can be a mix of two statements.
   if [[ $4 == 1:* ]]; then object=$(created_object "$statement"); fi
@@ -776,10 +788,21 @@ take_statement() {
   fi
 }
 
+# Sets member of the caller: whether the next error is about a part of an extension whose library is missing. pg_restore
+# names the object by its OIDs in the old server, right before the first error about it. Text from the old database can
+# only add such lines: with more than one it is not known which is real. With none the error is about the same object again.
+find_member() {
+  [ "$origins" -gt 0 ] || return 0
+  member=no
+  if [ "$origins" = 1 ]; then member=${members["$origin"]:-no}; fi
+  origins=0
+}
+
 # "ERROR: reason" and what else the server says, then "Command was:" with the statement, which may start with lines that
 # only set OIDs. Counts into failed of the caller; returns 1 when the time is up.
 read_errors() {
   local database=$1 line message reason='' statement='' first='' wanted=0 commands=0 context=0 late=0 end
+  local member=no origin='' origins=0
   local -a followed=()
   end=$((SECONDS + TRIAL_SECONDS))
   while IFS= read -r line; do
@@ -788,13 +811,15 @@ read_errors() {
     if [[ $line =~ ^pg_restore:\ error:\ could\ not\ execute\ query:\ ERROR:\ +(.*)$ ]]; then
       # Before failed_statement, which matches too.
       message=${BASH_REMATCH[1]}
-      if [ -n "$reason" ]; then failed_statement "$database" "$reason" "$statement" "$commands:$context"; fi
+      if [ -n "$reason" ]; then failed_statement "$database" "$reason" "$statement" "$commands:$context" "$member"; fi
+      find_member
       # Never empty: an empty reason means that no statement has failed, and this one is counted.
       reason=${message:-its error message has no text on the first line}
       failed=$((failed + 1))
       statement='' first='' wanted=0 commands=0 context=0
       continue
     fi
+    if [[ $line =~ $ORIGIN ]]; then origin=${BASH_REMATCH[1]} origins=$((origins + 1)); fi
     # The server's comes before the statement, whose own text may have such a line.
     [[ $commands != 0 || $line != CONTEXT:* ]] || context=1
     if [[ $line == 'Command was: '* ]]; then
@@ -802,13 +827,16 @@ read_errors() {
     fi
     take_statement "$line"
   done < "$work/restore"
-  if [ -n "$reason" ]; then failed_statement "$database" "$reason" "$statement" "$commands:$context"; fi
+  if [ -n "$reason" ]; then failed_statement "$database" "$reason" "$statement" "$commands:$context" "$member"; fi
   return "$late"
 }
 
 try_schema() {
   local database=$1 failed=0 ignored into=template1
   local -a options=(--create) status
+  # Only so it says which object an error is about: find_member. Not always, because it then also prints the name of each
+  # object that is fine, and a name can hold lines that look like an error.
+  if [ "${#members[@]}" -gt 0 ]; then options+=(--verbose); fi
   # --clean drops the database, so the load cannot start in it.
   case "$database" in
     template1) options+=(--clean --if-exists) into=postgres ;;
@@ -829,7 +857,7 @@ try_schema() {
     [ "$(grep -c '^pg_restore: error: ' "$work/restore")" = "$failed" ]; }; then
     # Not the other lines: they are statements and may hold a password.
     { echo "its schema was not tried to the end (status ${status[1]}, 124: longer than $TRIAL_SECONDS s; at most $MAX_FILE_MB MB of messages are read):"
-      grep '^pg_restore: ' "$work/restore" | tail -n 3 || true
+      grep -E '^pg_restore: (error|warning|detail|hint): ' "$work/restore" | tail -n 3 || true
     } > "$work/errors"
     return 1
   fi
@@ -873,6 +901,7 @@ SQL
 }
 
 check_database() {
+  local -A members=()
   icu='{}'
   about=database
   reached "$1" && report "$1" database_sql || return 1

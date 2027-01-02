@@ -730,7 +730,7 @@ Rules:
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
   - Acceptance: both READMEs and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` name this form, the pull and the longer time
 
-- [ ] An extension that the image lacks is one blocker in the upgrade check, not sixty
+- [x] An extension that the image lacks is one blocker in the upgrade check, not sixty
   - Why: when the library of an extension with a type is missing, its operators, casts and operator classes fail in the trial load too. `hstore` missing in the image of 16 gave 59 BLOCKS for one cause. The official image of 16 has no pgvector, so without an argument everybody who uses it gets such a list
   - Uses: `failed_statement`, `try_schema`, the `library` and `extension` rules of `database_sql` in `scripts/update/check-upgrade.sh`; `image_with`, `script_with`, `check_imitating_error` of the tests
   - Produces: `check_missing_extension` in the tests

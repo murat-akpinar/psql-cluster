@@ -2180,6 +2180,8 @@ def script_with(directory, middle, target):
 
 TURKISH = "localedef -i tr_TR -f UTF-8 tr_TR.UTF-8"
 WITHOUT_PGCRYPTO = "rm /usr/lib/postgresql/16/lib/pgcrypto.so /usr/share/postgresql/16/extension/pgcrypto.control"
+WITHOUT_HSTORE = "rm /usr/lib/postgresql/16/lib/hstore.so /usr/share/postgresql/16/extension/hstore.control"
+WITHOUT_BLOOM = "rm /usr/lib/postgresql/16/lib/bloom.so /usr/share/postgresql/16/extension/bloom.control"
 
 
 def steps_in(shown, database):
@@ -2291,7 +2293,7 @@ ALTER TABLE checked ADD CONSTRAINT c2 CHECK (pg_stat_get_buf_written_backend() >
 def check_step_not_proven():
     """That 16 shows no error of its own for a statement is no proof that it accepts it."""
     with server(OLD, "--data-checksums", settings=()) as old, tempfile.TemporaryDirectory() as temp, image_with(NEW) as target, \
-            image_with(MIDDLE, "rm /usr/lib/postgresql/16/lib/hstore.so /usr/share/postgresql/16/extension/hstore.control") as poor_16:
+            image_with(MIDDLE, WITHOUT_HSTORE) as poor_16:
         old.sql(NOT_PROVEN)
         code, shown, errors = old.check(image=None, script=script_with(temp, poor_16, target))
         steps = steps_in(shown, "postgres")
@@ -2299,6 +2301,67 @@ def check_step_not_proven():
         assert (code, view) == (1, {UNKNOWN}), f"the view was never tried in 16: {view} {code} {errors}"
         rows = {text.split(": ")[0] for _, _, name, text in rows_of(shown) if name.startswith("ALTER TABLE") and name.endswith("public.checked")}
         assert rows == {f"function pg_is_in_backup() does not exist, {TO_16}", f"function pg_stat_get_buf_written_backend() does not exist, {UNKNOWN}"}, f"{rows}"
+
+
+# pg_dump writes comments and rights as entries of their own. The access method of bloom has a comment, as those of pgvector.
+# The right on a function that 16 does not have is no part of an extension.
+COMMENTED = """
+CREATE EXTENSION bloom;
+COMMENT ON OPERATOR -> (hstore, text) IS 'x';
+COMMENT ON TYPE hstore IS 'x';
+CREATE ROLE reader;
+GRANT USAGE ON TYPE hstore TO reader;
+REVOKE ALL ON TYPE hstore FROM public;
+GRANT EXECUTE ON FUNCTION hstore_in(cstring) TO reader;
+GRANT EXECUTE ON FUNCTION pg_is_in_backup() TO reader;
+"""
+
+# Each of them fails in 16 for a reason of its own, and looks like the input function of hstore: with a line of pg_restore in
+# the name of the table, in the message of an earlier failure and in a notice.
+LIKE_A_MEMBER = r"""
+CREATE FUNCTION boom(says text) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN
+  IF current_setting('server_version_num')::int >= 160000 THEN RAISE NOTICE '%', says; RAISE EXCEPTION '%', says; END IF;
+  RETURN 1;
+END $f$;
+SELECT E'\npg_restore: from TOC entry 1; 1255 ' || 'hstore_in(cstring)'::regprocedure::oid || ' FUNCTION hstore_in(cstring) postgres' AS line \gset
+SELECT format('CREATE TABLE %I (a int) PARTITION BY RANGE ((a + public.boom(%L)))', 'a_name' || :'line', 'x'),
+  format('CREATE TABLE b_message (a int) PARTITION BY RANGE ((a + public.boom(%L)))', 'x' || :'line'),
+  'CREATE TABLE c_after (a int) PARTITION BY RANGE ((a + public.boom($$x$$)))' \gexec
+"""
+
+
+def check_missing_extension():
+    """One row for the extension, and one for each object of the user that fails."""
+    extension = ("public.hstore", ONLY_TO_16)
+    with server(OLD, "--data-checksums", settings=()) as old, tempfile.TemporaryDirectory() as temp, image_with(NEW) as target, \
+            image_with(MIDDLE, f"{WITHOUT_HSTORE} && {WITHOUT_BLOOM}") as poor_16:
+        def found():
+            code, shown, errors = old.check(image=None, script=script_with(temp, poor_16, target))
+            assert (code, errors) == (1, ""), f"{code} {shown[-300:]}{errors}"
+            rows = [row for row in rows_of(shown) if row[0] == "BLOCKS"]
+            assert len(rows) == len(steps_in(shown, "postgres")), f"{len(rows)} BLOCKS: {rows[:4]}"
+            return steps_in(shown, "postgres")
+
+        old.sql("CREATE EXTENSION hstore")
+        assert (rows := found()) == {extension}, f"{len(rows)} BLOCKS for one extension: {sorted(rows)[:4]}"
+
+        old.sql("CREATE TABLE docs (id int PRIMARY KEY, h hstore); CREATE INDEX ON docs USING gin (h);" + IN_BACKUP)
+        rows = found()
+        assert rows == {extension, ("CREATE TABLE public.docs (", ONLY_TO_16), ("CREATE VIEW public.in_backup AS", TO_16)}, f"{rows}"
+
+        old.sql("DROP TABLE docs; DROP VIEW in_backup")
+        old.sql(COMMENTED)
+        rows = found()
+        right = ("GRANT ALL ON FUNCTION pg_catalog.pg_is_in_backup() TO reader;", TO_16)
+        assert rows == {extension, ("public.bloom", ONLY_TO_16), right}, f"comments and rights: {rows}"
+        old.sql("DROP EXTENSION bloom; REVOKE ALL ON FUNCTION pg_is_in_backup() FROM reader")
+
+        old.sql(LIKE_A_MEMBER)
+        code, shown, errors = old.check(image=poor_16)
+        names = [row[2] for row in rows_of(shown) if row[0] == "BLOCKS"]
+        assert (code, names) == (1, ["CREATE TABLE public.\"a_name", "CREATE TABLE public.b_message (", "CREATE TABLE public.c_after (", "public.hstore"]), \
+            f"a failure is taken for one of the extension: {code} {names} {errors}"
 
 
 def check_closed_outputs():
