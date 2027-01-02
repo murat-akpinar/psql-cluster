@@ -713,7 +713,7 @@ Rules:
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
   - Acceptance: both READMEs and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` name this form, and an own image of 16 for extensions that the official one does not have
 
-- [ ] Without an argument the upgrade check says which step a blocker stops
+- [x] Without an argument the upgrade check says which step a blocker stops
   - Why: the user wants to know in one run what must be fixed before the step to 16 and what only before the one to 18. Each database is tried in two server versions, which about doubles the time
   - Uses: `check-upgrade.sh IMAGE`, `main`, `show_row`, `blocker`, `action`; `BINARIES_16` of `scripts/update/steps.sh`; the cases of `check_step_to_16`
   - Produces: `check-upgrade.sh` without an argument checks the steps to 16 and to the image of `compose.yaml`; `check_both_steps` in the tests
@@ -721,14 +721,26 @@ Rules:
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: red first: without an argument a view on `pg_is_in_backup()` and one on `buffers_backend` get no word about the step
   - Acceptance: each image is checked in a subshell that hands over its rows with reason, fix and object still apart. A variable of the environment cannot switch this inner format on
-  - Acceptance: rows are compared by their first three fields. When both runs have a row, the one of 18 is shown. Each run compares the settings with the defaults of its own target
-  - Acceptance: the reason of each blocker ends with the step, in both outputs: `stops the step to 16` when the run of 16 has it, `stops only the step to 18` when only the run of 18 has it and the run of 16 checked that database to the end. Otherwise, also without the image of 16, no step is named. One found only for 16, such as an extension missing in that image, is listed too and says that going straight to 18 avoids it
+  - Acceptance: rows are compared by their first three fields, an ACTION also by its reason (decided 2027-01-02). When both runs have a row, the one of 18 is shown, with what 16 says if that is another reason. Each run compares the settings with the defaults of its own target
+  - Acceptance: the reason of each blocker ends with the step, in both outputs: `stops the step to 16` when the run of 16 has it, `stops only the step to 18` when only the run of 18 has it and the run of 16 checked that database to the end. Otherwise, also without the image of 16, no step is named and the reason ends with `step not known`, so that a message of the server cannot claim one. An ACTION that only one run has says so too (decided 2027-01-02: the name of a setting in 18 keeps 16 from starting). One found only for 16, such as an extension missing in that image, is listed too and says that going straight to 18 avoids it
   - Acceptance: no finding of either run is lost, the last count covers both, and the exit code is 2 if one run was incomplete, else 1 if anything blocks
   - Acceptance: on a terminal the heading is `14 → 16 → 18`, and one line, `Checking the step to 16 first, the list comes after it`, stays until the list begins. Reason: today findings appear one by one, but the rows of 16 have to wait for the comparison, and with many databases the screen would be silent for minutes. Piped output does not get this line
   - Acceptance: the user needs the image of 16 on the machine. The script downloads nothing: without it, it checks the step to 18, says that the step to 16 was not checked and prints `docker pull postgres:16.16-trixie`. Having run `test-upgrade.sh` may not be enough, a build does not have to leave the image behind (confirm)
   - Acceptance: with an image as argument nothing changes: `test-upgrade.sh` passes. Ctrl-C in either run leaves no container
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
   - Acceptance: both READMEs and "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` name this form, the pull and the longer time
+
+- [ ] An extension that the image lacks is one blocker in the upgrade check, not sixty
+  - Why: when the library of an extension with a type is missing, its operators, casts and operator classes fail in the trial load too. `hstore` missing in the image of 16 gave 59 BLOCKS for one cause. The official image of 16 has no pgvector, so without an argument everybody who uses it gets such a list
+  - Uses: `failed_statement`, `try_schema`, the `library` and `extension` rules of `database_sql` in `scripts/update/check-upgrade.sh`; `image_with`, `script_with`, `check_imitating_error` of the tests
+  - Produces: `check_missing_extension` in the tests
+  - Run: opus/high
+  - Agents: test-runner → security-reviewer opus/high
+  - Acceptance: red first: with an image of 16 without `hstore` a database with the extension and nothing else gives more than one BLOCKS row
+  - Acceptance: then it gives one, `public.hstore`, for the step to 16. A table with a column of its type is still named, once, or the row of the extension says that what uses it follows
+  - Acceptance: what belongs to the extension is told by the catalog of the old server (`pg_depend`, `deptype = 'e'`), not by the words of a message, which code in the old database can choose: `check_imitating_error` stays green, and a view of the user that fails for another reason in the same database is still a blocker
+  - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
+  - Acceptance: "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` says what one row for an extension stands for
 
 - [ ] The upgrade check ends with one line per database: ready or not, for 16 and for 18
   - Why: the user wants a plain yes or no before the upgrade, and which database is in the way. Today only databases with a finding are named, so a clean one and a forgotten one look the same. Decided 2027-01-01: the check says no, it does not run or lock the real upgrade (decision 007)

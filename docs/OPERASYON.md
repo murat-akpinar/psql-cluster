@@ -605,23 +605,34 @@ Aynı major içinde. Eski imaj makinede durduğu için yeniden derlenmez; PGDG e
 
 ## Major yükseltme ön kontrolü
 
-PostgreSQL 14'ten 18'e `pg_upgrade` öncesinde neyin engel olduğunu, kesinti başlamadan listeler. Eski sunucuya hiçbir şey yazmaz; her oturum salt okunurdur. Docker olan ve eski sunucuya erişen bir makinede:
+PostgreSQL 14'ten 16 üzerinden 18'e `pg_upgrade` öncesinde neyin engel olduğunu ve hangi adımı durdurduğunu, kesinti başlamadan listeler. Eski sunucuya hiçbir şey yazmaz; her oturum salt okunurdur. Docker olan ve eski sunucuya erişen bir makinede:
 
 ```bash
+docker pull postgres:16.16-trixie
 read -rs PGPASSWORD && export PGPASSWORD
 PGHOST=10.0.0.5 PGUSER=postgres scripts/update/check-upgrade.sh
 ```
 
-**Primary'ye**, sunucuyu kuran rolle bağlan (çoğunlukla `postgres`; `pg_upgrade` başkasını kabul etmez). Bağlantı libpq'nun `PG*` değişkenleriyle kurulur. `psql` ve `pg_dump` hedef imajdan gelir, makinede kurulu olmaları gerekmez. Bu yüzden evdeki `~/.pgpass` ve `~/.postgresql` görünmez, dosyaları tam yoluyla ver (`PGPASSFILE`, `PGSSLROOTCERT`). Hedef imaj `compose.yaml`'daki imajdır ve bu makinede bulunmalıdır; başkası için adını argüman olarak ver (Debian tabanlı, PostgreSQL 16 ya da 18 olmalı; başka sürümde `2` döner).
+Argümansız iki adımı da denetler: önce 16'yı, sonra `compose.yaml`'daki 18'i. Her `BLOCKS` satırının nedeni adımla biter:
+
+| Nedenin sonu | Ne zaman düzeltilmeli |
+|---|---|
+| `stops the step to 16` | 16'ya geçmeden önce |
+| `stops only the step to 18` | 16'dan 18'e geçmeden önce; 16'ya geçişi durdurmaz |
+| `stops the step to 16, going straight to 18 avoids it` | 16'ya geçmeden önce; doğrudan 18'e geçilirse engel değildir (örneğin yalnızca 16 imajında olmayan eklenti) |
+| `step not known` | 16'da görülemedi, 16'dan önce düzelt: o veritabanı sonuna kadar denetlenemedi, imaj yok, komut başka bir engel yüzünden denenemedi ya da aynı tablonun hangi kısıtı olduğu belli değil |
+
+Adım hep nedenin en sonundadır; daha önce geçen benzer sözler sunucunun iletisindendir. İki adımda da çıkan engel bir kez, 18'in metniyle yazılır; 16 başka bir neden gösterdiyse o da `; in 16: …` diye eklenir. Yalnızca 16'da çıkanlar listenin sonundadır. `ACTION` satırı yalnızca bir adım içinse `only for the step to 16` ya da `only for the step to 18` ile biter, adım yazmıyorsa ikisinde de aynıdır. Aynı ayar iki adımda farklı iş istiyorsa iki satırı olur: `ssl_ecdh_curve` 16'da aynı adla, 18'de `ssl_groups` olarak yazılır; 18'in adıyla 16 açılmaz. Her veritabanı iki sürümde denendiği için tek adımın yaklaşık iki katı sürer. 16'nın bulguları karşılaştırmayı beklediğinden terminalde önce yalnızca `Checking the step to 16 first, the list comes after it` görünür. Betik hiçbir şey indirmez: 16'nın imajı yoksa yalnızca 18'e olan adımı denetler, sonda 16'nın denetlenmediğini ve `docker pull` komutunu yazar; dönüş kodu o zaman yalnızca 18'i anlatır. `test-upgrade.sh`'ı çalıştırmış olmak yetmez, build kopyaladığı imajı makinede bırakmaz.
+
+**Primary'ye**, sunucuyu kuran rolle bağlan (çoğunlukla `postgres`; `pg_upgrade` başkasını kabul etmez). Bağlantı libpq'nun `PG*` değişkenleriyle kurulur. `psql` ve `pg_dump` hedef imajdan gelir, makinede kurulu olmaları gerekmez. Bu yüzden evdeki `~/.pgpass` ve `~/.postgresql` görünmez, dosyaları tam yoluyla ver (`PGPASSFILE`, `PGSSLROOTCERT`). `compose.yaml`'daki imaj bu makinede bulunmalıdır. Başka bir imaj için adını argüman olarak ver (Debian tabanlı, PostgreSQL 16 ya da 18 olmalı; başka sürümde `2` döner); o zaman yalnızca o sürüme olan adım denetlenir ve satırlarda adım yazmaz.
 
 **Yalnızca 14 → 16 adımı** için 16'nın imajını ver. Denetlenen sürümü imaj belirler; başlıkta ve nedenlerde 16 yazar, ayarlar 16'nın varsayılanlarıyla karşılaştırılır:
 
 ```bash
-docker pull postgres:16.16-trixie
 PGHOST=10.0.0.5 PGUSER=postgres scripts/update/check-upgrade.sh postgres:16.16-trixie
 ```
 
-Yalnızca sonraki adımı ilgilendirenler burada çıkmaz: 17 ve 18'de kaldırılan adlar, `search_path`, md5 parola ve kapalı data checksums. Açık checksum ise burada `ACTION` olur: 16'nın `initdb`'si onu kendiliğinden açmaz, `pg_upgrade` da farkı reddeder. Bu yüzden temiz bir sonuç 18 için bir şey söylemez; argümansız da çalıştır. Resmi imajda olmayan bir eklenti (örneğin pgvector) bu adımda `BLOCKS` ya da `not in 16` olur. Kullanılıyorsa kendi 16 imajını kur ve onun adını ver; 16'ya yükseltirken de aynı paket gerekir:
+Yalnızca sonraki adımı ilgilendirenler burada çıkmaz: 17 ve 18'de kaldırılan adlar, `search_path`, md5 parola ve kapalı data checksums. Açık checksum ise burada `ACTION` olur: 16'nın `initdb`'si onu kendiliğinden açmaz, `pg_upgrade` da farkı reddeder. Bu yüzden temiz bir sonuç 18 için bir şey söylemez. Argümansız denetim 16 için hep resmi imajı kullanır. Resmi imajda olmayan bir eklenti (örneğin pgvector) bu adımda `BLOCKS` ya da `not in 16` olur. Kullanılıyorsa kendi 16 imajını kur ve onun adını ver; 16'ya yükseltirken de aynı paket gerekir:
 
 ```bash
 docker build -t my-postgres:16 - << 'DOCKERFILE'
@@ -638,11 +649,12 @@ Denetle, düzelt, yeniden denetle:
 1. Betiği çalıştır (ya da `scripts/cluster.sh` → `5`). Terminalde her bulgunun ilk satırında işaret, veritabanı, nesne ve neden, altında çare yazar:
 
    ```
-   Upgrade check: PostgreSQL 14 → 18
+   Upgrade check: PostgreSQL 14 → 16 → 18
 
    ! server   role: app                  md5 password, deprecated in 18
               set it again with password_encryption = scram-sha-256
-   ✗ sales    view: public.monitor       function pg_is_in_backup() does not exist
+   ✗ sales    view: public.monitor       function pg_is_in_backup() does not exist,
+                                           stops the step to 16
               Fix: drop the object, or rewrite it without what 18 refuses (a view
                 on a removed column is dropped and created again without that
                 column)

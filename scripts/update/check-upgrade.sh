@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Lists what stands in the way of pg_upgrade from PostgreSQL 14 to the version of the target image, 16 or 18, in every
-# database. Changes nothing there.
+# Lists what stands in the way of pg_upgrade from PostgreSQL 14 over 16 to 18, in every database. Changes nothing there.
 #   PGHOST=10.0.0.5 PGUSER=postgres PGPASSWORD=... scripts/update/check-upgrade.sh [target image]
+# Checks the step to 16 and the one to the image of compose.yaml, and says which one a blocker stops. With an image, 16 or
+# 18, only the step to that one.
 # BLOCKS stops pg_upgrade, part of it only after "pg_upgrade --check" has passed. ACTION is work before or after it.
 # A terminal gets a list to read, a pipe one line per finding with four fields, separated by tabs.
 # Each line says why and how to fix it. Fix what blocks and run this again, until the last line says that nothing does.
@@ -13,6 +14,9 @@ set -euo pipefail
 ulimit -c 0
 # shellcheck source=scripts/cleaned.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../cleaned.sh"
+# For the image of 16 and require_target. Its die is replaced below.
+# shellcheck source=scripts/update/steps.sh
+. "$(dirname "${BASH_SOURCE[0]}")/steps.sh"
 
 screen=no red="" yellow="" reset=""
 if [ -t 1 ]; then screen=yes; fi
@@ -107,7 +111,14 @@ complain() { if [ -t 2 ]; then say "$1" >&2; else printf '%s\n' "$1" >&2; fi; }
 warn() { complain "$(clean "$1")"; }
 
 die() {
-  complain "$(clean "$1") (This answer is not complete: the upgrade must not start.)"
+  local which=''
+  # What the first step has found must not go down with the second.
+  if [ "$mode" = second ]; then
+    [ "$begun" = yes ] || begin_list
+    show_rest
+  fi
+  if [ "$mode" = first ]; then which="Step to 16: "; fi
+  complain "$which$(clean "$1") (This answer is not complete: the upgrade must not start.)"
   exit 2
 }
 
@@ -460,24 +471,108 @@ FROM shown ORDER BY key COLLATE "C"
 SQL
 }
 
-# DATABASE NAME REASON FIX [OBJECT]. In a fix a command comes last, after ": ", and the words before it hold no name.
-# OBJECT is what a terminal shows in place of NAME.
-blocker() {
-  local level=BLOCKS
-  blocks=$((blocks + 1))
+# LEVEL SCOPE DATABASE NAME REASON: sets key, by which a finding of one step is found in the other, and same, which also has
+# the reason. A blocker is the same one with another reason too. An ACTION is not: what has to be done then differs as well.
+set_key() {
+  local name=$4
+  # What the same finding says about its own version.
+  same=${5/#not in 16/not in 18}
+  same=${same/% in 16/ in 18}
+  # Only pg_dump 18 writes this.
+  if [[ $name == 'CREATE DATABASE '* ]]; then name=${name/ STRATEGY = FILE_COPY/}; fi
+  key="$1 ${#2} $2 ${#3} $3 ${#name} $name"
+  same="$key"$'\n'"$same"
+  if [ "$1" = ACTION ]; then key=$same; fi
+}
+
+# LEVEL DATABASE: sets scope, what must have been checked to the end before a difference between the steps means anything.
+# "always" is for what the server alone decides: it stops both, and what differs has changed between the two runs.
+set_scope() {
+  scope="=$2"
+  if [ "$about" = server ] && [ "$2" = - ]; then scope=server; fi
+  if [ "$about" = server ] && [ "$reading" = cluster ] && { [ "$1" = BLOCKS ] || [ "$2" != - ]; }; then scope=always; fi
+}
+
+# Notes that everything in the scope $1 was tried.
+mark_checked() {
+  checked["$1"]=yes
+  [ "$mode" != first ] || printf '%s\0' "$1" >> "$shared/checked" || die "Cannot write to the temporary directory."
+}
+
+# DATABASE STATEMENT of a failure that is not shown, because it follows from another one: whether the statement is fine by
+# itself was not seen in this step.
+pass_over() {
+  local key same
+  if [ "$mode" = first ]; then
+    printf '%s\0' PASSED "=$1" "$1" "$2" "" "" "" >> "$shared/found" || die "Cannot write to the temporary directory."
+  fi
+  set_key BLOCKS "=$1" "$1" "$2" ""
+  passed["$key"]=yes
+}
+
+# The arguments of blocker. Sets step, what the reason of a finding of the step to 18 ends with, and also, what 16 says
+# about the same blocker.
+compare_with_first() {
+  shown["$key"]=yes
+  if [ -n "${earlier["$key"]:-}" ]; then
+    step=''
+    if [ "$level" = ACTION ]; then return; fi
+    step=", stops the step to 16"
+    if [ -n "${earlier["$same"]:-}" ]; then
+      told["$same"]=yes
+    elif [[ $2 == 'ALTER TABLE '* ]]; then
+      # It can be another constraint of the same table. What 16 says then gets a line of its own.
+      step=", step not known"
+    else
+      also="; in 16: $(clean "${earlier["$key"]}")"
+      told["$key"]=yes
+    fi
+  elif [ "$scope" = always ]; then
+    step=''
+    if [ "$level" = BLOCKS ]; then step=", stops the step to 16"; fi
+  elif [ -n "${checked_earlier["$scope"]:-}" ] && [ -z "${passed_earlier["$key"]:-}" ]; then
+    step=", only for the step to 18"
+    if [ "$level" = BLOCKS ]; then step=", stops only the step to 18"; fi
+  fi
+}
+
+# LEVEL and the arguments of blocker: counts and shows it, or hands it over to the second step.
+finding() {
+  local level=$1 step='' also='' scope key same
+  shift
+  set_scope "$level" "$1"
+  case "$mode" in
+    first)
+      printf '%s\0' "$level" "$scope" "$1" "$2" "$3" "$4" "${5:-$2}" >> "$shared/found" || die "Cannot write to the temporary directory."
+      return
+      ;;
+    second)
+      # Without one the end of the reason would be the choice of whoever wrote the message.
+      step=", step not known"
+      set_key "$level" "$scope" "$1" "$2" "$3"
+      compare_with_first "$@"
+      ;;
+    without_first) if [ "$level" = BLOCKS ]; then step=", step not known"; fi ;;
+  esac
+  count_and_show "$@"
+}
+
+# Takes level, step and also from the caller.
+count_and_show() {
+  if [ "$level" = BLOCKS ]; then blocks=$((blocks + 1)); else actions=$((actions + 1)); fi
   show_row "$@"
 }
 
-action() {
-  local level=ACTION
-  actions=$((actions + 1))
-  show_row "$@"
-}
+# DATABASE NAME REASON FIX [OBJECT]. In a fix a command comes last, after ": ", and the words before it hold no name.
+# OBJECT is what a terminal shows in place of NAME.
+blocker() { finding BLOCKS "$@"; }
+
+action() { finding ACTION "$@"; }
 
 # Whether the text $1 has something that clean takes out without a trace, or a line separator. The dot keeps a line break at the end.
 has_unseen() { [ "$(LC_ALL=C sed -E "$unseen" <<< "$1.")" != "$1." ]; }
 
-# Takes level from the caller.
+# Takes level, step and also from the caller.
 show_row() {
   local database reason fix
   database=$(clean "$1") reason=$(clean "$3") fix=$(clean "$4")
@@ -485,6 +580,8 @@ show_row() {
   if [ "$fix" != "$4" ]; then fix="${4%%: *} (no command here: the name cannot be shown as it is)"; fi
   # It looks like the name of another object, which may be a healthy one.
   if has_unseen "$1 $2"; then reason+=" $UNSEEN_NOTE"; fi
+  # Last, so that no message from the server can stand in for it.
+  reason+=$also$step
   if [ "$screen" = yes ]; then
     show_on_screen "$database" "$(clean "${5:-$2}")" "$reason" "$fix"
   else
@@ -626,7 +723,8 @@ load_globals() {
   done < <(sed -nE 's/^psql:<stdin>:([0-9]+): ERROR: +/\1:/p' "$work/errors")
   globals_shown=yes
   # An error in another form than the one above must not get lost.
-  [ "$(grep -c 'ERROR: ' "$work/errors")" = "$failed" ]
+  [ "$(grep -c 'ERROR: ' "$work/errors")" = "$failed" ] || return 1
+  mark_checked server
 }
 
 # One failed statement of the trial load. A message is the choice of code in the old database and can hold any words.
@@ -636,16 +734,23 @@ failed_statement() {
   local database=$1 reason=$2 statement=$3 object=''
   if [ "$4" = 1:0 ]; then
     # A missing library is a finding of the rules already.
-    [[ $reason != 'could not access file "'* ]] || return 0
+    if [[ $reason == 'could not access file "'* ]]; then
+      pass_over "$database" "$statement"
+      return
+    fi
     # pg_dump sets the owner right after it creates the object, so an object that is missing here has failed before.
     # What fails later with the same words only follows from that.
     if [[ $statement =~ $OWNER_STATEMENT && $reason != 'role "'* && $reason == *' does not exist' ]]; then
       followed+=("$reason")
-      return 0
+      pass_over "$database" "$statement"
+      return
     fi
     local known
     for known in "${followed[@]}"; do
-      if [ "$known" = "$reason" ]; then return 0; fi
+      if [ "$known" = "$reason" ]; then
+        pass_over "$database" "$statement"
+        return
+      fi
     done
   fi
   # After more than one "Command was:" it can be a mix of two statements.
@@ -769,12 +874,15 @@ SQL
 
 check_database() {
   icu='{}'
+  about=database
   reached "$1" && report "$1" database_sql || return 1
   # pg_dump cannot reach such a name; it is a finding already.
   [[ $1 != *[$'\n\r']* ]] || return 0
   start_trial
+  about=server reading=rest
   report_settings "$1" || return 1
   load_globals || return 1
+  about=database
   try_schema "$1" || return 1
   read_icu "$1" && report "$1" collation_sql && report "$1" hints_sql || return 1
   docker rm -fv "$trial" > /dev/null
@@ -784,8 +892,11 @@ files() { docker exec "$reader" find "$1" -name "*$2" -printf '%P\n' | sed "s/\\
 
 cleanup() {
   # A second Ctrl-C must not stop this halfway; setsid keeps it away from docker too.
-  trap '' INT TERM HUP
+  # Nor a terminal or a pipe that is closed by now.
+  trap '' INT TERM HUP PIPE
+  if [ -n "$shared" ] && [ "$work" = "$shared" ]; then show_messages || true; fi
   rm -rf "$work"
+  [ -n "$reader" ] || return 0
   setsid docker rm -fv "$reader" "$trial" > /dev/null 2>&1 || true
   if [ -n "$(docker ps -aq --filter "name=^($reader|$trial)\$")" ]; then
     echo "Could not remove a container that may know the password: docker rm -f $reader $trial" >&2
@@ -812,6 +923,14 @@ start_reader() {
     --security-opt no-new-privileges "${options[@]}" --entrypoint sleep "$image" infinity > /dev/null || die "Cannot start $image."
 }
 
+# What the first step had to say, which would have broken the line that is waiting on the terminal.
+show_messages() {
+  local line
+  [ -e "$shared/messages" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do complain "$line"; done < "$shared/messages"
+  rm -f "$shared/messages"
+}
+
 # The end of the report and the exit code. $1 is the number of databases that could not be checked.
 answer() {
   if [ "$screen" = yes ]; then
@@ -820,7 +939,12 @@ answer() {
   else
     echo "$blocks BLOCKS, $actions ACTION"
   fi
+  if [ "$mode" = without_first ]; then
+    say "The step to 16 was not checked: its image is not on this machine. Get it and run this again:"
+    say "docker pull $BINARIES_16"
+  fi
   [ "$1" -eq 0 ] || die "$1 database(s) could not be checked to the end."
+  [ "$first_code" -eq 0 ] || die "The step to 16 could not be checked to the end."
   if [ "$blocks" -gt 0 ]; then
     say "The upgrade must not start. Fix the blockers and run this again."
     exit 1
@@ -834,29 +958,26 @@ answer() {
 
 # Checks those of $work/databases and counts into unread of the caller.
 check_databases() {
-  local database name
+  local database name failed
   while IFS= read -r -d '' database; do
-    if ! check_database "$database"; then
+    failed=no
+    if check_database "$database"; then
+      mark_checked "=$database"
+    else
       name=$(clean "$database")
       if has_unseen "$database"; then name+=" $UNSEEN_NOTE"; fi
+      if [ "$mode" = first ] || [ "$mode" = second ]; then name+=", step to $TARGET"; fi
       warn "NOT CHECKED: database $name: $(< "$work/errors")"
-      unread=$((unread + 1))
+      failed=yes
     fi
+    if [ "$mode" = second ] && [ -z "${checked_earlier["=$database"]:-}" ]; then failed=yes; fi
+    if [ "$failed" = yes ]; then unread=$((unread + 1)); fi
   done < "$work/databases"
 }
 
-main() {
-  local first=${PGDATABASE:-postgres} version creator standby preload unread=0
-  blocks=0 actions=0 globals_shown=no settings_shown=no icu='{}' settings='{}'
-  export LC_ALL=C.UTF-8 PGAPPNAME=check-upgrade PGCONNECT_TIMEOUT=${PGCONNECT_TIMEOUT:-10} PGCLIENTENCODING=UTF8
-  export PGOPTIONS="${PGOPTIONS:-} -c default_transaction_read_only=on"
-  [[ $TRIAL_SECONDS =~ ^[1-9][0-9]*$ ]] || die "TRIAL_SECONDS must be a whole number of seconds: $TRIAL_SECONDS"
-  work=$(mktemp -d) || die "Cannot create a temporary directory."
-  # Names that are known before the containers exist: an interrupted "docker run" does not tell its id.
-  reader=check-upgrade-${work##*/}-reader
-  trial=check-upgrade-${work##*/}-trial
-  trap cleanup EXIT
-  trap 'exit 130' INT TERM HUP
+# Starts the reader, looks at what the image has and makes sure that the server is the right one. Sets TARGET and preload.
+connect() {
+  local version creator standby
   start_reader
   TARGET=$(docker exec "$reader" printenv PG_MAJOR) || true
   [[ $TARGET =~ ^(16|18)$ ]] || die "The target image is not PostgreSQL 16 or 18."
@@ -865,7 +986,7 @@ main() {
   glibc=$(docker exec "$reader" getconf GNU_LIBC_VERSION) || die "The target image is not one of the Debian based ones."
   glibc=${glibc#glibc }
 
-  query "$first" > "$work/rows" 2> "$work/errors" << 'SQL' || die "Cannot connect: $(< "$work/errors")"
+  query "$1" > "$work/rows" 2> "$work/errors" << 'SQL' || die "Cannot connect: $(< "$work/errors")"
 SELECT current_setting('server_version_num')::int / 10000, oid = 10, pg_is_in_recovery(), (SELECT rolname FROM pg_roles WHERE oid = 10)
 FROM pg_roles WHERE rolname = current_user
 SQL
@@ -873,24 +994,175 @@ SQL
   [ "$version" = "$SOURCE" ] || die "The server is PostgreSQL $version, the rules here are for $SOURCE."
   [ "$creator" = t ] || die "Connect as $installer, the role that created the server: pg_upgrade accepts no other."
   [ "$standby" = f ] || die "This is a standby. It does not show prepared transactions and slots: connect to the primary."
-  query "$first" > "$work/rows" 2> "$work/errors" << 'SQL' || die "Cannot read the settings: $(< "$work/errors")"
+  query "$1" > "$work/rows" 2> "$work/errors" << 'SQL' || die "Cannot read the settings: $(< "$work/errors")"
 SELECT string_agg(name, ',') FROM unnest(string_to_array(replace(current_setting('shared_preload_libraries'), ' ', ''), ',')) name
 WHERE name = ANY (string_to_array(:'libraries', E'\n'))
 SQL
   IFS= read -r -d '' preload < "$work/rows"
+}
 
-  if [ "$screen" = yes ]; then
-    say "Upgrade check: PostgreSQL $SOURCE → $TARGET"
-    echo
-  fi
+# Adds what only the first step has found, after everything of the second is shown.
+show_rest() {
+  local level scope where name reason fix object key same step also=''
+  mode=shown
+  while IFS= read -r -d '' level && IFS= read -r -d '' scope && IFS= read -r -d '' where && IFS= read -r -d '' name &&
+    IFS= read -r -d '' reason && IFS= read -r -d '' fix && IFS= read -r -d '' object; do
+    [ "$level" != PASSED ] || continue
+    set_key "$level" "$scope" "$where" "$name" "$reason"
+    if [ "$level" = ACTION ]; then
+      [ -z "${shown["$key"]:-}" ] || continue
+      step=", for the step to 16"
+      if [ "$scope" = always ]; then step=''; elif [ -n "${checked["$scope"]:-}" ]; then step=", only for the step to 16"; fi
+    else
+      # The same object can also stand there with a reason of 18 alone.
+      [ -z "${told["$key"]:-}${told["$same"]:-}" ] || continue
+      step=", stops the step to 16"
+      if [ -z "${shown["$key"]:-}${passed["$key"]:-}" ] && [ -n "${checked["$scope"]:-}" ]; then step+=", going straight to 18 avoids it"; fi
+    fi
+    count_and_show "$where" "$name" "$reason" "$fix" "$object"
+  done < "$shared/found"
+}
+
+# What the first step has left in $shared, for the second one.
+read_first() {
+  local level scope where name reason fix object key same before
+  while IFS= read -r -d '' level && IFS= read -r -d '' scope && IFS= read -r -d '' where && IFS= read -r -d '' name &&
+    IFS= read -r -d '' reason && IFS= read -r -d '' fix && IFS= read -r -d '' object; do
+    if [ "$level" = PASSED ]; then
+      set_key BLOCKS "$scope" "$where" "$name" ""
+      passed_earlier["$key"]=yes
+      continue
+    fi
+    set_key "$level" "$scope" "$where" "$name" "$reason"
+    before=${earlier["$key"]:-}
+    if [ "${#before}" -lt "$MAX_LENGTH" ]; then earlier["$key"]="$before${before:+; }$reason"; fi
+    earlier["$same"]=yes
+  done < "$shared/found"
+  while IFS= read -r -d '' scope; do checked_earlier["$scope"]=yes; done < "$shared/checked"
+}
+
+# Where the list begins on the terminal.
+begin_list() {
+  begun=yes
+  case "$mode" in
+    first) ;;
+    second)
+      read_first
+      if [ "$screen" = yes ]; then printf '\e[%dA\e[J' "$waiting_lines"; fi
+      show_messages
+      ;;
+    *)
+      if [ "$screen" = yes ]; then
+        say "Upgrade check: PostgreSQL $SOURCE → $TARGET"
+        echo
+      fi
+      ;;
+  esac
+}
+
+# Checks the one step to $image. mode: "first" hands its findings over in $shared, "second" shows them joined with its
+# own and then is "shown". "alone" and "without_first" know nothing of another step.
+check_step() {
+  local first=${PGDATABASE:-postgres} preload unread=0
+  local about=server reading=cluster
+  local -A checked=() checked_earlier=() earlier=() shown=() told=() passed=() passed_earlier=()
+  blocks=0 actions=0 globals_shown=no settings_shown=no icu='{}' settings='{}'
+  # Names that are known before the containers exist: an interrupted "docker run" does not tell its id.
+  reader=check-upgrade-$1-reader
+  trial=check-upgrade-$1-trial
+  connect "$first"
+  begin_list
+  about=server reading=cluster
   report "$first" cluster_sql || die "Cannot read the server: $(< "$work/errors")"
   old "$first" pg_dumpall -w --globals-only --binary-upgrade --no-role-passwords --no-tablespaces < /dev/null > "$work/globals" 2> "$work/errors" ||
     die "Cannot read the roles: $(< "$work/errors")"
   query "$first" <<< "SELECT datname FROM pg_database WHERE datallowconn AND datconnlimit <> -2 AND datname <> 'template0' ORDER BY datname" \
     > "$work/databases" 2> "$work/errors" || die "Cannot list the databases: $(< "$work/errors")"
   check_databases
+  case "$mode" in
+    first) exit $((unread > 0 ? 2 : 0)) ;;
+    second) show_rest ;;
+  esac
   answer "$unread"
 }
 
-image=${1:-$(sed -n 's/^ *image: \(psql-cluster:.*\)/\1/p' "$(dirname "$0")/../../compose.yaml")}
-main
+# check_step in a subshell, with a directory and containers of its own that are gone when it ends. Sets code. A job in a
+# process group of its own: bash runs the trap of this script at once while it waits for a job, and the trap ends the group.
+# The group is not the one of the terminal, and nothing here reads from that.
+run_step() {
+  set -m
+  (
+    set +m
+    mode=$1 image=$2
+    # Here and not for the function: on a signal this script would then read the file while it writes to it.
+    if [ "$mode" = first ]; then exec 2> "$shared/messages"; fi
+    work=$shared/$3
+    trap cleanup EXIT
+    trap 'exit 130' INT TERM HUP
+    # After "stty tostop" a terminal stops each job that writes to it, for good.
+    trap '' TTOU
+    mkdir "$work"
+    check_step "${shared##*/}-$3"
+  ) &
+  job=$!
+  set +m
+  code=0
+  wait "$job" || code=$?
+  job=''
+}
+
+# The job removes its own containers, so this waits for it. INT for each signal: after a TERM bash prints the command that it ended.
+stop() {
+  trap '' INT TERM HUP
+  if [ -n "$job" ]; then
+    kill -INT -- "-$job" 2> /dev/null || true
+    wait "$job" || true
+  fi
+  exit 130
+}
+
+# The line stays until the list begins: the findings of the first step have to wait for the second.
+say_waiting() {
+  local width row='' column=0 breaks
+  say "Upgrade check: PostgreSQL $SOURCE → 16 → 18"
+  echo
+  read_width
+  place 0 "Checking the step to 16 first, the list comes after it"
+  printf '%s\n' "$row"
+  breaks=${row//[!$'\n']/}
+  waiting_lines=$((${#breaks} + 1))
+}
+
+check_both_steps() {
+  local code
+  if [ "$screen" = yes ]; then say_waiting; fi
+  : > "$shared/found"
+  : > "$shared/checked"
+  run_step first "$BINARIES_16" 16
+  first_code=$code
+  run_step second "$image" 18
+  exit "$code"
+}
+
+main() {
+  mode=alone begun=no first_code=0 waiting_lines=0 shared="" reader="" trial="" job=""
+  export LC_ALL=C.UTF-8 PGAPPNAME=check-upgrade PGCONNECT_TIMEOUT=${PGCONNECT_TIMEOUT:-10} PGCLIENTENCODING=UTF8
+  export PGOPTIONS="${PGOPTIONS:-} -c default_transaction_read_only=on"
+  [[ $TRIAL_SECONDS =~ ^[1-9][0-9]*$ ]] || die "TRIAL_SECONDS must be a whole number of seconds: $TRIAL_SECONDS"
+  work=$(mktemp -d) || die "Cannot create a temporary directory."
+  trap cleanup EXIT
+  trap stop INT TERM HUP
+  image=${1:-}
+  if [ -z "$image" ]; then
+    image=$(sed -n 's/^ *image: \(psql-cluster:.*\)/\1/p' "$(dirname "$0")/../../compose.yaml")
+    require_target "$image"
+    if docker image inspect "$BINARIES_16" > /dev/null 2>&1; then
+      shared=$work
+      check_both_steps
+    fi
+    mode=without_first
+  fi
+  check_step "${work##*/}"
+}
+
+main "$@"

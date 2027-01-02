@@ -203,9 +203,9 @@ class Server:
         # Both write a random key into their output.
         return re.sub(r"\\(un)?restrict .*", "", shown)
 
-    def check(self, stdin=subprocess.DEVNULL, through=(), image=NEW, **env):
-        """through is a command that runs the script, which it gets as its last arguments."""
-        run = subprocess.Popen([*through, SCRIPT, image], env=self.env(**env), stdin=stdin, stdout=subprocess.PIPE,
+    def check(self, stdin=subprocess.DEVNULL, through=(), image=NEW, script=SCRIPT, **env):
+        """through is a command that runs the script, which it gets as its last arguments. Without an image: both steps."""
+        run = subprocess.Popen([*through, script, *([image] if image else [])], env=self.env(**env), stdin=stdin, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True, errors="surrogateescape", start_new_session=True)
         try:
             shown, errors = run.communicate(timeout=HANG_SECONDS)
@@ -844,29 +844,42 @@ def check_only_blocker():
 
 
 # Stops the server process that waits for a lock. Its lock_timeout cannot end the wait any more: who waits for the answer, waits forever.
-FREEZE = """until [ -n "$pid" ]; do
+# One that an earlier run has left frozen does not count.
+FREEZE = """while true; do
+  for pid in $(psql -XqAtU postgres -c "SELECT pid FROM pg_stat_activity WHERE application_name = 'check-upgrade' AND wait_event_type = 'Lock'"); do
+    if ! grep -q '^State:.T' "/proc/$pid/status"; then kill -STOP "$pid"; exit; fi
+  done
   sleep 0.1
-  pid=$(psql -XqAtU postgres -c "SELECT pid FROM pg_stat_activity WHERE application_name = 'check-upgrade' AND wait_event_type = 'Lock'") || exit
-done
-kill -STOP "$pid" """
+done"""
 
 
-def interrupt(old, temp, creation, moment, again):
+def second_run(name):
+    """Whether the check of both steps that has this name is at the one to 18."""
+    return docker("ps", "-q", "--filter", f"name=check-upgrade-{name}-18-reader")
+
+
+def interrupt(old, temp, creation, moment, again, command=(SCRIPT, NEW), alone=False):
     """Runs the check with a Ctrl-C at the moment: its exit code and the name of its temporary directory."""
     through, held = creation
     env = old.env(TMPDIR=temp, **(through if moment == "the creation" else {}))
-    run = subprocess.Popen([SCRIPT, NEW], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    run = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     name = temporary_name(temp)
     reached = False
     if moment == "the lock":
         docker("exec", old.name, "bash", "-c", FREEZE)
+    elif moment == "the step to 18":
+        wait_until(lambda: second_run(name) or run.poll() is not None, "the step to 18 begins")
+        assert run.poll() is None, "the check has ended without a step to 18 of its own"
     elif moment == "the creation":
         wait_until(held["called"].is_set, "the reader is created")
         # A client in the group gets the Ctrl-C: the daemon may then finish only after the script has ended.
         reached = os.getpgid(held["client"]) == run.pid
     else:
         time.sleep(moment)
-    os.killpg(run.pid, signal.SIGINT)
+    if alone:
+        run.terminate()
+    else:
+        os.killpg(run.pid, signal.SIGINT)
     if again:
         time.sleep(0.2)
         with contextlib.suppress(ProcessLookupError):
@@ -883,22 +896,31 @@ def interrupt(old, temp, creation, moment, again):
     return run.returncode, name
 
 
+def interrupted_at(old, temp, moment, again, *command, alone=False):
+    with tempfile.TemporaryDirectory() as beside, held_creation(beside) as creation:
+        code, name = interrupt(old, temp, creation, moment, again, command, alone)
+    assert code == 130, f"Ctrl-C at {moment} does not stop the check, it went on to its own end: {code}"
+    assert not list(pathlib.Path(temp).iterdir()), f"Ctrl-C at {moment} leaves files behind"
+    time.sleep(1)
+    left = docker("ps", "-a", "--filter", f"name={name}", "--format", "{{.Names}}").split()
+    if left:
+        docker("rm", "-fv", *left)
+    assert not left, f"Ctrl-C at {moment} leaves a container with the password: {' '.join(left)}"
+
+
 def check_interrupted():
     with server(OLD, "--data-checksums") as old, tempfile.TemporaryDirectory() as temp:
+        interrupted_at(old, temp, "the step to 18", False, SCRIPT)
         old.sql("CREATE DATABASE busy")
         lock = subprocess.Popen(["docker", "exec", old.name, "psql", "-qU", "postgres", "busy", "-c", "BEGIN", "-c", "LOCK pg_inherits",
                                  "-c", r"\warn locked", "-c", "SELECT pg_sleep(100000)"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         assert lock.stderr.readline() == b"locked\n"
         for moment, again in (("the creation", False), (0.3, False), (0.6, True), ("the lock", True)):
-            with tempfile.TemporaryDirectory() as beside, held_creation(beside) as creation:
-                code, name = interrupt(old, temp, creation, moment, again)
-            assert code == 130, f"Ctrl-C at {moment} does not stop the check, it went on to its own end: {code}"
-            assert not list(pathlib.Path(temp).iterdir()), f"Ctrl-C at {moment} leaves files behind"
-            time.sleep(1)
-            left = docker("ps", "-a", "--filter", f"name={name}", "--format", "{{.Names}}").split()
-            if left:
-                docker("rm", "-fv", *left)
-            assert not left, f"Ctrl-C at {moment} leaves a container with the password: {' '.join(left)}"
+            interrupted_at(old, temp, moment, again, SCRIPT, NEW)
+        for moment, again in (("the creation", False), ("the lock", True)):
+            interrupted_at(old, temp, moment, again, SCRIPT)
+        # As "kill PID" does: only the script gets it, not what it has started.
+        interrupted_at(old, temp, "the lock", False, SCRIPT, alone=True)
         lock.kill()
         lock.wait()
 
@@ -1394,8 +1416,10 @@ def check_terminal():
         scripts = pathlib.Path(temp) / "scripts"
         shutil.copytree(SCRIPT.parent.parent, scripts)
         shutil.copy(SCRIPT.parent.parent.parent / "compose.yaml", temp)
+        code, both = old.screen(command=(SCRIPT,))
+        assert code == 1 and both.startswith("Upgrade check: PostgreSQL 14 \u2192 16 \u2192 18\n"), f"{code} {both}"
         code, shown = old.screen(command=(scripts / "cluster.sh",), answers=(("Choice", "5\n"), ("back to the menu", "\n"), ("Choice", "q\n")))
-        assert code == 0 and coloured in shown, f"choice 5 of the menu: {code} {shown}"
+        assert code == 0 and both in shown, f"choice 5 of the menu: {code} {shown}"
 
         # Only its first line is known, so the name is not: it must not look like the one of another view.
         old.sql("""CREATE VIEW "monitor"" AS\nx" AS SELECT pg_is_in_backup()""")
@@ -2054,6 +2078,271 @@ def check_step_to_16():
         code, shown, errors = old.check(image=MIDDLE)
         row = "ACTION\t-\tdata checksums\ton here, off by default in 16: create the new cluster with initdb --data-checksums"
         assert (code, shown.splitlines()[:-1]) == (0, [row, "0 BLOCKS, 1 ACTION"]), f"initdb of 16 makes no checksums: {code} {shown}{errors}"
+
+
+# For the shell it would be a command, the end of an index or a pattern.
+SHELL_NAME = """a]b"$(id)`id`'@ *\\"""
+IN_BACKUP = "CREATE VIEW in_backup AS SELECT pg_is_in_backup();"
+MONITOR = "CREATE VIEW monitor AS SELECT buffers_backend FROM pg_stat_bgwriter;"
+TO_16 = "stops the step to 16"
+ONLY_TO_16 = f"{TO_16}, going straight to 18 avoids it"
+ONLY_TO_18 = "stops only the step to 18"
+FOR_16, FOR_18 = "only for the step to 16", "only for the step to 18"
+UNKNOWN = "step not known"
+BOTH_STEPS = {
+    ("BLOCKS", "postgres", "CREATE VIEW public.in_backup AS", f"function pg_is_in_backup() does not exist, {TO_16}: {REWRITE}"),
+    ("BLOCKS", "postgres", "public.rights.a", f"column type aclitem: its format changed in 16, {TO_16}: change the column to text, or drop it"),
+    ("BLOCKS", "postgres", "public.nullable.a", f"NOT NULL in the parent table but not here, {TO_16}: connect as the owner of the table, not as a superuser, and fill its "
+     "empty values, then: ALTER TABLE public.nullable ALTER a SET NOT NULL;"),
+    ("BLOCKS", "postgres", "CREATE TABLE public.nullable (", f'column "a" in child table "nullable" must be marked NOT NULL; in 16: column "a" in child table must be marked NOT NULL, {TO_16}: {TABLE}'),
+    ("BLOCKS", "postgres", "CREATE VIEW public.monitor AS", f'column pg_stat_bgwriter.buffers_backend does not exist, {ONLY_TO_18}: {REWRITE}'),
+    ("BLOCKS", "postgres", "pg_catalog.adminpack", f"not in 18: library $libdir/adminpack, {ONLY_TO_18}: {DROP_EXTENSION} adminpack;"),
+    ("BLOCKS", SHELL_NAME, "CREATE VIEW public.in_backup AS", f"function pg_is_in_backup() does not exist, {TO_16}: {REWRITE}"),
+    ("BLOCKS", SHELL_NAME, "CREATE VIEW public.monitor AS", f"column pg_stat_bgwriter.buffers_backend does not exist, {ONLY_TO_18}: {REWRITE}"),
+    ("ACTION", "-", "app", f"md5 password, deprecated in 18, {FOR_18}: set it again with password_encryption = scram-sha-256"),
+    ("ACTION", "-", "data checksums", f"off here, on by default in 18, {FOR_18}: pg_checksums --enable on the stopped old server, or initdb --no-data-checksums"),
+    ("ACTION", "postgres", "public.only_sql", f"not in 18, cannot be updated: {DROP_EXTENSION} only_sql;"),
+    ("ACTION", "postgres", "public.calling", f"calls public.f(integer), which sets no search_path, {FOR_18}: {SET_PATH}: ALTER FUNCTION public.f(integer) SET search_path = ...;"),
+    ("ACTION", "postgres", "public.several()", f"look at this: names pg_start_backup, removed in 15 {NO_PROOF}: after the upgrade call pg_backup_start, which has no exclusive mode"),
+    ("ACTION", "postgres", "public.several()", f"look at this: names promote_trigger_file, removed in 16 {NO_PROOF}: call pg_promote"),
+    ("ACTION", "postgres", "public.several()", f"look at this: names buffers_backend, removed in 17 {NO_PROOF}, {FOR_18}: {READ_IO}"),
+    # Only 16 has another default than this.
+    ("ACTION", "-", "effective_io_concurrency = 16", f"{NOT_COPIED}, {FOR_16}: {SET_AGAIN}"),
+    # What to do differs, and the name of 18 would keep 16 from starting.
+    ("ACTION", "-", "old_snapshot_threshold = 1h", f"{NOT_COPIED}, {FOR_16}: {SET_AGAIN}"),
+    ("ACTION", "-", "old_snapshot_threshold = 1h", f"not in 18, {FOR_18}: {LEAVE_OUT}"),
+    ("ACTION", "-", "ssl_ecdh_curve", f"{NOT_COPIED}, {FOR_16}: {SET_AGAIN}"),
+    ("ACTION", "-", "ssl_ecdh_curve", f"called ssl_groups in 18, {FOR_18}: {SET_AGAIN}, under its new name"),
+    ("ACTION", "-", "force_parallel_mode = off", f"called debug_parallel_query in 18: {SET_AGAIN}, under its new name"),
+    ("ACTION", "-", "vacuum_defer_cleanup_age = 0", f"not in 18: {LEAVE_OUT}"),
+}
+WAITING = "Checking the step to 16 first, the list comes after it\n"
+ON_BOTH_SCREENS = """\
+Upgrade check: PostgreSQL 14 \u2192 16 \u2192 18
+
+"""
+
+
+def rows_of(shown):
+    return sorted(tuple(line.split("\t")) for line in shown.splitlines() if "\t" in line)
+
+
+def check_both_steps():
+    with server(OLD, before=ONLY_HERE, settings=()) as old:
+        old.sql(IN_BOTH_STEPS)
+        old.sql('CREATE DATABASE "{}"'.format(SHELL_NAME.replace('"', '""')))
+        old.sql(IN_BACKUP + MONITOR, SHELL_NAME)
+        old.configure(CONFIGURED_FOR_16)
+        code, shown, errors = old.check(image=None)
+        found = set(rows_of(shown))
+        assert (code, len(rows_of(shown)), found, errors) == (1, len(BOTH_STEPS), BOTH_STEPS, ""), \
+            f"missing {BOTH_STEPS - found}, too much {found - BOTH_STEPS}: {code} {errors}"
+        assert shown.splitlines()[-2:] == ["8 BLOCKS, 14 ACTION", "The upgrade must not start. Fix the blockers and run this again."], shown
+
+        # Whatever the script calls its variables: none of them may come from outside.
+        names = set(re.findall(r"\b([a-z][a-z0-9_]*)=", SCRIPT.read_text()))
+        again = old.check(image=None, through=("env", *(f"{name}=yes" for name in sorted(names))))
+        assert again == (code, shown, errors), f"the environment changes the answer: {again}"
+
+        code, screen = old.screen(command=(SCRIPT,), NO_COLOR="1")
+        start = ON_BOTH_SCREENS + WAITING + "\x1b[1A\x1b[J"
+        assert code == 1 and screen.startswith(start), f"{code} {screen!a}"
+        assert """
+\u2717 postgres view: public.monitor       column pg_stat_bgwriter.buffers_backend
+                                        does not exist, stops only the step to
+                                        18
+""" in screen and screen.count("\x1b") == 2, f"{screen}"
+        code, screen = old.screen(40, command=(SCRIPT,), NO_COLOR="1")
+        assert "first, the list\n" in screen and "\x1b[2A\x1b[J" in screen, f"a line that was broken is not taken back: {screen!a}"
+        assert not too_wide(re.sub(r"\x1b\[2A\x1b\[J", "", screen), 40), screen
+
+
+@contextlib.contextmanager
+def image_with(base, command="true"):
+    """base after the command, under a name that compose.yaml could have."""
+    tag = f"psql-cluster:check-upgrade-test-{secrets.token_hex(4)}"
+    docker("build", "-q", "-t", tag, "-", input=f"FROM {base}\nRUN {command}\n")
+    try:
+        yield tag
+    finally:
+        docker("image", "rm", tag)
+
+
+def script_with(directory, middle, target):
+    """A copy of the script for these two images."""
+    scripts = pathlib.Path(directory) / secrets.token_hex(4) / "scripts"
+    shutil.copytree(SCRIPT.parent.parent, scripts)
+    steps = scripts / "update" / "steps.sh"
+    steps.write_text(steps.read_text().replace(f"BINARIES_16={MIDDLE}", f"BINARIES_16={middle}"))
+    (scripts.parent / "compose.yaml").write_text(f"    image: {target}\n")
+    return scripts / "update" / "check-upgrade.sh"
+
+
+TURKISH = "localedef -i tr_TR -f UTF-8 tr_TR.UTF-8"
+WITHOUT_PGCRYPTO = "rm /usr/lib/postgresql/16/lib/pgcrypto.so /usr/share/postgresql/16/extension/pgcrypto.control"
+
+
+def steps_in(shown, database):
+    """What each blocker of the database says about the step."""
+    return {(name.split(" WITH ")[0], (re.findall(r".*, (stops [^:]*|step not known): ", text) or [None])[0])
+            for level, where, name, text in rows_of(shown) if (level, where) == ("BLOCKS", database)}
+
+
+def check_one_step_incomplete():
+    """A database that only one of the two images can take in."""
+    with server(OLD, "--data-checksums", before=ONLY_HERE, settings=()) as old, tempfile.TemporaryDirectory() as temp, \
+            image_with(MIDDLE, WITHOUT_PGCRYPTO) as poor_16, image_with(MIDDLE, TURKISH) as turkish_16, \
+            image_with(NEW) as plain_18, image_with(NEW, TURKISH) as turkish_18:
+        old.sql("CREATE EXTENSION pgcrypto; CREATE DATABASE turkish TEMPLATE template0 LOCALE 'tr_TR.UTF-8'")
+        old.sql(IN_BACKUP + MONITOR, "turkish")
+        created, in_backup, monitor = "CREATE DATABASE turkish", "CREATE VIEW public.in_backup AS", "CREATE VIEW public.monitor AS"
+        for middle, target, lacking, in_postgres, in_turkish in (
+                (poor_16, turkish_18, "16", {("public.pgcrypto", ONLY_TO_16)}, {(created, ONLY_TO_16), (in_backup, UNKNOWN), (monitor, UNKNOWN)}),
+                (turkish_16, plain_18, "18", set(), {(created, ONLY_TO_18), (in_backup, TO_16)}),
+                (MIDDLE, plain_18, "16", set(), {(created, TO_16)})):
+            code, shown, errors = old.check(image=None, script=script_with(temp, middle, target))
+            found = steps_in(shown, "postgres"), steps_in(shown, "turkish")
+            assert found == (in_postgres, in_turkish), f"{lacking} cannot take in turkish: {found} {shown}{errors}"
+            assert code == 2 and f"NOT CHECKED: database turkish, step to {lacking}: " in errors, f"{code} {errors}"
+            assert errors.endswith(f"1 database(s) could not be checked to the end. {NOT_COMPLETE}\n"), errors
+
+
+def check_one_step_breaks_off():
+    """What the other step has found is shown all the same."""
+    in_backup, monitor = "CREATE VIEW public.in_backup AS", "CREATE VIEW public.monitor AS"
+    no_initdb, no_files = "rm /usr/lib/postgresql/*/bin/initdb", "rm -r /usr/share/postgresql/*/extension"
+    with server(OLD, "--data-checksums", settings=()) as old, tempfile.TemporaryDirectory() as temp, image_with(NEW) as plain_18, \
+            image_with(MIDDLE, no_initdb) as broken_16, image_with(NEW, no_initdb) as broken_18, image_with(MIDDLE, no_files) as strange_16, \
+            image_with(NEW, no_files) as strange_18:
+        old.sql(IN_BACKUP + MONITOR)
+        for middle, target, expected, reason in (
+                (broken_16, plain_18, {(in_backup, UNKNOWN), (monitor, UNKNOWN)}, "empty PostgreSQL 16 does not start"),
+                (strange_16, plain_18, {(in_backup, UNKNOWN), (monitor, UNKNOWN)}, "Step to 16: The target image is not one of the Debian based ones"),
+                (MIDDLE, broken_18, {(in_backup, TO_16)}, "empty PostgreSQL 18 does not start"),
+                (MIDDLE, strange_18, {(in_backup, TO_16)}, "not one of the Debian based ones")):
+            code, shown, errors = old.check(image=None, script=script_with(temp, middle, target))
+            assert (code, steps_in(shown, "postgres")) == (2, expected) and reason in errors, f"{reason}: {code} {shown}{errors}"
+            assert errors.endswith(f"{NOT_COMPLETE}\n"), errors
+        code, shown, errors = old.check(image=None, PGPASSWORD="wrong")
+        assert (code, shown) == (2, "") and "Step to 16: Cannot connect" in errors, f"a refused login: {code} {shown}{errors}"
+
+
+# It claims a step that the check does not know: in 16 it fails so late that the time is up.
+CLAIMING = f"""
+CREATE FUNCTION claim(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$BEGIN
+  IF current_setting('server_version_num')::int / 10000 = 16 THEN PERFORM pg_sleep(100000); END IF;
+  IF current_setting('server_version_num')::int / 10000 = 18 THEN RAISE 'x, {ONLY_TO_18}'; END IF;
+  RETURN 1;
+END$$;
+CREATE TABLE parted (a int) PARTITION BY RANGE ((a + public.claim(1)));
+"""
+
+
+def check_claimed_step():
+    """Neither a message nor the name "-", which stands for the whole server, makes a step that is not known look known."""
+    with server(OLD, "--data-checksums", settings=()) as old, tempfile.TemporaryDirectory() as temp, image_with(NEW) as target:
+        old.sql('CREATE DATABASE "-"')
+        old.sql(CLAIMING + MONITOR, "-")
+        code, shown, errors = old.check(image=None, TRIAL_SECONDS="20")
+        steps = steps_in(shown, "-")
+        assert code == 2 and ("CREATE VIEW public.monitor AS", UNKNOWN) in steps and {step for _, step in steps} == {UNKNOWN}, f"{code} {shown}{errors}"
+        assert f"1 database(s) could not be checked to the end. {NOT_COMPLETE}" in errors, errors
+        code, shown, errors = old.check(image=None, script=script_with(temp, "postgres:16-not-on-this-machine", target))
+        assert code == 1 and {step for _, step in steps_in(shown, "-")} == {UNKNOWN}, f"without the image of 16: {code} {shown}{errors}"
+
+
+# In 18 the first thing that is wrong with the view is another one.
+OTHER_REASON = """
+CREATE VIEW mixed AS SELECT buffers_backend, pg_is_in_backup() FROM pg_stat_bgwriter;
+"""
+
+
+def check_other_reason():
+    """A reason that only the step to 16 has is not lost behind the one of 18."""
+    with server(OLD, "--data-checksums", settings=()) as old:
+        old.sql(OTHER_REASON)
+        code, shown, errors = old.check(image=None)
+        row = ("BLOCKS", "postgres", "CREATE VIEW public.mixed AS",
+               f"column pg_stat_bgwriter.buffers_backend does not exist; in 16: function pg_is_in_backup() does not exist, {TO_16}: {REWRITE}")
+        assert (code, [found for found in rows_of(shown) if found[0] == "BLOCKS"]) == (1, [row]), f"{code} {shown}{errors}"
+
+    with server(OLD, "--data-checksums") as old, tempfile.TemporaryDirectory() as temp:
+        old.sql(PREPARED)
+        run = subprocess.Popen([SCRIPT], env=old.env(TMPDIR=temp), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        name = temporary_name(temp)
+        wait_until(lambda: second_run(name) or run.poll() is not None, "the step to 18 begins")
+        old.sql("ROLLBACK PREPARED 'left behind'")
+        shown, errors = run.communicate(timeout=HANG_SECONDS)
+        # Committed too late for the test it is in both, and the answer is the same.
+        assert steps_in(shown, "postgres") == {("left behind", TO_16)}, f"what has ended is no difference between 16 and 18: {shown}{errors}"
+
+
+# The view needs the table, which needs the extension. Both constraints begin with the same line, and 16 refuses only the first.
+NOT_PROVEN = """
+CREATE EXTENSION hstore;
+CREATE TABLE docs (h hstore);
+CREATE VIEW reading AS SELECT h, pg_is_in_backup() FROM docs;
+CREATE TABLE checked (a int);
+ALTER TABLE checked ADD CONSTRAINT c1 CHECK (NOT pg_is_in_backup()) NOT VALID;
+ALTER TABLE checked ADD CONSTRAINT c2 CHECK (pg_stat_get_buf_written_backend() >= 0) NOT VALID;
+"""
+
+
+def check_step_not_proven():
+    """That 16 shows no error of its own for a statement is no proof that it accepts it."""
+    with server(OLD, "--data-checksums", settings=()) as old, tempfile.TemporaryDirectory() as temp, image_with(NEW) as target, \
+            image_with(MIDDLE, "rm /usr/lib/postgresql/16/lib/hstore.so /usr/share/postgresql/16/extension/hstore.control") as poor_16:
+        old.sql(NOT_PROVEN)
+        code, shown, errors = old.check(image=None, script=script_with(temp, poor_16, target))
+        steps = steps_in(shown, "postgres")
+        view = {step for name, step in steps if name == "CREATE VIEW public.reading AS"}
+        assert (code, view) == (1, {UNKNOWN}), f"the view was never tried in 16: {view} {code} {errors}"
+        rows = {text.split(": ")[0] for _, _, name, text in rows_of(shown) if name.startswith("ALTER TABLE") and name.endswith("public.checked")}
+        assert rows == {f"function pg_is_in_backup() does not exist, {TO_16}", f"function pg_stat_get_buf_written_backend() does not exist, {UNKNOWN}"}, f"{rows}"
+
+
+def check_closed_outputs():
+    with server(OLD, "--data-checksums") as old, tempfile.TemporaryDirectory() as temp:
+        # A background job may not write to such a terminal.
+        code, screen = old.screen(command=("setsid", "-cw", "bash", "-c", 'stty tostop; exec "$0"', SCRIPT))
+        assert code == 0 and "Nothing that was found" in screen, f"stty tostop: {code} {screen}"
+
+        # "2>&1 | tee report": a Ctrl-C ends tee too, and there is a message of the step to 16 that nobody reads.
+        old.sql("CREATE DATABASE a_refused")
+        old.sql("CREATE DATABASE busy")
+        docker("exec", old.name, "sed", "-i", "1i host a_refused all all reject", "/var/lib/postgresql/data/pg_hba.conf")
+        old.sql("SELECT pg_reload_conf()")
+        lock = subprocess.Popen(["docker", "exec", old.name, "psql", "-qU", "postgres", "busy", "-c", "BEGIN", "-c", "LOCK pg_inherits",
+                                 "-c", r"\warn locked", "-c", "SELECT pg_sleep(100000)"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert lock.stderr.readline() == b"locked\n"
+        run = subprocess.Popen([SCRIPT], env=old.env(TMPDIR=temp), stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        docker("exec", old.name, "bash", "-c", FREEZE)
+        run.stdout.close()
+        run.stderr.close()
+        os.killpg(run.pid, signal.SIGINT)
+        run.wait(timeout=HANG_SECONDS)
+        left = list(pathlib.Path(temp).iterdir())
+        lock.kill()
+        lock.wait()
+        assert not left, f"a closed output leaves files behind: {left}"
+
+
+def check_without_image_of_16():
+    """Nothing is downloaded, and nobody is told that the step to 16 is fine."""
+    missing = "postgres:16-not-on-this-machine"
+    with server(OLD, "--data-checksums", settings=()) as old, tempfile.TemporaryDirectory() as temp, image_with(NEW) as target:
+        old.sql(IN_BACKUP)
+        script = script_with(temp, missing, target)
+        code, shown, errors = old.check(image=None, script=script)
+        assert (code, steps_in(shown, "postgres"), errors) == (1, {("CREATE VIEW public.in_backup AS", UNKNOWN)}, ""), f"{code} {shown}{errors}"
+        assert shown.splitlines()[1:] == [
+            "1 BLOCKS, 0 ACTION", "The step to 16 was not checked: its image is not on this machine. Get it and run this again:",
+            f"docker pull {missing}", "The upgrade must not start. Fix the blockers and run this again."], shown
+        code, screen = old.screen(command=(script,), NO_COLOR="1")
+        assert code == 1 and screen.startswith("Upgrade check: PostgreSQL 14 \u2192 18\n\n\u2717") and f"\ndocker pull {missing}\n" in screen, screen
+
+        code, shown, errors = old.check(image=None, script=script_with(temp, MIDDLE, "psql-cluster:not-built"))
+        assert (code, shown) == (2, "") and "psql-cluster:not-built is not on this machine" in errors, f"{code} {shown}{errors}"
 
 
 def check_other_version():

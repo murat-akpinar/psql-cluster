@@ -33,7 +33,7 @@ Bookmarks, read in every session: one line per directory, no file or function li
 ## Shared helpers
 | What it does | Where |
 |---|---|
-| `pg_upgrade` adımları, tablo özeti ve hedef imajın 18 olduğunun denetimi, provalar için | `scripts/update/steps.sh` |
+| 14 ve 16'nın imaj adları, hedef imajın 18 olduğunun denetimi; provalar için `pg_upgrade` adımları ve tablo özeti | `scripts/update/steps.sh` |
 | Küme bir düğümü kaybetmeye hazır mı | `docker/cluster.py healthy` |
 | Son yedek yeterince yeni mi, sonrasında WAL boşluğu var mı | `docker/cluster.py backup-check` |
 | Primary'de hemen bir yedek al, türünü kendi seçer | `docker/cluster.py backup-now` |

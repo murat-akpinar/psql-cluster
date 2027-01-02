@@ -16,6 +16,7 @@
 - List the server settings that do not come over in the upgrade check
 - Point at functions that name something removed in the upgrade check
 - Check the step to PostgreSQL 16 alone in the upgrade check
+- Say which step a blocker stops in the upgrade check
 
 ### Fixes
 

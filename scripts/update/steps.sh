@@ -1,7 +1,8 @@
 # shellcheck shell=bash
-# Sourced by test-upgrade.sh and sample-upgrade.sh: the steps of an upgrade with pg_upgrade in one container, which has
-# the binaries of all three versions and a data directory for each in /work. The caller sets work, a temporary directory
-# here, and defines bench, pg and sql, which run a program there: lint-exec-input.py checks their input within one file.
+# Sourced by check-upgrade.sh, for the image of 16 and require_target, and by test-upgrade.sh and sample-upgrade.sh: the
+# steps of an upgrade with pg_upgrade in one container, which has the binaries of all three versions and a data directory
+# for each in /work. These two set work, a temporary directory here, and define bench, pg and sql, which run a program
+# there: lint-exec-input.py checks their input within one file.
 # shellcheck source=scripts/cleaned.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../cleaned.sh"
 
