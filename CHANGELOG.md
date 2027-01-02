@@ -18,6 +18,7 @@
 - Check the step to PostgreSQL 16 alone in the upgrade check
 - Say which step a blocker stops in the upgrade check
 - Show a missing extension as one blocker in the upgrade check
+- End the upgrade check with one line per database
 
 ### Fixes
 

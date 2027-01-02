@@ -4,7 +4,7 @@
 # Checks the step to 16 and the one to the image of compose.yaml, and says which one a blocker stops. With an image, 16 or
 # 18, only the step to that one.
 # BLOCKS stops pg_upgrade, part of it only after "pg_upgrade --check" has passed. ACTION is work before or after it.
-# A terminal gets a list to read, a pipe one line per finding with four fields, separated by tabs.
+# A terminal gets a list to read and a line per database, ready or not. A pipe gets one line per finding with four fields, separated by tabs.
 # Each line says why and how to fix it. Fix what blocks and run this again, until the last line says that nothing does.
 # Returns 1 if something blocks, 2 if the check itself failed, so its answer is not complete.
 # Rules cover what pg_upgrade --check refuses and what needs work. For the rest the schema is loaded into an empty
@@ -18,9 +18,9 @@ ulimit -c 0
 # shellcheck source=scripts/update/steps.sh
 . "$(dirname "${BASH_SOURCE[0]}")/steps.sh"
 
-screen=no red="" yellow="" reset=""
+screen=no red="" yellow="" green="" reset=""
 if [ -t 1 ]; then screen=yes; fi
-if [ -t 1 ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then red=$'\e[31m' yellow=$'\e[33m' reset=$'\e[0m'; fi
+if [ -t 1 ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then red=$'\e[31m' yellow=$'\e[33m' green=$'\e[32m' reset=$'\e[0m'; fi
 
 SOURCE=14
 MAX_LENGTH=400
@@ -44,6 +44,11 @@ SETTING_STATEMENT='^(ALTER (ROLE|DATABASE) ([^"'\'']|"([^"]|"")*")* SET ([^ "'\'
 OBJECT_AT=11
 REASON_AT=38
 REASON_ROOM=30
+# The same for the summary: what it says about each step. A terminal without room for both has them one below the other.
+CELLS_AT=(13 27)
+CELLS_ROOM=40
+# The last line names at most so many databases.
+MAX_NAMED=3
 # A name as pg_dump writes it, and the statements that the terminal shows by kind and name. What follows the name proves
 # that its quotes are complete.
 NAME='([a-z_][a-z0-9_]*|"([^"]|"")*")'
@@ -563,10 +568,37 @@ finding() {
   count_and_show "$@"
 }
 
-# Takes level, step and also from the caller.
+# Takes level, scope, step and also from the caller.
 count_and_show() {
-  if [ "$level" = BLOCKS ]; then blocks=$((blocks + 1)); else actions=$((actions + 1)); fi
+  if [ "$level" = BLOCKS ]; then
+    blocks=$((blocks + 1))
+    count_for_summary "$1"
+  else
+    actions=$((actions + 1))
+  fi
   show_row "$@"
+}
+
+# A blocker of the database $1, or of the whole server. Takes scope and step from the caller.
+count_for_summary() {
+  local entry="=$1"
+  if [ "$scope" = server ]; then entry=server; fi
+  # The server comes first. template0, or a database that is gone by now, comes last.
+  if [ -z "${listed["$entry"]:-}" ]; then
+    listed["$entry"]=closed
+    if [ "$entry" = server ]; then order=(server "${order[@]}"); else order+=("$entry"); fi
+  fi
+  # Once it is "shown", only what the step to 16 alone has found is left.
+  if [ "$mode" != shown ]; then add_blocker "$TARGET $entry"; fi
+  case "$step" in
+    ", stops the step to 16"*) add_blocker "16 $entry" ;;
+    ", step not known") unsure["16 $entry"]=yes ;;
+  esac
+}
+
+add_blocker() {
+  local count=${stops["$1"]:-0}
+  stops["$1"]=$((count + 1))
 }
 
 # DATABASE NAME REASON FIX [OBJECT]. In a fix a command comes last, after ": ", and the words before it hold no name.
@@ -932,6 +964,17 @@ cleanup() {
   fi
 }
 
+# A command that fails ends this script with 1 as well, which would mean that the check has worked and found blockers.
+finish() {
+  local code=$?
+  # With "||" a part that fails does not end it: the containers have to go in any case.
+  cleanup || true
+  if [ "$code" = 1 ] && [ "$answered" = no ]; then
+    complain "The check broke off. (This answer is not complete: the upgrade must not start.)" || true
+    exit 2
+  fi
+}
+
 # The container that talks to the old server: psql and pg_dump of the new version, the PG* variables and their files.
 start_reader() {
   local name value
@@ -960,10 +1003,87 @@ show_messages() {
   rm -f "$shared/messages"
 }
 
+# What the summary calls a key of listed. In quotes if it could look like the line of the server or a line with other cells.
+summary_name() {
+  local name
+  if [ "$1" = server ]; then printf server; return; fi
+  name=$(clean "${1#*=}")
+  if [[ $name = server || ! $name =~ ^[[:alnum:]_.-]+$ ]]; then name="\"$name\""; fi
+  if [[ $1 == '!'* ]] || has_unseen "$1"; then name+=" $UNSEEN_NOTE"; fi
+  printf '%s' "$name"
+}
+
+# VERSION and a key of listed: sets cell, what is known about that step. Only what was tried to the end is ready. One that
+# accepts no connections is not tried, but its blocker is known.
+set_cell() {
+  local count=${stops["$1 $2"]:-0} tried=${checked["$2"]:-}
+  if [ "$1" != "$TARGET" ]; then tried=${checked_earlier["$2"]:-}; fi
+  if [ -z "$tried" ] && { [ "$count" = 0 ] || [ "${listed["$2"]}" = open ]; }; then
+    cell="not checked"
+  elif [ "$count" -gt 1 ]; then
+    cell="$count blockers"
+  elif [ "$count" = 1 ]; then
+    cell="1 blocker"
+  elif [ -n "${unsure["$1 $2"]:-}" ]; then
+    cell="not checked"
+  else
+    cell=ready
+  fi
+}
+
+# One line of the summary: MARK NAME CELL...
+summary_line() {
+  local row=$1 column=0 width number=0 at cell
+  [ -z "$1" ] || column=1
+  read_width
+  if [ -n "$2" ]; then place 2 "$2"; fi
+  for cell in "${@:3}"; do
+    at=${CELLS_AT[number]}
+    if [ "$width" -lt "$CELLS_ROOM" ]; then at=${CELLS_AT[0]}; fi
+    place "$at" "$cell"
+    number=$((number + 1))
+  done
+  printf '%s\n' "${row//$'\1'/}"
+}
+
+# For a terminal: what stands in the way of each step, a line for each database. Sets to_fix, the names of those with a blocker.
+summary() {
+  local entry name version cell mark
+  local -a versions=(16 18) cells
+  if [ "$mode" = alone ]; then versions=("$TARGET"); fi
+  summary_line "" "" "${versions[@]}"
+  for entry in "${order[@]}"; do
+    name=$(summary_name "$entry") cells=() mark="$green✓$reset"
+    for version in "${versions[@]}"; do
+      set_cell "$version" "$entry"
+      cells+=("$cell")
+      if [ "$cell" = "not checked" ]; then mark="$yellow?$reset"; fi
+    done
+    if [ -n "${stops["16 $entry"]:-}${stops["$TARGET $entry"]:-}" ]; then
+      mark="$red✗$reset"
+      to_fix+=("$name")
+    fi
+    summary_line "$mark" "$name" "${cells[@]}"
+  done
+}
+
+# The names of to_fix in one text.
+names_to_fix() {
+  local names more=$((${#to_fix[@]} - MAX_NAMED))
+  printf -v names '%s, ' "${to_fix[@]:0:MAX_NAMED}"
+  names=${names%, }
+  if [ "$more" -gt 0 ]; then names+=" and $more more"; fi
+  printf '%s' "$names"
+}
+
 # The end of the report and the exit code. $1 is the number of databases that could not be checked.
 answer() {
+  local what="the upgrade"
+  local -a to_fix=()
   if [ "$screen" = yes ]; then
-    if [ $((blocks + actions)) -gt 0 ]; then echo; fi
+    if [ $((blocks + actions + $1)) -gt 0 ]; then echo; fi
+    summary
+    echo
     say "$blocks BLOCKS (✗), $actions ACTION (!)"
   else
     echo "$blocks BLOCKS, $actions ACTION"
@@ -975,22 +1095,52 @@ answer() {
   [ "$1" -eq 0 ] || die "$1 database(s) could not be checked to the end."
   [ "$first_code" -eq 0 ] || die "The step to 16 could not be checked to the end."
   if [ "$blocks" -gt 0 ]; then
-    say "The upgrade must not start. Fix the blockers and run this again."
+    if [ "$screen" = yes ]; then
+      say "The upgrade must not start. Fix the blockers of $(names_to_fix), and run this again."
+    else
+      say "The upgrade must not start. Fix the blockers and run this again."
+    fi
+    answered=yes
     exit 1
   fi
+  if [ "$screen" = yes ] && [ "$mode" = without_first ]; then what="the step to $TARGET"; fi
   if [ "$actions" -gt 0 ]; then
-    say "Nothing that was found stops the upgrade. The ACTION lines are the work that is left, before or after it."
+    say "Nothing that was found stops $what. The ACTION lines are the work that is left, before or after it."
   else
-    say "Nothing that was found stops the upgrade, and no work is left."
+    say "Nothing that was found stops $what, and no work is left."
   fi
 }
 
-# Checks those of $work/databases and counts into unread of the caller.
+# Reads all databases but template0 into order and listed of the caller. The key is "=" and the name. psql drops bytes that
+# are not UTF-8, and what is left can be the name of another database: such a one has "!" and a number before that.
+list_databases() {
+  local database state bytes entry
+  query "$1" > "$work/databases" 2> "$work/errors" << 'SQL' || die "Cannot list the databases: $(< "$work/errors")"
+SELECT datname, CASE WHEN datallowconn AND datconnlimit <> -2 THEN 'open' ELSE 'closed' END, octet_length(textsend(datname::text))
+FROM pg_database WHERE datname <> 'template0' ORDER BY datname
+SQL
+  while IFS= read -r -d '' database && IFS= read -r -d '' state && IFS= read -r -d '' bytes; do
+    entry="=$database"
+    if [ "$(LC_ALL=C; printf '%s' "${#database}")" != "$bytes" ]; then entry="!${#order[@]}$entry"; fi
+    order+=("$entry")
+    listed["$entry"]=$state
+  done < "$work/databases"
+}
+
+is_reachable() {
+  [[ $1 == '!'* ]] || return 0
+  echo "its name has bytes that are not UTF-8, so it cannot be opened from here. Rename it." > "$work/errors"
+  return 1
+}
+
+# Checks those that accept connections and counts into unread of the caller.
 check_databases() {
-  local database name failed
-  while IFS= read -r -d '' database; do
+  local entry database name failed
+  for entry in "${order[@]}"; do
+    [ "${listed["$entry"]}" = open ] && [ "$entry" != server ] || continue
+    database=${entry#*=}
     failed=no
-    if check_database "$database"; then
+    if is_reachable "$entry" && check_database "$database"; then
       mark_checked "=$database"
     else
       name=$(clean "$database")
@@ -999,9 +1149,9 @@ check_databases() {
       warn "NOT CHECKED: database $name: $(< "$work/errors")"
       failed=yes
     fi
-    if [ "$mode" = second ] && [ -z "${checked_earlier["=$database"]:-}" ]; then failed=yes; fi
+    if [ "$mode" = second ] && [ -z "${checked_earlier["$entry"]:-}" ]; then failed=yes; fi
     if [ "$failed" = yes ]; then unread=$((unread + 1)); fi
-  done < "$work/databases"
+  done
 }
 
 # Starts the reader, looks at what the image has and makes sure that the server is the right one. Sets TARGET and preload.
@@ -1095,18 +1245,20 @@ check_step() {
   local first=${PGDATABASE:-postgres} preload unread=0
   local about=server reading=cluster
   local -A checked=() checked_earlier=() earlier=() shown=() told=() passed=() passed_earlier=()
+  # For the summary. The keys are scopes, with the version before them in stops and unsure.
+  local -a order=()
+  local -A listed=() stops=() unsure=()
   blocks=0 actions=0 globals_shown=no settings_shown=no icu='{}' settings='{}'
   # Names that are known before the containers exist: an interrupted "docker run" does not tell its id.
   reader=check-upgrade-$1-reader
   trial=check-upgrade-$1-trial
   connect "$first"
   begin_list
+  list_databases "$first"
   about=server reading=cluster
   report "$first" cluster_sql || die "Cannot read the server: $(< "$work/errors")"
   old "$first" pg_dumpall -w --globals-only --binary-upgrade --no-role-passwords --no-tablespaces < /dev/null > "$work/globals" 2> "$work/errors" ||
     die "Cannot read the roles: $(< "$work/errors")"
-  query "$first" <<< "SELECT datname FROM pg_database WHERE datallowconn AND datconnlimit <> -2 AND datname <> 'template0' ORDER BY datname" \
-    > "$work/databases" 2> "$work/errors" || die "Cannot list the databases: $(< "$work/errors")"
   check_databases
   case "$mode" in
     first) exit $((unread > 0 ? 2 : 0)) ;;
@@ -1126,7 +1278,7 @@ run_step() {
     # Here and not for the function: on a signal this script would then read the file while it writes to it.
     if [ "$mode" = first ]; then exec 2> "$shared/messages"; fi
     work=$shared/$3
-    trap cleanup EXIT
+    trap finish EXIT
     trap 'exit 130' INT TERM HUP
     # After "stty tostop" a terminal stops each job that writes to it, for good.
     trap '' TTOU
@@ -1170,16 +1322,17 @@ check_both_steps() {
   run_step first "$BINARIES_16" 16
   first_code=$code
   run_step second "$image" 18
+  answered=yes
   exit "$code"
 }
 
 main() {
-  mode=alone begun=no first_code=0 waiting_lines=0 shared="" reader="" trial="" job=""
+  mode=alone begun=no answered=no first_code=0 waiting_lines=0 shared="" reader="" trial="" job=""
   export LC_ALL=C.UTF-8 PGAPPNAME=check-upgrade PGCONNECT_TIMEOUT=${PGCONNECT_TIMEOUT:-10} PGCLIENTENCODING=UTF8
   export PGOPTIONS="${PGOPTIONS:-} -c default_transaction_read_only=on"
   [[ $TRIAL_SECONDS =~ ^[1-9][0-9]*$ ]] || die "TRIAL_SECONDS must be a whole number of seconds: $TRIAL_SECONDS"
   work=$(mktemp -d) || die "Cannot create a temporary directory."
-  trap cleanup EXIT
+  trap finish EXIT
   trap stop INT TERM HUP
   image=${1:-}
   if [ -z "$image" ]; then

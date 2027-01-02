@@ -659,18 +659,37 @@ Denetle, düzelt, yeniden denetle:
                 on a removed column is dropped and created again without that
                 column)
 
+                16            18
+   ✓ crm        ready         ready
+   ✓ postgres   ready         ready
+   ✗ sales      1 blocker     1 blocker
+   ✓ template1  ready         ready
+
    1 BLOCKS (✗), 1 ACTION (!)
-   The upgrade must not start. Fix the blockers and run this again.
+   The upgrade must not start. Fix the blockers of sales, and run this again.
    ```
 
-   `✗` `BLOCKS`, `!` `ACTION` demektir; `server` bütün sunucuyu anlatır. Uzun satırlar pencereye göre bölünür ve devamları daha içeriden başlar; `Fix:` ile başlayan gerçek çare her zaman 12. sütundadır. Bölünmüş bir komutu terminalden kopyalama: ad ortasından bölünmüş olabilir, borulu çıktıdan al. `NO_COLOR` yalnızca rengi kapatır. **Boruya ya da dosyaya** (`| less`, `> rapor`) aynı metinler bulgu başına tek satır, sekmeyle ayrılmış gider: sınıf, veritabanı (`server` yerine `-`), nesne ya da komut, `neden: çare`. Aşağıda sütun diye anılanlar bunlardır.
+   Sondaki özet her veritabanını yazar, temiz olanı da. **Tek bir engel bütün sunucu için hayır demektir:** `pg_upgrade` bütün veritabanlarını birlikte taşır. Son satır düzeltilecekleri adıyla sayar, en çok üçünü.
+
+   | Özette | Anlamı |
+   |---|---|
+   | `ready` | bu adım için bilinen bir engel bulunmadı. Söz değildir: yine de yedek al ve `pg_upgrade --check` çalıştır |
+   | `2 blockers` | bu adımı durduran iki satır var; bağlantıya kapalı veritabanında içi görülmedi, açınca yenileri çıkabilir |
+   | `not checked` | sonuna kadar denetlenemedi ya da 16'nın imajı yok; `ready` sayma |
+   | `server` satırı | veritabanına ait olmayan engeller (roller); yoksa satır da yok |
+
+   Boşluk ya da işaret içeren ad tırnak içinde yazılır, adı `server` olan veritabanı da. Adında UTF-8 olmayan bayt bulunan veritabanına buradan bağlanılamaz: `not checked` kalır ve denetim `2` döner; önce adını değiştir.
+
+   `template0` yalnızca engeli varsa görünür. `ACTION` satırları `ready`'yi değiştirmez. Baştaki `?`, engel bulunmadığını ama bir adımın denetlenemediğini gösterir. İmaj argümanıyla tek sütun olur. Denetim yarıda kesildiyse (bağlantı koptu, sunucu açılmadı) özet yazılmaz.
+
+   `✗` `BLOCKS`, `!` `ACTION` demektir; `server` bütün sunucuyu anlatır. Uzun satırlar pencereye göre bölünür ve devamları daha içeriden başlar; `Fix:` ile başlayan gerçek çare her zaman 12. sütundadır. Bölünmüş bir komutu terminalden kopyalama: ad ortasından bölünmüş olabilir, borulu çıktıdan al. `NO_COLOR` yalnızca rengi kapatır. **Boruya ya da dosyaya** (`| less`, `> rapor`) özet gitmez; aynı metinler bulgu başına tek satır, sekmeyle ayrılmış gider: sınıf, veritabanı (`server` yerine `-`), nesne ya da komut, `neden: çare`. Aşağıda sütun diye anılanlar bunlardır.
 2. `BLOCKS` satırlarını çarelerine göre elle düzelt. Çaredeki komut, ikinci sütundaki veritabanında çalıştırılır; `ALTER DATABASE … ALLOW_CONNECTIONS`, `DROP DATABASE` ve `-` (`server`) satırlarında `postgres`'te. Başarısız bir komutun çaresinde hazır SQL yoktur: komutun ve iletinin metnini eski veritabanındaki kod seçebilir. Bu satırların üçüncü ve dördüncü sütunundaki SQL'i yapıştırma. Betik kendisi hiçbir şeyi düzeltmez.
 3. Son satır "Nothing that was found stops the upgrade" diyene kadar 1'e dön. `ACTION` satırlarını sakla.
 
 | Dönüş | Son satır | Anlamı |
 |---|---|---|
-| `0` | `Nothing that was found stops the upgrade…` | engel yok, `ACTION` olabilir |
-| `1` | `The upgrade must not start. Fix the blockers and run this again.` | engel var |
+| `0` | `Nothing that was found stops the upgrade…` | engel yok, `ACTION` olabilir; 16'nın imajı yoksa terminalde `the upgrade` yerine `the step to 18` yazar |
+| `1` | `The upgrade must not start. Fix the blockers…` | engel var; menü bunu hata saymaz |
 | `2` | `…(This answer is not complete: the upgrade must not start.)` | denetim tamamlanamadı, liste eksik |
 
 - `BLOCKS`: `pg_upgrade`'i durdurur. Üçüncü sütunda bir nesne değil de başarısız olan komut (`CREATE VIEW …`, `ALTER ROLE …`) yazıyorsa `pg_upgrade --check` bunu görmez (terminalde view, tablo, fonksiyon ve index için komut yerine türü ve adı yazar): temiz der, asıl yükseltme yarıda kalır. Adında satır sonu olan veritabanı da böyledir.

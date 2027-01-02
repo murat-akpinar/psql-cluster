@@ -601,7 +601,11 @@ def too_wide(screen, columns):
 def hostile_on_terminal(code, screen, findings_piped, blocks):
     assert code == 2 and not UNSAFE.search(screen), f"a control character on the terminal: {code} {screen!a}"
     assert not too_wide(screen, 40), f"wider than the terminal: {too_wide(screen, 40)}"
-    marked = [line for line in screen.splitlines() if line.startswith(("\u2717", "!"))]
+    listed, _, summary = screen.rpartition("\n             18\n")
+    databases = [line for line in summary.splitlines() if line.startswith(("\u2717", "\u2713", "?"))]
+    # Each name, postgres, template1, odd and ascii: a name adds no line of its own.
+    assert len(databases) == len(HOSTILE_ANYWHERE) + 4, f"{len(databases)} lines for the databases: {summary}"
+    marked = [line for line in listed.splitlines() if line.startswith(("\u2717", "!"))]
     assert len(marked) == findings_piped, f"{len(marked)} lines with a mark for {findings_piped} findings: {screen}"
     fixes = len(re.findall("^[ \u00a0]{11}Fix: ", screen, re.M))
     assert fixes == blocks, f"{fixes} lines look like a fix, for {blocks} blockers: {screen}"
@@ -639,7 +643,7 @@ def check_hostile_text():
     # on a byte that is not UTF-8, so there the connection fails.
     unread = ["odd", *(name for text, name in HOSTILE_ANYWHERE.items() if r"\n" not in text and r"\r" not in text)]
     *lines, _ = errors.removesuffix("\n").split("\n")
-    told = [re.split(": (?:its schema was not tried|psql: error)", line)[0] for line in lines]
+    told = [re.split(": (?:its schema was not tried|its name has bytes|psql: error)", line)[0] for line in lines]
     assert sorted(told) == sorted(f"NOT CHECKED: database {name}{' ' + INVISIBLE if UNSEEN_IN_NAME.search(name) else ''}" for name in unread), f"{errors!a}"
     assert not UNSAFE.search(shown + errors), f"a control character: {shown!a}{errors!a}"
     noted = [row[:3] for row in rows if INVISIBLE in row[3]]
@@ -944,6 +948,10 @@ Upgrade check: PostgreSQL 14 \u2192 18
                                       does not come over
            set it in the new cluster after the upgrade
 
+             18
+\u2713 postgres   ready
+\u2713 template1  ready
+
 0 BLOCKS (\u2717), 5 ACTION (!)
 Nothing that was found stops the upgrade. The ACTION lines are the work that is
              left, before or after it.
@@ -969,6 +977,13 @@ def check_clean():
             code, shown, errors = old.check(PATH=f"{temp}:{os.environ['PATH']}")
             assert (code, len(findings(shown))) == (0, 1 + len(STARTED_WITH)), f"run by root: {code} {shown}{errors}"
 
+            # The directory cannot be removed: the answer stays, and the containers that know the password still go.
+            (pathlib.Path(temp) / "rm").write_text("#!/bin/sh\nexit 1\n")
+            (pathlib.Path(temp) / "rm").chmod(0o755)
+            code, shown, errors = old.check(PATH=f"{temp}:{os.environ['PATH']}", TMPDIR=temp)
+            left = docker("ps", "-aq", "--filter", f"name=check-upgrade-{temporary_name(temp)}")
+            assert (code, left) == (0, ""), f"rm fails: {code} {left} {errors}"
+
 
 # A shared catalog hands a name that a SQL_ASCII database has written to every other database as it is: here a C1
 # control, which a terminal can take for "ESC [", and a byte that is not UTF-8.
@@ -984,6 +999,31 @@ def check_broken_names():
         code, shown, errors = old.check()
         assert "md5 password" in shown, f"{code} {shown}{errors!a}"
         assert "\x9b" not in shown + errors, f"a control sequence of the name reaches the terminal: {code} {shown!a}{errors!a}"
+
+
+# psql drops the byte, so both names arrive as "sales".
+TWIN = r"""SET client_encoding = SQL_ASCII;
+SELECT format('CREATE DATABASE %I TEMPLATE odd', E'sales\xff') \gexec"""
+CLOSE_TWIN = r"""SET client_encoding = SQL_ASCII;
+SELECT format('ALTER DATABASE %I ALLOW_CONNECTIONS false', E'sales\xff') \gexec"""
+
+
+def check_twin_names():
+    """A database that cannot be reached by its name is never ready, and the other one is not taken for it."""
+    with server(OLD, "--data-checksums", settings=()) as old:
+        old.sql("CREATE DATABASE ascii ENCODING 'SQL_ASCII' LOCALE 'C' TEMPLATE template0; CREATE DATABASE odd; CREATE DATABASE sales")
+        old.sql("CREATE TABLE odd (f regproc)", "odd")
+        old.sql(TWIN, "ascii")
+        old.sql("DROP DATABASE odd")
+        code, shown, errors = old.check()
+        assert code == 2 and "NOT CHECKED: database sales: its name has bytes that are not UTF-8" in errors, f"{code} {shown}{errors}"
+        _, screen = old.screen(NO_COLOR="1")
+        twin = f"? sales {INVISIBLE}\n             not checked\n"
+        assert f"\n\u2713 sales      ready\n{twin}" in screen, screen
+        old.sql(CLOSE_TWIN, "ascii")
+        code, screen = old.screen(NO_COLOR="1")
+        # Which of the two accepts no connections is not known here.
+        assert code == 1 and f"\n\u2717 sales      1 blocker\n{twin}" in screen, f"{code} {screen}"
 
 
 def check_refused():
@@ -1263,8 +1303,16 @@ Upgrade check: PostgreSQL 14 → 18
                                         boolean, boolean) does not exist
            Fix: take the right back with REVOKE
 
+             18
+✗ a_much_longer_database
+             1 blocker
+✓ postgres   ready
+✗ sales      8 blockers
+✓ template1  ready
+
 9 BLOCKS (✗), 6 ACTION (!)
-The upgrade must not start. Fix the blockers and run this again.
+The upgrade must not start. Fix the blockers of a_much_longer_database, sales,
+             and run this again.
 """
 SCREEN_40 = """\
 Upgrade check: PostgreSQL 14 → 18
@@ -1389,19 +1437,27 @@ Upgrade check: PostgreSQL 14 → 18
            Fix: take the right back with
              REVOKE
 
+             18
+✗ a_much_longer_database
+             1 blocker
+✓ postgres   ready
+✗ sales      8 blockers
+✓ template1  ready
+
 9 BLOCKS (✗), 6 ACTION (!)
 The upgrade must not start. Fix the
-             blockers and run this
-             again.
+             blockers of
+             a_much_longer_database,
+             sales, and run this again.
 """
-COLOURS = {"\u2717": "\x1b[31m\u2717\x1b[0m", "!": "\x1b[33m!\x1b[0m"}
+COLOURS = {"\u2717": "\x1b[31m\u2717\x1b[0m", "!": "\x1b[33m!\x1b[0m", "\u2713": "\x1b[32m\u2713\x1b[0m"}
 
 
 def check_terminal():
     with server(OLD, "--data-checksums") as old, tempfile.TemporaryDirectory() as temp:
         old.sql(TO_SHOW_IN_CLUSTER)
         old.sql(TO_SHOW, "sales")
-        coloured = re.sub("^[\u2717!]", lambda mark: COLOURS[mark[0]], SCREEN_80, flags=re.M)
+        coloured = re.sub("^[\u2717\u2713!]", lambda mark: COLOURS[mark[0]], SCREEN_80, flags=re.M)
         code, shown = old.screen()
         assert (code, shown) == (1, coloured), f"80 columns: {code} {shown}"
         # A width that the terminal does not know.
@@ -1419,7 +1475,7 @@ def check_terminal():
         code, both = old.screen(command=(SCRIPT,))
         assert code == 1 and both.startswith("Upgrade check: PostgreSQL 14 \u2192 16 \u2192 18\n"), f"{code} {both}"
         code, shown = old.screen(command=(scripts / "cluster.sh",), answers=(("Choice", "5\n"), ("back to the menu", "\n"), ("Choice", "q\n")))
-        assert code == 0 and both in shown, f"choice 5 of the menu: {code} {shown}"
+        assert code == 0 and both in shown and "Failed" not in shown, f"choice 5 of the menu: {code} {shown}"
 
         # Only its first line is known, so the name is not: it must not look like the one of another view.
         old.sql("""CREATE VIEW "monitor"" AS\nx" AS SELECT pg_is_in_backup()""")
@@ -2228,6 +2284,14 @@ def check_one_step_breaks_off():
         code, shown, errors = old.check(image=None, PGPASSWORD="wrong")
         assert (code, shown) == (2, "") and "Step to 16: Cannot connect" in errors, f"a refused login: {code} {shown}{errors}"
 
+        # A command of the script itself fails: 1 would mean that the check has worked.
+        for full in ("/16", "/18"):
+            failing = pathlib.Path(temp) / "mkdir"
+            failing.write_text(f'#!/bin/sh\ncase "$*" in *{full}) echo "No space left on device" >&2; exit 1 ;; esac\nexec {shutil.which("mkdir")} "$@"\n')
+            failing.chmod(0o755)
+            code, shown, errors = old.check(image=None, PATH=f"{temp}:{os.environ['PATH']}")
+            assert code == 2 and "No space left" in errors and errors.endswith(f"{NOT_COMPLETE}\n"), f"broken off at {full}: {code} {shown}{errors}"
+
 
 # It claims a step that the check does not know: in 16 it fails so late that the time is up.
 CLAIMING = f"""
@@ -2362,6 +2426,105 @@ def check_missing_extension():
         names = [row[2] for row in rows_of(shown) if row[0] == "BLOCKS"]
         assert (code, names) == (1, ["CREATE TABLE public.\"a_name", "CREATE TABLE public.b_message (", "CREATE TABLE public.c_after (", "public.hstore"]), \
             f"a failure is taken for one of the extension: {code} {names} {errors}"
+
+
+# postgres has a blocker for both steps and one for 18 alone, docs one for 16 alone, sales one for 18 alone.
+TO_SUM_UP = """
+CREATE DATABASE closed ALLOW_CONNECTIONS false;
+CREATE DATABASE crm;
+CREATE DATABASE docs;
+CREATE DATABASE sales;
+"""
+SUMMARY = """
+             16            18
+\u2717 closed     1 blocker     1 blocker
+\u2713 crm        ready         ready
+\u2717 docs       1 blocker     ready
+\u2717 postgres   1 blocker     2 blockers
+\u2717 sales      ready         1 blocker
+\u2713 template1  ready         ready
+
+5 BLOCKS (\u2717), 1 ACTION (!)
+The upgrade must not start. Fix the blockers of closed, docs, postgres and 1
+             more, and run this again.
+"""
+SUMMARY_18 = """
+             18
+\u2717 server     1 blocker
+\u2717 closed     1 blocker
+\u2713 crm        ready
+\u2713 docs       ready
+\u2717 postgres   2 blockers
+\u2717 sales      1 blocker
+\u2713 template1  ready
+\u2717 template0  1 blocker
+
+6 BLOCKS (\u2717), 0 ACTION (!)
+The upgrade must not start. Fix the blockers of server, closed, postgres and 2
+             more, and run this again.
+"""
+# crm refuses the connection. Two names do not fit into their column, and one of them is made to look like a line of its own.
+FORGED_LINE = "sales      ready         ready"
+LONG_NAME = "x" * 37 + " \u2713 crm   ready  ready"
+SUMMARY_40 = """
+             16            18
+? crm        not checked   not checked
+\u2713 postgres   ready         ready
+\u2713 template1  ready         ready
+\u2713 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+             \u2713 crm   ready  ready"
+             ready         ready
+\u2713 \u8cc7\u6599\u5eab\u8cc7\u6599\u5eab
+             ready         ready
+
+0 BLOCKS (\u2717), 1 ACTION (!)
+"""
+WITHOUT_16 = """
+             16            18
+? postgres   not checked   ready
+? template1  not checked   ready
+
+0 BLOCKS (\u2717), 0 ACTION (!)
+The step to 16 was not checked: its image is not on this machine. Get it and run
+             this again:
+docker pull postgres:16-not-on-this-machine
+Nothing that was found stops the step to 18, and no work is left.
+"""
+
+
+def check_summary():
+    """One line per database at the end of the list on a terminal."""
+    with server(OLD, "--data-checksums", settings=()) as old, tempfile.TemporaryDirectory() as temp, image_with(NEW) as target, \
+            image_with(MIDDLE, WITHOUT_HSTORE) as poor_16:
+        old.sql(TO_SUM_UP)
+        old.sql(IN_BACKUP + MONITOR)
+        old.sql("CREATE EXTENSION hstore", "docs")
+        old.sql(MONITOR, "sales")
+        code, screen = old.screen(command=(script_with(temp, poor_16, target),), NO_COLOR="1")
+        assert code == 1 and screen.endswith(SUMMARY), f"{code} {screen}"
+
+        old.sql("CREATE ROLE tuned; ALTER ROLE tuned SET force_parallel_mode = on; ALTER DATABASE template0 ALLOW_CONNECTIONS true")
+        code, screen = old.screen(NO_COLOR="1")
+        assert code == 1 and screen.endswith(SUMMARY_18), f"one image: {code} {screen}"
+
+    with server(OLD, "--data-checksums", settings=()) as old, tempfile.TemporaryDirectory() as temp, image_with(NEW) as target:
+        code, screen = old.screen(command=(script_with(temp, "postgres:16-not-on-this-machine", target),), NO_COLOR="1")
+        assert code == 0 and screen.endswith(WITHOUT_16), f"without the image of 16: {code} {screen}"
+
+        old.sql(f'CREATE DATABASE "{LONG_NAME}"')
+        old.sql('CREATE DATABASE "\u8cc7\u6599\u5eab\u8cc7\u6599\u5eab"')
+        old.sql("CREATE DATABASE crm")
+        docker("exec", old.name, "sed", "-i", "1i host crm all all reject", "/var/lib/postgresql/data/pg_hba.conf")
+        old.sql("SELECT pg_reload_conf()")
+        old.sql(f'CREATE DATABASE server; CREATE DATABASE "{FORGED_LINE}"')
+        _, screen = old.screen(NO_COLOR="1")
+        assert f'\n\u2713 "{FORGED_LINE}"\n             ready\n\u2713 "server"   ready\n' in screen, f"a name looks like another line: {screen}"
+        old.sql(f'DROP DATABASE server; DROP DATABASE "{FORGED_LINE}"')
+        code, screen = old.screen(40, command=(SCRIPT,), stderr=subprocess.DEVNULL, NO_COLOR="1")
+        assert code == 2 and screen.endswith(SUMMARY_40), f"40 columns: {code} {screen}"
+        code, screen = old.screen(20, command=(SCRIPT,), stderr=subprocess.DEVNULL, NO_COLOR="1")
+        lines = screen.split("\x1b[J")[-1]
+        assert code == 2 and not too_wide(lines, 20) and "\n             16\n             18\n? crm" in lines, f"20 columns: {code} {screen}"
 
 
 def check_closed_outputs():

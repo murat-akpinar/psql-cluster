@@ -1067,6 +1067,10 @@ def check_menu():
     for choice, call in MENU.items():
         code, shown, calls = menu(f"{choice}\n{'y' if choice in MENU_ASKS else ''}\ny\nq\n".replace("\n\n", "\n"))
         assert (code, calls) == (0, [f"{call} [y]"]), f"choice {choice} ran {calls}, or its question did not get the answer: {shown}"
+    for choice, code, failed in (("5", 1, False), ("5", 2, True), ("6", 1, True), ("3", 1, True)):
+        _, shown, _ = menu(f"{choice}\ny\n\nq\n", exit_code=code)
+        assert (f"✗ Failed: exit code {code}." in shown) == failed and "✓ Done" not in shown, f"choice {choice}, exit code {code}: {shown}"
+        assert ("blockers" in shown) != failed, f"choice {choice}, exit code {code}: {shown}"
     for choice in MENU_ASKS:
         for answer in ("", "n\nq\n", "\nq\n"):
             code, shown, calls = menu(f"{choice}\n{answer}")

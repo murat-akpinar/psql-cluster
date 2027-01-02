@@ -742,7 +742,7 @@ Rules:
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
   - Acceptance: "Major yükseltme ön kontrolü" of `docs/OPERASYON.md` says what one row for an extension stands for
 
-- [ ] The upgrade check ends with one line per database: ready or not, for 16 and for 18
+- [x] The upgrade check ends with one line per database: ready or not, for 16 and for 18
   - Why: the user wants a plain yes or no before the upgrade, and which database is in the way. Today only databases with a finding are named, so a clean one and a forgotten one look the same. Decided 2027-01-01: the check says no, it does not run or lock the real upgrade (decision 007)
   - Uses: `main`, `answer`, `check_database`, `show_row` and the joined rows of both steps in `scripts/update/check-upgrade.sh`; `run` and choice 5 of `scripts/cluster.sh`; `check_both_steps`, `check_terminal` of the tests; `menu()` of `docker/test_cluster.py`
   - Produces: `summary` in `scripts/update/check-upgrade.sh`, printed on a terminal between the findings and the last lines; `check_summary` in the tests; choice 5 tells "blockers found" from "the check failed"
@@ -790,6 +790,8 @@ Rules:
   - Run: sonnet/high
   - Agents: test-runner → security-reviewer opus/high
   - Acceptance: red first: prepared transactions `pay` and `p\xffay`, and a role and a database with such a name, give lines without a note. Then only the ones with the byte have it. The server has to tell, psql drops the byte
+  - Acceptance: a fix for such a name has no command. Today an interrupted `DROP DATABASE` of `sales\xff` gives `finish it: DROP DATABASE sales;`, and pasting that drops the real `sales`; a closed one says `or drop the database`. Found by the security review of the summary; do this box before the fix lines are used on a real server
+  - Acceptance: a blocker of `sales\xff` no longer counts for `sales` in the summary (`list_databases` already tells the two apart by their length in bytes)
   - Acceptance: the piped output of all other lines is byte for byte as before this box
   - Acceptance: `python3 -B scripts/update/test_check_upgrade.py` ends with `ok`; the Test command does not run it
 

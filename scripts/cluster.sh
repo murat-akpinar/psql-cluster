@@ -9,9 +9,9 @@ cd "$(dirname "$0")/.."
 # shellcheck source=scripts/cleaned.sh
 . scripts/cleaned.sh
 
-blue="" bold="" dim="" red="" green="" reset=""
+blue="" bold="" dim="" red="" green="" yellow="" reset=""
 if [ -t 1 ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
-  blue=$'\e[36m' bold=$'\e[1m' dim=$'\e[2m' red=$'\e[31m' green=$'\e[32m' reset=$'\e[0m'
+  blue=$'\e[36m' bold=$'\e[1m' dim=$'\e[2m' red=$'\e[31m' green=$'\e[32m' yellow=$'\e[33m' reset=$'\e[0m'
 fi
 terminal=no
 if [ -t 0 ] && [ -t 1 ]; then terminal=yes; fi
@@ -517,10 +517,19 @@ find_package() {
 TEXT
 }
 
+result() { if [ "$1" = 0 ]; then echo "$green✓ Done.$reset"; else echo "$red✗ Failed: exit code $1.$reset" >&2; fi; }
+
 run() {
   local code=0
   "$@" || code=$?
-  if [ "$code" = 0 ]; then echo "$green✓ Done.$reset"; else echo "$red✗ Failed: exit code $code.$reset" >&2; fi
+  result "$code"
+}
+
+# Its exit code 1 is an answer: the check itself worked.
+check_upgrade() {
+  local code=0
+  scripts/update/check-upgrade.sh || code=$?
+  if [ "$code" = 1 ]; then echo "$yellow! The check found blockers.$reset"; else result "$code"; fi
 }
 
 agreed() { confirm "$1" || { echo "Nothing was done."; return 1; }; }
@@ -682,7 +691,7 @@ while true; do
       elif agreed "$secrets_question .env?"; then
         run scripts/init-secrets.sh
       fi ;;
-    5) run scripts/update/check-upgrade.sh ;;
+    5) check_upgrade ;;
     6) run scripts/update/test-upgrade.sh ;;
     7) if agreed "$secrets_question lab/common.env?"; then run scripts/init-secrets.sh lab/common.env; fi ;;
     8) run scripts/check-failover.sh ;;
